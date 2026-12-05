@@ -30,3 +30,5 @@ minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-util-values@0.2.2-rc.5'
 allowBuilds:
   esbuild: true
+overrides:
+  zod: 4.6.7
