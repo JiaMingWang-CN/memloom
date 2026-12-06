@@ -5,11 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The project is in 0.x development and has not published a stable release. Entries
-below describe development milestones; the first tagged `0.1.0` release note is
-written only when that version is actually released.
+The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
+
+### Changed
+
+- Kept `zod` aligned with the DSH packages (`4.6.6`) instead of overriding via `pnpm-workspace.yaml`, fenced Dependabot's `zod` ignore rule to version updates only (keeping security alerts enabled), and documented the `zod`/DSH alignment rule in `CONTRIBUTING.md` and `src/remote-spec.ts`.
+
+### Fixed
+
+- Bounded hung CI workflow steps with explicit job/step timeouts and cancelled superseded pull-request runs in `.github/workflows/ci.yml`.
+- Invoked `pnpm pack` via `spawnSync` shell matching `pack-check` on Windows CI runners in `scripts/build-desktop-plugins.mjs`, and skipped private local design-spec assertions in `tests/unit/docs-consistency.test.ts` when `docs/specs/` is absent.
+
+## [0.2.3] - 2026-11-28
+
+### Added
+
+- Memloom Desktop bundled plugin pipeline (`scripts/build-desktop-plugins.mjs`, `src/desktop/bundled-plugins.ts`, `extraResources` isolation, and NSIS pre-extract cleanup) delivering same-version AGY plugin files and DSH `.tgz` tarball alongside the desktop build with `--require-bundled` version-lock verification.
+- Cross-host plugin lifecycle manager (`src/desktop/plugin-manager.ts`): one-click install, SemVer sync, and uninstall for AGY (atomic staging/backup swap, symlink protection, selective `plugins.json` pruning, fail-closed corrupt JSON handling) and DSH (multi-profile selector, fail-closed running process gate, allowlisted `dshCliPath`, safe Node 24 Windows `.cmd` invocation, legacy `dsh-memory` migration) while strictly preserving `memory.json` and user data.
+- In-app GitHub Releases updater & post-restart plugin sync coordinator (`src/desktop/updater.ts`, `UpdateModal.tsx`, global sync retry banner): mandatory fail-closed `SHA256SUMS.txt` verification, cancellable streaming download with `.part` cleanup, installer spawn-confirmation rollback, single-instance lock (`app.requestSingleInstanceLock()`), Electron-only `pendingPluginSync` reconciliation (strictly read-only ignored in `local-bridge` mode), and online plugin updates for `start:desktop`.
+
+## [0.2.2] - 2026-11-27
 
 ### Added
 
@@ -17,15 +34,69 @@ written only when that version is actually released.
 - Host plugin installation & enabled status probing in Memloom Desktop (`probeDshPluginStatus` and `probeAgyPluginStatus`), persisted on `RegisteredClient.pluginStatus` and displayed in the left host rail and Host Config header card.
 - AGY subagent model tier configuration (`dreamSubagentModel`, default `'flash'`, across `flash_lite` / `flash` / `pro` / `inherit`) editable via `memory_config` (24 fields) and Memloom Desktop's AGY Host Settings segmented control, returned as `recommendedSubagentModel` by `memory_dream_prepare` / `memory_organize_prepare`, and recorded on `DreamRun.model`.
 - AGY native Hook-driven `autoDream`: when `autoDream: true`, `Stop` flags `pendingAutoDreamCheck` after capturing episodes and `PreInvocation` injects a `[Memloom autoDream]` reminder to spawn a background subagent with the configured `dreamSubagentModel` once `autoDreamMinIntervalMs` elapses (preserving zero-read fast-skip otherwise).
-- Memloom Desktop bundled plugin pipeline (`scripts/build-desktop-plugins.mjs`, `src/desktop/bundled-plugins.ts`, `extraResources` isolation, and NSIS pre-extract cleanup) delivering same-version AGY plugin files and DSH `.tgz` tarball alongside the desktop build with `--require-bundled` version-lock verification.
-- Cross-host plugin lifecycle manager (`src/desktop/plugin-manager.ts`): one-click install, SemVer sync, and uninstall for AGY (atomic staging/backup swap, symlink protection, selective `plugins.json` pruning, fail-closed corrupt JSON handling) and DSH (multi-profile selector, fail-closed running process gate, allowlisted `dshCliPath`, safe Node 24 Windows `.cmd` invocation, legacy `dsh-memory` migration) while strictly preserving `memory.json` and user data.
-- In-app GitHub Releases updater & post-restart plugin sync coordinator (`src/desktop/updater.ts`, `UpdateModal.tsx`, global sync retry banner): mandatory fail-closed `SHA256SUMS.txt` verification, cancellable streaming download with `.part` cleanup, installer spawn-confirmation rollback, single-instance lock (`app.requestSingleInstanceLock()`), Electron-only `pendingPluginSync` reconciliation (strictly read-only ignored in `local-bridge` mode), and online plugin updates for `start:desktop`.
 
 ### Changed
 
 - Tightened Dream quality and deduplication across DSH and core engines: Dream runs now allow empty `{"memories":[],"wikiUpdates":[]}` outputs, mark unreferenced or empty-run episodes as `skipped` instead of `failed-retryable`, enforce `worklogCapture: 'off'` in Dream system prompts/schemas/validation, include existing `pending` proposals in `collectRelated` (`|pending`), and instruct models to skip transient errors, aborted tasks, one-off status snapshots, and unverified guesses.
 
+## [0.2.1] - 2026-11-26
+
 ### Fixed
+
+- Fixed Memloom Desktop showing empty lists and flashing pending review badge when memories live in workspace scope (`0.2.1`): `MultiClientService.list()` now defaults omitted `workspaceKey` to `'all'`; `ReviewView` explicitly passes `workspaceKey: 'all'`, sums `res.total`, and guards `onPendingCountChange` against transient host failures; `MemoriesView` defaults `statusFilter` to `'all'` with inline status pills; `DesktopApp` displays `ov.counts.stored` in the host rail; responsive `theme.css` breakpoints prevent narrow-viewport list/search squeezing; `HostLogo` uses crisp `<clipPath>` + radial gradients for AGY color vibrancy; and `buildEdgeLaunchArgs()` passes `--disable-extensions` to keep browser extension scripts out of the app console.
+
+## [0.2.0] - 2026-11-26
+
+### Added
+
+- Host-agnostic shared memory core (`src/core/`) with abstract storage contracts, canonical configuration validation, pure index folding/refresh protocol, and `MemoryEngine` supporting two-stage Dreaming and Organize (`prepare` / `commit`).
+- Antigravity (AGY) native plugin adapter (`src/agy/`): cross-process file-locked JSON persistence (`${PLUGIN_DATA}/memory.json` with atomic writes, corruption-tier backups, and mtime/hash reload), hot-reloaded `config.json`, and 30-day expiring session state cache.
+- Authoritative AGY workspace resolver (verified `PreToolUse` host context nonce, MCP `roots/list`, and session anchor with strict global-only degradation) and 20 tiered MCP memory tools (12 regular + 8 sensitive management tools) served over a zero-dependency Stdio JSON-RPC 2.0 MCP server.
+- Unified AGY Hook CLI for `PreInvocation` (baseline index injection with fast-skip and optional delta refresh), `Stop` (whitelisted incremental capture from `transcript.jsonl`), and `PreToolUse` (`force_ask` confirmation gate for sensitive tools and cross-workspace/`scope: 'all'`/`outputPath` escalations, fail-closed on errors).
+- Self-contained AGY plugin build (`pnpm build:agy` -> `dist/agy-plugin/` with `plugin.json`, `mcp_config.json`, `hooks.json`, bundled `bin/mcp-server.mjs` and `bin/hook.mjs`, rules, and `memory` / `memory-dream` / `memory-review` skills), bundle validator (`pnpm pack:agy:check`), and AGY plugin guide (`docs/agy.md`).
+- Shared core management extensions (`src/core/`): `openReadOnly()`, management-mode `ManagementSearchIndex`, and `MemoryEngine` management methods (`overview`, `view`, `manageCreate`, `manageUpdate`, `manageDelete`, `manageRestore`, `manageReview`, `searchManagement`, `listWorkspaces`) preserving full DSH/AGY backward compatibility.
+- Memloom Desktop (`src/desktop/`): lossless `dsh-unit` (`{ unit, global, tables }`) and `agy-flat` storage envelopes, `DshFileDomain` with pre-write SHA-256 external-change checks and 20-snapshot automatic backups, `PlatformAdapter` with fail-closed Windows DSH process detection, `WriteGuard` concurrency state machine (`writable` / `readonly-dsh-running` / `force-unlocked`), `ClientRegistry`, and `MultiClientService` (single-store management, fault-isolated aggregate read-only search, and direct/wizard cross-client migration).
+- Hardened Electron Main/Preload/Renderer shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `zod`-validated IPC, native-dialog `AuthorizedPathBook`, light/dark/system themes, and zh/en locales) reusing `src/client/` components.
+- Isolated Windows `win-x64` NSIS installer `.exe` packaging (`scripts/build-desktop.mjs`, `scripts/pack-desktop-check.mjs`, `desktop/package.json`, `desktop/electron-builder.yml`, and `docs/desktop.md`), with strict DSH/AGY/Desktop artifact boundary checks in `scripts/pack-check.mjs`.
+
+### Changed
+
+- Redesigned Memloom Desktop renderer UI (`src/desktop/renderer/`) with an independent `--ml-*` paper-and-ink light/dark dual-theme floating-island workbench, zero native form/dialog controls (`Dropdown`, `Checkbox`, `Switch`, `DetentedSlider`, `NumericStepper`, `SegmentedControl`, `Modal`, `ToastHost`), five rebuilt workflows (`Memories`, `Review`, `Migrate`, `Dreams & Audit`, `Host Config`), `Ctrl+K` command palette, equal first-class DSH and Antigravity (AGY) host treatment with official vector DSH whale and AGY color logos (`HostLogo` / `HostTag`), and bumped package/plugin/desktop release version to `0.2.0`.
+- Replaced the temporary gradient brain logo with the new `Warp & Weft M` brand identity (`#182430` Loom Indigo + `#C85A28` / `#E57A44` Weft Amber/Copper): updated root `icon.svg` (used by DSH bundle and `dist/agy-plugin/assets/logo.svg`), monochrome `currentColor` `MemoryIcon`, Desktop top-bar `BrandLogo`, pure-Node `256x256` PNG-in-ICO desktop icon generator in `scripts/build-desktop.mjs`, and theme-adaptive light/dark horizontal header marks in `README.md` and `README.en.md` (`assets/logo-horizontal-light.svg`, `assets/logo-horizontal-dark.svg`).
+- Renamed the project from `dsh-memory` to `memloom` (Memloom) to reflect multi-host support across DSH and Antigravity, while keeping backward compatibility for legacy `dsh-memory` export JSON, session index sources, local-storage keys, and `DSH_MEMORY_*` environment variables.
+- Extracted host-agnostic memory logic from `src/host/` into `src/core/` with ESLint import boundaries forbidding `@deepseek-ai/*` in `src/shared/`, `src/core/`, and `src/agy/`, while preserving `src/host/` exports, DSH behavior, and strict DSH `.tgz` bundle isolation in `scripts/pack-check.mjs`.
+
+### Fixed
+
+- AGY `roots/list` `file:` URIs are parsed host-independently in the workspace resolver instead of via `fileURLToPath`, so Windows drive roots (`file:///C:/ws`) resolve to the lowercase drive key on every host (previously `/c:/ws` on POSIX, breaking CI and workspace scoping on non-Windows hosts); UNC roots (`file://server/share`) keep `//server/share` semantics.
+
+## [0.1.3] - 2026-11-24
+
+### Changed
+
+- Tightened `memory_write` tool description and dreaming system prompt rules to forbid copying or summarizing already auto-loaded docs (`AGENTS.md`, `CLAUDE.md`, `README`, or injected skills lists), keep each memory concise on a single independent topic, and avoid filling the store when given a broad memory request with no new findings.
+- Made `memory_search` parameter `query` optional: omitting `query` or passing whitespace lists visible active, unexpired memories ordered by `pinned`, `importance` descending, and `updatedAt` descending without incrementing `matchCount` or `useCount`, and marked `memory_search` and `memory_read` concurrency-safe (`isConcurrencySafe`).
+
+### Fixed
+
+- Upgraded all six memory model tools (`memory_search`, `memory_read`, `memory_write`, `memory_forget`, `memory_dream`, `memory_organize`) from raw JSON string output schemas to strict DSH structured object schemas (`additionalProperties: false`) with JSON text rendering in `output.render`, preventing `TypeError` when PTC (`run_code`) callers access result properties directly.
+- Filtered `memory_*` tool failures/recoveries and `run_code` wrapper errors out of episode capture, added PTC sub-dispatch (`tool/ptc-dispatch`) capture for real business file edits, deliveries, completions, failures and recoveries with whitelisted-key redaction, and skipped `turn` episodes on pure memory-maintenance turns.
+
+## [0.1.2] - 2026-11-22
+
+### Fixed
+
+- Added `autoAcceptProposals` and `dreamIdleDelayMs` to `EDITABLE_CONFIG_FIELDS` in `MemoryService.updateConfig` so saving Settings changes no longer fails with `memory/invalid`, and removed the inline secondary confirmation when enabling `autoAcceptProposals`.
+
+## [0.1.1] - 2026-11-22
+
+### Added
+
+- Added an opt-in `autoAcceptProposals` setting (default `false`) so dream/organize proposals can be applied immediately while keeping `ownership='derived'`, superseding archive order, redaction, and per-run undo; exposed `dreamIdleDelayMs` and `autoDreamMinIntervalMs` in seconds in the Settings UI.
+
+## [0.1.0] - 2026-11-22
+
+### Added
 
 - Installable DSH Host bundle with a single `MemoryService` and `memory` service registration.
 - Memory domain: six storage tables, zod record schemas and `contentDigest`.
@@ -54,34 +125,14 @@ written only when that version is actually released.
 - Full-store organization (`memory_organize` and `/memory organize`): reads up to 60 active memories in the current scope, asks the model for merge/replacement proposals that must cite a non-empty `supersedes` list of supplied ids, writes every output as `pending`, and archives every superseded active record when the proposal is accepted.
 - Spoken "remember" requests: when the user explicitly asks the agent to remember something and the model did not call `memory_write` in that turn, capture now writes an `active` memory directly (`preference` for stable-preference wording, `lesson` otherwise), reuses an existing active record with the same title, and ignores negated forms such as "不要记住".
 - CI on Windows, macOS and Ubuntu with Node 24.x; MIT license and repository documentation.
-- Host-agnostic shared memory core (`src/core/`) with abstract storage contracts, canonical configuration validation, pure index folding/refresh protocol, and `MemoryEngine` supporting two-stage Dreaming and Organize (`prepare` / `commit`).
-- Antigravity (AGY) native plugin adapter (`src/agy/`): cross-process file-locked JSON persistence (`${PLUGIN_DATA}/memory.json` with atomic writes, corruption-tier backups, and mtime/hash reload), hot-reloaded `config.json`, and 30-day expiring session state cache.
-- Authoritative AGY workspace resolver (verified `PreToolUse` host context nonce, MCP `roots/list`, and session anchor with strict global-only degradation) and 20 tiered MCP memory tools (12 regular + 8 sensitive management tools) served over a zero-dependency Stdio JSON-RPC 2.0 MCP server.
-- Unified AGY Hook CLI for `PreInvocation` (baseline index injection with fast-skip and optional delta refresh), `Stop` (whitelisted incremental capture from `transcript.jsonl`), and `PreToolUse` (`force_ask` confirmation gate for sensitive tools and cross-workspace/`scope: 'all'`/`outputPath` escalations, fail-closed on errors).
-- Self-contained AGY plugin build (`pnpm build:agy` -> `dist/agy-plugin/` with `plugin.json`, `mcp_config.json`, `hooks.json`, bundled `bin/mcp-server.mjs` and `bin/hook.mjs`, rules, and `memory` / `memory-dream` / `memory-review` skills), bundle validator (`pnpm pack:agy:check`), and AGY plugin guide (`docs/agy.md`).
-- Shared core management extensions (`src/core/`): `openReadOnly()`, management-mode `ManagementSearchIndex`, and `MemoryEngine` management methods (`overview`, `view`, `manageCreate`, `manageUpdate`, `manageDelete`, `manageRestore`, `manageReview`, `searchManagement`, `listWorkspaces`) preserving full DSH/AGY backward compatibility.
-- Memloom Desktop (`src/desktop/`): lossless `dsh-unit` (`{ unit, global, tables }`) and `agy-flat` storage envelopes, `DshFileDomain` with pre-write SHA-256 external-change checks and 20-snapshot automatic backups, `PlatformAdapter` with fail-closed Windows DSH process detection, `WriteGuard` concurrency state machine (`writable` / `readonly-dsh-running` / `force-unlocked`), `ClientRegistry`, and `MultiClientService` (single-store management, fault-isolated aggregate read-only search, and direct/wizard cross-client migration).
-- Hardened Electron Main/Preload/Renderer shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `zod`-validated IPC, native-dialog `AuthorizedPathBook`, light/dark/system themes, and zh/en locales) reusing `src/client/` components.
-- Isolated Windows `win-x64` NSIS installer `.exe` packaging (`scripts/build-desktop.mjs`, `scripts/pack-desktop-check.mjs`, `desktop/package.json`, `desktop/electron-builder.yml`, and `docs/desktop.md`), with strict DSH/AGY/Desktop artifact boundary checks in `scripts/pack-check.mjs`.
 
 ### Changed
 
-- Redesigned Memloom Desktop renderer UI (`src/desktop/renderer/`) with an independent `--ml-*` paper-and-ink light/dark dual-theme floating-island workbench, zero native form/dialog controls (`Dropdown`, `Checkbox`, `Switch`, `DetentedSlider`, `NumericStepper`, `SegmentedControl`, `Modal`, `ToastHost`), five rebuilt workflows (`Memories`, `Review`, `Migrate`, `Dreams & Audit`, `Host Config`), `Ctrl+K` command palette, equal first-class DSH and Antigravity (AGY) host treatment with official vector DSH whale and AGY color logos (`HostLogo` / `HostTag`), and bumped package/plugin/desktop release version to `0.2.0`.
-- Replaced the temporary gradient brain logo with the new `Warp & Weft M` brand identity (`#182430` Loom Indigo + `#C85A28` / `#E57A44` Weft Amber/Copper): updated root `icon.svg` (used by DSH bundle and `dist/agy-plugin/assets/logo.svg`), monochrome `currentColor` `MemoryIcon`, Desktop top-bar `BrandLogo`, pure-Node `256x256` PNG-in-ICO desktop icon generator in `scripts/build-desktop.mjs`, and theme-adaptive light/dark horizontal header marks in `README.md` and `README.en.md` (`assets/logo-horizontal-light.svg`, `assets/logo-horizontal-dark.svg`).
-- Renamed the project from `dsh-memory` to `memloom` (Memloom) to reflect multi-host support across DSH and Antigravity, while keeping backward compatibility for legacy `dsh-memory` export JSON, session index sources, local-storage keys, and `DSH_MEMORY_*` environment variables.
-- Extracted host-agnostic memory logic from `src/host/` into `src/core/` with ESLint import boundaries forbidding `@deepseek-ai/*` in `src/shared/`, `src/core/`, and `src/agy/`, while preserving `src/host/` exports, DSH behavior, and strict DSH `.tgz` bundle isolation in `scripts/pack-check.mjs`.
-
-- Tightened `memory_write` tool description and dreaming system prompt rules to forbid copying or summarizing already auto-loaded docs (`AGENTS.md`, `CLAUDE.md`, `README`, or injected skills lists), keep each memory concise on a single independent topic, and avoid filling the store when given a broad memory request with no new findings.
-- Made `memory_search` parameter `query` optional: omitting `query` or passing whitespace lists visible active, unexpired memories ordered by `pinned`, `importance` descending, and `updatedAt` descending without incrementing `matchCount` or `useCount`, and marked `memory_search` and `memory_read` concurrency-safe (`isConcurrencySafe`).
-- Added an opt-in `autoAcceptProposals` setting (default `false`) so dream/organize proposals can be applied immediately while keeping `ownership='derived'`, superseding archive order, redaction, and per-run undo; exposed `dreamIdleDelayMs` and `autoDreamMinIntervalMs` in seconds in the Settings UI.
 - Reorganized the Settings → Memory UI into a four-tab layout (`Memories`, `Review`, `Import & Export`, `Settings`) with a stable header action bar, clickable overview counts and an index-budget meter; added server-side keyword search (`ListRequest.query`), pill filters, user-tag display, unified centered modals with pinned footers and inline unsaved-change confirmation, line-level proposal diff comparison with sequential review and save-and-accept, drag-and-drop import preview, grouped horizontal settings with minute/KB units, boundary-aware `Select` popovers, and non-zero session memory usage notes.
 - Standardized distribution as a GitHub plugin (GitHub repository and GitHub Releases carrying the packed `.tgz` bundle) with no npm package publication (`private: true` retained in `package.json`).
-- Retarget the plugin to DSH `0.2.2-rc.5`: the peer range is `^0.2.2-rc.5`, `engines.dsh` declares the same range, and the development dependencies pin that
-  release. The suite, typecheck, lint and build pass on it, and a fresh `remove_bundle` → `install_bundle` cycle loads the
-  Host service and every Client registration.
+- Retarget the plugin to DSH `0.2.2-rc.5`: the peer range is `^0.2.2-rc.5`, `engines.dsh` declares the same range, and the development dependencies pin that release. The suite, typecheck, lint and build pass on it, and a fresh `remove_bundle` → `install_bundle` cycle loads the Host service and every Client registration.
 - Dreaming prompts now apply evidence grading and recording rules: user-stated content is evidence with an episode citation, unsupported assistant claims are marked unverified or omitted, one memory covers one topic, and only what the environment cannot give back is recorded. Pre-computed health checks (pending episodes, duplicate tool failures, pending proposals, duplicate titles, missing daily worklogs) are included as prompt hints without changing the output JSON.
 - The recent-work index now prefers daily worklogs and, when fewer than three exist, fills the remainder with recent turn worklog records (`worklog(turn)`) created in the current workspace within the last 7 days, at most three entries in total, titles and dates only (approved design D1, v2.4).
-
 - The `memory_write` tool description now states when to write: only durable knowledge the environment cannot give back, never task progress or code/config values, and search first then update an existing memory instead of duplicating it.
 - Dream related memories are now ranked by BM25 over the claimed batch, falling back to the visible active set only when the batch has no text, and rendered with their ids and importance so `supersedes` can reference real records.
 - The Settings page resolves its initial workspace from the last explicit choice (persisted in browser storage), then the most recently active session's workspace (the current project, via a new `memory/activeWorkspace` Remote call), then the registry's most recently updated row; stale choices fall back to the next candidate.
@@ -96,17 +147,12 @@ written only when that version is actually released.
 
 ### Fixed
 
-- Fixed Memloom Desktop showing empty lists and flashing pending review badge when memories live in workspace scope (`0.2.1`): `MultiClientService.list()` now defaults omitted `workspaceKey` to `'all'`; `ReviewView` explicitly passes `workspaceKey: 'all'`, sums `res.total`, and guards `onPendingCountChange` against transient host failures; `MemoriesView` defaults `statusFilter` to `'all'` with inline status pills; `DesktopApp` displays `ov.counts.stored` in the host rail; responsive `theme.css` breakpoints prevent narrow-viewport list/search squeezing; `HostLogo` uses crisp `<clipPath>` + radial gradients for AGY color vibrancy; and `buildEdgeLaunchArgs()` passes `--disable-extensions` to keep browser extension scripts out of the app console.
-- Upgraded all six memory model tools (`memory_search`, `memory_read`, `memory_write`, `memory_forget`, `memory_dream`, `memory_organize`) from raw JSON string output schemas to strict DSH structured object schemas (`additionalProperties: false`) with JSON text rendering in `output.render`, preventing `TypeError` when PTC (`run_code`) callers access result properties directly.
-- Filtered `memory_*` tool failures/recoveries and `run_code` wrapper errors out of episode capture, added PTC sub-dispatch (`tool/ptc-dispatch`) capture for real business file edits, deliveries, completions, failures and recoveries with whitelisted-key redaction, and skipped `turn` episodes on pure memory-maintenance turns.
-- Added `autoAcceptProposals` and `dreamIdleDelayMs` to `EDITABLE_CONFIG_FIELDS` in `MemoryService.updateConfig` so saving Settings changes no longer fails with `memory/invalid`, and removed the inline secondary confirmation when enabling `autoAcceptProposals`.
 - Preserved `this` binding when invoking host `locale.subscribe` and `ctx.effect` in the Client bundle, preventing slot crashes against class-backed DSH host services.
 - Hid the Archive action and confirmation bar in `MemoryDetail` when inspecting an already archived memory, leaving only Restore.
 - A failed permanent-delete operation strips its content snapshots, so an aborted delete cannot retain the body it was removing.
 - Pending and archived creates no longer consume an active-capacity slot, and an Accept checks the freed superseded records before archiving anything, so a failed Accept leaves no partial side effects.
 - The Host declares the `typert` registry in its inject set, so the Remote descriptor registration has an explicit dependency instead of silently skipping a service that is not ready yet.
 - Plugin warnings (dropped captures, failed spoken-memory writes, failed worklogs) go through the Host logger when one is available, and the Client bundle id is read from `package.json`.
-
 - A replace import refuses to run when any file entry is unmapped or when it would delete a scope without writing a replacement, restores rows it already deleted if a later step fails, and reports per-item failures instead of committing over an emptied scope.
 - A failed or cancelled dream marks its `dream.run` operation `failed` instead of leaving a permanent `planned` row that a restart would misreport as an interrupted process.
 - Audit pruning keeps a 30-day undo window, so a recent dream run stays reversible even above `maxAuditRecords`.
@@ -134,7 +180,6 @@ written only when that version is actually released.
 - The dead `memory/changed` subscription was removed: DSH does not forward that event to the Client, and the page refreshes on a visible-page interval instead.
 - The memory page uses theme tokens for the modal backdrop and shadow, restores focus rings, traps focus in dialogs, and keeps the file picker keyboard reachable.
 - Row dates are rendered in the local timezone, long tags ellipsize, and the usage note is labelled as session totals rather than "this turn".
-
 - Memory activity no longer renders as a bespoke card: the memory tools use DSH's native tool-call rows (matching `memory_read`, no custom `tool.call.toolview` views), and the usage summary is a small note in the assistant action row after the token-usage and time metadata.
 - Queued dreams persisted before a process restart are resumed with their original dream id instead of remaining queued forever; interrupted running dreams are finalized as failed with their claimed episodes returned to the retryable pool, and startup reconciles recent cold sessions when `autoDream=true` without blocking plugin readiness.
 - Worklog titles now prefer the first meaningful sentence of the assistant conclusion over the user prompt, reject bare questions and clearly low-information fragments, and are capped at 80 characters; titles may still be short and need human review. Worklog bodies use a conclusion-first 4096-byte budget that never lets a long request squeeze out `## Result`, bounds request, file and tool-failure sections, and marks every truncated section.
@@ -167,6 +212,13 @@ written only when that version is actually released.
 - Workspace switches invalidate the previous index even when `refreshIndexOnChange` is disabled; non-urgent refreshes wait for a later pre-step instead of entering a waking inbox or forcing another model step.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
-- AGY `roots/list` `file:` URIs are parsed host-independently in the workspace resolver instead of via `fileURLToPath`, so Windows drive roots (`file:///C:/ws`) resolve to the lowercase drive key on every host (previously `/c:/ws` on POSIX, breaking CI and workspace scoping on non-Windows hosts); UNC roots (`file://server/share`) keep `//server/share` semantics.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/commits/main
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.1.3...v0.2.0
+[0.1.3]: https://github.com/JiaMingWang-CN/memloom/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/JiaMingWang-CN/memloom/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/JiaMingWang-CN/memloom/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.1.0

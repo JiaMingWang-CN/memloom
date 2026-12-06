@@ -259,16 +259,37 @@ describe('documentation consistency', () => {
     expect(detail).not.toMatch(/D2|D3|后续候选|未来路线|transcript_read/)
   })
 
-  it('records the planned fixes under Unreleased without inventing a release', () => {
+  it('keeps Unreleased at the top and records released 0.x versions cleanly', () => {
     const changelog = readText('CHANGELOG.md')
-    const start = changelog.indexOf('## [Unreleased]')
-    expect(start).toBeGreaterThanOrEqual(0)
-    const end = changelog.indexOf('[Unreleased]:', start)
-    expect(end).toBeGreaterThan(start)
-    const unreleased = changelog.slice(start, end)
+    const unreleasedIndex = changelog.indexOf('## [Unreleased]')
+    expect(unreleasedIndex).toBeGreaterThanOrEqual(0)
 
-    expect(unreleased).toContain('### Fixed')
-    expect(unreleased).toContain('### Changed')
+    const releaseHeadings = [
+      ...changelog.matchAll(/^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - (\d{4}-\d{2}-\d{2})$/gm),
+    ]
+    expect(releaseHeadings.length).toBeGreaterThanOrEqual(1)
+    expect(unreleasedIndex).toBeLessThan(releaseHeadings[0]!.index!)
+
+    const releasedVersions = releaseHeadings.map((match) => match[1])
+    for (const version of [
+      '0.2.3',
+      '0.2.2',
+      '0.2.1',
+      '0.2.0',
+      '0.1.3',
+      '0.1.2',
+      '0.1.1',
+      '0.1.0',
+    ]) {
+      expect(releasedVersions, `CHANGELOG must include version ${version}`).toContain(version)
+      expect(changelog, `CHANGELOG must include compare/tag link for ${version}`).toContain(
+        `[${version}]:`,
+      )
+    }
+    expect(changelog).toContain('[Unreleased]:')
+
+    expect(changelog).toContain('### Fixed')
+    expect(changelog).toContain('### Changed')
     for (const pattern of [
       /queued dream/i,
       /worklog/i,
@@ -278,10 +299,8 @@ describe('documentation consistency', () => {
       /health/i,
       /turn worklog/i,
     ]) {
-      expect(unreleased, `CHANGELOG Unreleased must mention ${String(pattern)}`).toMatch(pattern)
+      expect(changelog, `CHANGELOG must mention ${String(pattern)}`).toMatch(pattern)
     }
-    expect(unreleased).not.toMatch(/^## \[[0-9]/m)
-    expect(unreleased).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/)
   })
 
   it.skipIf(!existsSync(pathOf(LOCAL_DESIGN_SPEC)))(
