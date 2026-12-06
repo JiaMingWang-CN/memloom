@@ -753,4 +753,284 @@ describe('captureAgyTranscript', () => {
     expect(report.episodesCreated).toBe(0)
     expect(domain.table('episodes').size).toBe(0)
   })
+
+  it('skips dream/organize subagent turns with send_message, empty-prompt subagent probes, and increments turn across multi-stop continuations', async () => {
+    const base = makeTempDir()
+    const paths = resolveAgyDataPaths({ PLUGIN_DATA: base })
+    const config = resolveMemoryConfig()
+    const domain = await FileMemoryDomain.open({
+      storePath: paths.storePath,
+      lockPath: paths.lockPath,
+      backupsDir: paths.backupsDir,
+    })
+    const engine = new MemoryEngine({ domain, config })
+    await engine.recover()
+    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+
+    // 1. Dream subagent calling memory_dream_prepare + memory_dream_commit + send_message must NOT self-capture
+    const dreamTranscript = join(base, 'transcript-dream-subagent.jsonl')
+    writeJsonl(dreamTranscript, [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T10:36:31.000Z',
+        content: 'Preparing dream batch.',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'memloom_memory', ToolName: 'memory_dream_prepare', Arguments: {} },
+          },
+        ],
+      },
+      {
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:36:32.000Z',
+        content: '{"dreamId":"d1","episodes":[]}',
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T10:36:33.000Z',
+        content: '已通过 send_message 汇报整理完成。',
+        tool_calls: [{ name: 'send_message', args: { Recipient: 'parent-1', Message: 'done' } }],
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:36:34.000Z',
+        content: 'sent',
+      },
+    ])
+
+    const dreamReport = await captureAgyTranscript({
+      transcriptPath: dreamTranscript,
+      conversationId: 'conv-dream-subagent',
+      workspaceRoot: '/ws/demo',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(dreamReport.episodesCreated).toBe(0)
+    expect(dreamReport.detectedSubagent).toBe(true)
+
+    // 1b. Dream turn that also reads SKILL.md / lazy MCP schema via read_file and has USER_INPUT must still NOT self-capture
+    const dreamWithReadTranscript = join(base, 'transcript-dream-with-read.jsonl')
+    writeJsonl(dreamWithReadTranscript, [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-04T10:37:00.000Z',
+        content: '<USER_REQUEST>Run memory-dream two-stage consolidation</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T10:37:01.000Z',
+        content: 'Reading skill and lazy schema.',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/memory-dream/SKILL.md' } },
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'memloom_memory', ToolName: 'memory_dream_prepare', Arguments: {} },
+          },
+          { name: 'send_message', args: { Recipient: 'parent-1', Message: 'dream done' } },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:37:02.000Z',
+        content: '# skill',
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:37:03.000Z',
+        content: '{"dreamId":"d2","episodes":[]}',
+      },
+      {
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:37:04.000Z',
+        content: 'sent',
+      },
+    ])
+    const dreamWithReadReport = await captureAgyTranscript({
+      transcriptPath: dreamWithReadTranscript,
+      conversationId: 'conv-dream-with-read',
+      workspaceRoot: '/ws/demo',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(dreamWithReadReport.episodesCreated).toBe(0)
+    expect(dreamWithReadReport.detectedSubagent).toBe(true)
+
+    // 2. Empty-prompt subagent probe with only assistant text / send_message produces 0 episodes
+    const probeTranscript = join(base, 'transcript-probe-subagent.jsonl')
+    writeJsonl(probeTranscript, [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T10:03:36.000Z',
+        content: '已通过 `send_message` 回复 `REPLY_OK`。',
+        tool_calls: [
+          { name: 'send_message', args: { Recipient: 'parent-1', Message: 'REPLY_OK' } },
+        ],
+      },
+      {
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T10:03:37.000Z',
+        content: 'ok',
+      },
+    ])
+
+    const probeReport = await captureAgyTranscript({
+      transcriptPath: probeTranscript,
+      conversationId: 'conv-probe-subagent',
+      workspaceRoot: '/ws/demo',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(probeReport.episodesCreated).toBe(0)
+    expect(probeReport.detectedSubagent).toBe(true)
+    expect(domain.table('episodes').size).toBe(0)
+
+    // 3. Multi-stop continuation with real file edits advances turn number monotonically
+    const contTranscript = join(base, 'transcript-cont.jsonl')
+    writeJsonl(contTranscript, [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:00.000Z',
+        content: '<USER_REQUEST>Update a.ts</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:01.000Z',
+        content: 'Edited a.ts.',
+        tool_calls: [{ name: 'edit_file', args: { Path: '/ws/demo/a.ts' } }],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:02.000Z',
+        content: 'ok',
+      },
+    ])
+
+    const firstStop = await captureAgyTranscript({
+      transcriptPath: contTranscript,
+      conversationId: 'conv-cont',
+      workspaceRoot: '/ws/demo',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(firstStop.episodesCreated).toBe(1)
+
+    // Append a continuation step (no new USER_INPUT) that edits b.ts
+    writeJsonl(contTranscript, [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:00.000Z',
+        content: '<USER_REQUEST>Update a.ts</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:01.000Z',
+        content: 'Edited a.ts.',
+        tool_calls: [{ name: 'edit_file', args: { Path: '/ws/demo/a.ts' } }],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:02.000Z',
+        content: 'ok',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:10.000Z',
+        content: 'Also updated b.ts.',
+        tool_calls: [{ name: 'edit_file', args: { Path: '/ws/demo/b.ts' } }],
+      },
+      {
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-04T11:00:11.000Z',
+        content: 'ok',
+      },
+    ])
+
+    const secondStop = await captureAgyTranscript({
+      transcriptPath: contTranscript,
+      conversationId: 'conv-cont',
+      workspaceRoot: '/ws/demo',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(secondStop.episodesCreated).toBe(1)
+    const turns = [...domain.table('episodes').entries()]
+      .map(([, e]) => e)
+      .filter((e) => e.sessionId === 'conv-cont' && e.kind === 'turn')
+      .map((e) => e.turn)
+      .sort((a, b) => a - b)
+    expect(turns).toEqual([1, 2])
+  })
 })

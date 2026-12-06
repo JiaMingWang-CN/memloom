@@ -729,4 +729,35 @@ describe('capture plugin noise filtering and PTC compatibility', () => {
 
     expect(store.episodeList()).toHaveLength(0)
   })
+
+  it('ignores DSH aborted and cancelled turns unless a user correction occurred', async () => {
+    const { store, capture } = await setup()
+    const session = captureSession()
+
+    capture.onSessionEvent(session, turnStart(1, 1))
+    capture.onSessionEvent(session, userMessage(2, '更新到最新版本'))
+    capture.onSessionEvent(session, turnEnd(3, 'aborted', 1))
+
+    capture.onSessionEvent(session, turnStart(4, 2))
+    capture.onSessionEvent(session, userMessage(5, '继续'))
+    capture.onSessionEvent(session, turnEnd(6, 'cancelled', 2))
+    await capture.flush()
+
+    expect(store.episodeList()).toHaveLength(0)
+
+    // Aborted turn with a real user correction is still captured
+    capture.onSessionEvent(session, turnStart(7, 3))
+    capture.onSessionEvent(session, userMessage(8, '先解释一下'))
+    capture.onSessionEvent(session, assistantMessage(9, '旧实现是用 npm 的'))
+    capture.onSessionEvent(session, turnEnd(10, 'completed', 3))
+
+    capture.onSessionEvent(session, turnStart(11, 4))
+    capture.onSessionEvent(session, userMessage(12, '不对，应该是 pnpm'))
+    capture.onSessionEvent(session, turnEnd(13, 'aborted', 4))
+    await capture.flush()
+
+    const episodes = store.episodeList()
+    expect(episodes.some((e) => e.kind === 'user-correction')).toBe(true)
+    expect(episodes.some((e) => e.kind === 'turn' && e.outcome === 'aborted')).toBe(true)
+  })
 })

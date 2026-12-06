@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { CapacityPolicy } from '../core/capacity.ts'
-import { isTransientToolFailure } from '../core/capture-filter.ts'
+import { isInterruptedTurnOutcome, isTransientToolFailure } from '../core/capture-filter.ts'
 import type { ResolvedMemoryConfig } from '../core/config.ts'
 import type { MemoryEngine } from '../core/engine.ts'
 import { OperationRunner } from '../core/operations.ts'
@@ -67,6 +67,15 @@ const FILE_TOOLS = new Set([
 
 const DELIVERY_TOOLS = new Set(['present', 'deliver'])
 const COMPLETION_TOOLS = new Set(['complete_task', 'finish_task', 'mark_done', 'goal_complete'])
+const DREAM_OR_ORGANIZE_TOOLS = new Set([
+  'memory_dream_prepare',
+  'memory_dream_commit',
+  'memory_organize_prepare',
+  'memory_organize_commit',
+  'memory_dream',
+  'memory_organize',
+])
+const SUBAGENT_REPORT_TOOLS = new Set(['send_message'])
 
 const KNOWN_MEMORY_TOOLS: readonly string[] = [
   ...REGULAR_TOOL_NAMES,
@@ -138,6 +147,8 @@ export interface TranscriptCaptureReport {
   worklogsCreated: number
   directMemoriesCreated: number
   lastStepIndex: number
+  /** True when the session was flagged or inferred as a subagent / dream-runner turn. */
+  detectedSubagent?: boolean
 }
 
 interface ParsedStep {
@@ -154,6 +165,8 @@ interface PendingToolCall {
   targetPath?: string
   isMemoryTool: boolean
   isMemoryWrite: boolean
+  isDreamOrOrganizeTool: boolean
+  isSubagentReportTool: boolean
 }
 
 interface RecordedFailure {
@@ -181,6 +194,8 @@ interface TurnDraft {
   explicitWrite: boolean
   sawMemoryTool: boolean
   sawNonMemoryTool: boolean
+  sawDreamOrOrganizeTool: boolean
+  sawSubagentReportTool: boolean
   rememberText?: string
   rememberSeq?: number
 }
@@ -315,6 +330,8 @@ function resolveTranscriptToolCall(rawCall: unknown): PendingToolCall | undefine
       targetHash: hashOf(''),
       isMemoryTool: true,
       isMemoryWrite: memoryTool === 'memory_write',
+      isDreamOrOrganizeTool: DREAM_OR_ORGANIZE_TOOLS.has(memoryTool),
+      isSubagentReportTool: false,
     }
   }
 
@@ -338,6 +355,8 @@ function resolveTranscriptToolCall(rawCall: unknown): PendingToolCall | undefine
     ...(targetPath === undefined ? {} : { targetPath }),
     isMemoryTool: false,
     isMemoryWrite: false,
+    isDreamOrOrganizeTool: false,
+    isSubagentReportTool: SUBAGENT_REPORT_TOOLS.has(effectiveName),
   }
 }
 
@@ -506,6 +525,8 @@ function createTurnDraft(turnNumber: number): TurnDraft {
     explicitWrite: false,
     sawMemoryTool: false,
     sawNonMemoryTool: false,
+    sawDreamOrOrganizeTool: false,
+    sawSubagentReportTool: false,
   }
 }
 
@@ -565,6 +586,7 @@ export async function captureAgyTranscript(
   let worklogsCreated = 0
   let directMemoriesCreated = 0
   let lastStepIndex = -1
+  let detectedSubagent = input.subagent === true
   let sessionUpdate:
     | {
         conversationId: string
@@ -606,6 +628,9 @@ export async function captureAgyTranscript(
           if (call.isMemoryTool) {
             turn.sawMemoryTool = true
             if (call.isMemoryWrite) turn.explicitWrite = true
+            if (call.isDreamOrOrganizeTool) turn.sawDreamOrOrganizeTool = true
+          } else if (call.isSubagentReportTool) {
+            turn.sawSubagentReportTool = true
           } else {
             turn.sawNonMemoryTool = true
             if (call.targetPath !== undefined && FILE_TOOLS.has(call.name)) {
@@ -618,14 +643,30 @@ export async function captureAgyTranscript(
       }
       turn.pendingCalls = []
 
-      const pureMemoryTurn =
-        turn.sawMemoryTool &&
-        !turn.sawNonMemoryTool &&
+      const inferredSubagentTurn =
+        input.subagent === true ||
+        turn.sawDreamOrOrganizeTool ||
+        (turn.prompt === undefined && turn.sawSubagentReportTool)
+      if (inferredSubagentTurn) {
+        detectedSubagent = true
+      }
+
+      const dreamOrOrganizeMaintenanceTurn =
+        turn.sawDreamOrOrganizeTool &&
         turn.files.size === 0 &&
         !turn.correction &&
         !turn.delivered &&
-        !turn.explicitCompletion &&
-        outcomeInfo.outcome !== 'error'
+        !turn.explicitCompletion
+
+      const pureMemoryTurn =
+        dreamOrOrganizeMaintenanceTurn ||
+        (turn.sawMemoryTool &&
+          !turn.sawNonMemoryTool &&
+          turn.files.size === 0 &&
+          !turn.correction &&
+          !turn.delivered &&
+          !turn.explicitCompletion &&
+          outcomeInfo.outcome !== 'error')
 
       const sourceSeqs = uniqueSortedSeqs(turn.seqs)
       const episodeInput: CaptureEpisodeInput = {
@@ -654,10 +695,18 @@ export async function captureAgyTranscript(
       }
 
       let persistedRecord: EpisodeRecord | undefined
-      const cancelledOrAborted =
-        outcomeInfo.outcome === 'aborted' || outcomeInfo.outcome === 'cancelled'
+      const cancelledOrAborted = isInterruptedTurnOutcome(outcomeInfo.outcome)
+      const emptyPromptNoise =
+        episodeInput.prompt === undefined &&
+        episodeInput.files.length === 0 &&
+        turn.failures.length === 0 &&
+        !turn.correction &&
+        !turn.delivered &&
+        !turn.explicitCompletion &&
+        outcomeInfo.outcome === 'completed'
       const hasContent =
         !pureMemoryTurn &&
+        !emptyPromptNoise &&
         (!cancelledOrAborted || turn.correction) &&
         (episodeInput.prompt !== undefined ||
           episodeInput.assistantFinal !== undefined ||
@@ -736,8 +785,9 @@ export async function captureAgyTranscript(
 
       const worklogEligible =
         !pureMemoryTurn &&
+        !emptyPromptNoise &&
         input.config.worklogCapture === 'significant' &&
-        input.subagent !== true &&
+        !inferredSubagentTurn &&
         (!isFinalTurn || input.terminationReason !== 'USER_CANCELED') &&
         shouldCreateWorklog(episodeInput)
 
@@ -801,7 +851,7 @@ export async function captureAgyTranscript(
 
       if (step.type === 'PLANNER_RESPONSE') {
         if (activeTurn === undefined) {
-          if (currentTurnNumber === 0) currentTurnNumber = 1
+          currentTurnNumber += 1
           activeTurn = createTurnDraft(currentTurnNumber)
         }
         activeTurn.seqs.push(step.stepIndex)
@@ -820,6 +870,9 @@ export async function captureAgyTranscript(
             if (call === undefined) continue
             if (call.isMemoryTool) {
               activeTurn.sawMemoryTool = true
+              if (call.isDreamOrOrganizeTool) activeTurn.sawDreamOrOrganizeTool = true
+            } else if (call.isSubagentReportTool) {
+              activeTurn.sawSubagentReportTool = true
             } else {
               activeTurn.sawNonMemoryTool = true
             }
@@ -831,7 +884,7 @@ export async function captureAgyTranscript(
 
       if (step.type === 'GENERIC') {
         if (activeTurn === undefined) {
-          if (currentTurnNumber === 0) currentTurnNumber = 1
+          currentTurnNumber += 1
           activeTurn = createTurnDraft(currentTurnNumber)
         }
         const call = activeTurn.pendingCalls.shift() ?? {
@@ -839,14 +892,22 @@ export async function captureAgyTranscript(
           targetHash: hashOf(''),
           isMemoryTool: false,
           isMemoryWrite: false,
+          isDreamOrOrganizeTool: false,
+          isSubagentReportTool: false,
         }
         const inspected = inspectGenericStep(step)
 
         if (call.isMemoryTool) {
           activeTurn.sawMemoryTool = true
+          if (call.isDreamOrOrganizeTool) activeTurn.sawDreamOrOrganizeTool = true
           if (call.isMemoryWrite && !inspected.isFailure) {
             activeTurn.explicitWrite = true
           }
+          continue
+        }
+
+        if (call.isSubagentReportTool) {
+          activeTurn.sawSubagentReportTool = true
           continue
         }
 
@@ -951,5 +1012,6 @@ export async function captureAgyTranscript(
     worklogsCreated,
     directMemoriesCreated,
     lastStepIndex,
+    detectedSubagent,
   }
 }

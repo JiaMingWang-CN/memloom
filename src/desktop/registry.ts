@@ -443,7 +443,11 @@ export class ClientRegistry {
         previousById.set(client.id, client)
       }
 
-      const discoveredBuiltins: DiscoveredStore[] = [...dshStores, agyDiscovery.primary]
+      const discoveredBuiltins: DiscoveredStore[] = [
+        ...dshStores,
+        agyDiscovery.primary,
+        ...(agyDiscovery.additional ?? []),
+      ]
       const builtinClients: RegisteredClient[] = []
       const builtinPathKeys = new Set<string>()
 

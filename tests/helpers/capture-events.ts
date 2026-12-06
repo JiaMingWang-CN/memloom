@@ -141,17 +141,11 @@ export function turnEnd(
   failure?: { code: string; message: string; status?: number },
 ): SessionEvent {
   const reason =
-    reasonKind === 'completed'
-      ? { kind: 'completed' }
-      : reasonKind === 'blocked'
-        ? { kind: 'blocked' }
-        : reasonKind === 'interrupted'
-          ? { kind: 'interrupted' }
-          : reasonKind === 'error'
-            ? {
-                kind: 'error',
-                error: failure ?? { code: 'MODEL_UNAVAILABLE', message: 'model call failed' },
-              }
-            : { kind: 'interrupted' }
+    reasonKind === 'error'
+      ? {
+          kind: 'error',
+          error: failure ?? { code: 'MODEL_UNAVAILABLE', message: 'model call failed' },
+        }
+      : { kind: reasonKind }
   return event('turn/end', seq, { turn, reason })
 }

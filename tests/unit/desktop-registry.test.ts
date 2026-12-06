@@ -617,4 +617,88 @@ describe('ClientRegistry', () => {
     await reloaded.setPendingPluginSync(null)
     expect(reloaded.getPendingPluginSync()).toBeNull()
   })
+
+  it('auto-discovers real AGY Desktop and CLI plugin_data stores and updates stale agy-default path', async () => {
+    const root = makeTempDir()
+    const homeDir = join(root, 'home')
+    const statePath = join(root, 'userData', 'desktop-state.json')
+
+    const agyDesktopPath = join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'memloom',
+      'memory.json',
+    )
+    const agyCliPath = join(
+      homeDir,
+      '.gemini',
+      'antigravity-cli',
+      'plugin_data',
+      'memloom',
+      'memory.json',
+    )
+    mkdirSync(path.dirname(agyDesktopPath), { recursive: true })
+    mkdirSync(path.dirname(agyCliPath), { recursive: true })
+    writeFileSync(agyDesktopPath, makeAgyFlatJson(), 'utf8')
+    writeFileSync(agyCliPath, makeAgyFlatJson(), 'utf8')
+
+    // Seed stale desktop-state.json pointing agy-default at the old missing config/plugin-data path
+    mkdirSync(path.dirname(statePath), { recursive: true })
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        preferences: { theme: 'system', locale: 'zh' },
+        clients: [
+          {
+            id: 'agy-default',
+            name: 'AGY (Default)',
+            kind: 'agy',
+            builtin: true,
+            storePath: join(homeDir, '.gemini', 'config', 'plugin-data', 'memloom', 'memory.json'),
+            enabled: true,
+            dshProtected: false,
+            allowInitializeWhenMissing: true,
+            format: null,
+            health: 'missing',
+            lastCheckedAt: '2026-11-27T00:00:00.000Z',
+          },
+        ],
+      }),
+      'utf8',
+    )
+
+    const platform = createWin32PlatformAdapter({
+      homeDir,
+      runProbe: async () => '[]',
+    })
+    const registry = new ClientRegistry({
+      statePath,
+      platform,
+      env: {},
+      now: createFixedClock(),
+    })
+
+    await registry.load()
+    const clients = await registry.refreshDiscovery()
+
+    const agyDefault = clients.find((c) => c.id === 'agy-default')
+    const agyCli = clients.find((c) => c.id === 'agy-cli')
+    expect(agyDefault).toMatchObject({
+      id: 'agy-default',
+      storePath: path.resolve(agyDesktopPath),
+      format: 'agy-flat',
+      health: 'ready',
+    })
+    expect(agyCli).toMatchObject({
+      id: 'agy-cli',
+      name: 'AGY (CLI)',
+      storePath: path.resolve(agyCliPath),
+      format: 'agy-flat',
+      health: 'ready',
+      builtin: true,
+    })
+  })
 })

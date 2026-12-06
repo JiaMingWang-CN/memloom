@@ -260,12 +260,17 @@ function extractConversationId(payload: Record<string, unknown>): string | undef
 }
 
 function isSubagentPayload(payload: Record<string, unknown>, env: NodeJS.ProcessEnv): boolean {
-  if (payload.subagent === true || payload.isSubagent === true) return true
+  if (payload.subagent === true || payload.isSubagent === true || payload.isSubAgent === true) {
+    return true
+  }
   if (typeof payload.delegationDepth === 'number' && payload.delegationDepth > 0) return true
   if (
     typeof payload.parentConversationId === 'string' &&
     payload.parentConversationId.trim().length > 0
   ) {
+    return true
+  }
+  if (typeof payload.parentId === 'string' && payload.parentId.trim().length > 0) {
     return true
   }
   const envFlag = env.AGY_SUBAGENT?.trim().toLowerCase()
@@ -861,6 +866,7 @@ async function handleStop(
     const subagent = isSubagentPayload(payload, env)
 
     let captureEpisodesCreated = 0
+    let captureDetectedSubagent = subagent
     await domain.withWriteLock(async () => {
       const report = await captureAgyTranscript({
         transcriptPath,
@@ -875,8 +881,11 @@ async function handleStop(
         config,
       })
       captureEpisodesCreated = report.episodesCreated
+      if (report.detectedSubagent === true) {
+        captureDetectedSubagent = true
+      }
     })
-    if (config.autoDream === true && !subagent && captureEpisodesCreated > 0) {
+    if (config.autoDream === true && !captureDetectedSubagent && captureEpisodesCreated > 0) {
       const existingState = await sessionStore.read(conversationId)
       await sessionStore.write({
         conversationId,

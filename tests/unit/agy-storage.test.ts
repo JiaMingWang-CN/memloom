@@ -149,7 +149,7 @@ describe('resolveAgyDataPaths', () => {
     expect(p3.storePath).toBe(join(pluginData, 'memory.json'))
 
     const p4 = resolveAgyDataPaths({})
-    expect(p4.dataDir).toMatch(/\.gemini[/\\]config[/\\]plugin-data[/\\]memloom$/)
+    expect(p4.dataDir).toMatch(/\.gemini[/\\]antigravity[/\\]plugin_data[/\\]memloom$/)
     expect(p4.storePath).toBe(join(p4.dataDir, 'memory.json'))
   })
 })

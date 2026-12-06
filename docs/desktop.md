@@ -3,14 +3,14 @@
 `memloom`（原 `dsh-memory`）在共享记忆内核（`src/core/`）与既有管理界面组件（`src/client/`）的基础上，在 `src/desktop/` 与隔离打包工程 `desktop/` 提供 **Memloom Desktop**——面向本地长期记忆库的可视化桌面管理客户端，支持同机管理 DSH、Antigravity（AGY）与自定义目录记忆库。
 
 > [!NOTE]
-> **开发状态说明**：`memloom` 当前仍处于 **0.x 开发版本**（`0.2.3`），尚未发布稳定版。当前桌面端仅完成 Windows `win-x64` 安装程序（NSIS `.exe`）构建与验证，macOS / Linux 目标仅在配置中预留扩展段。
+> **开发状态说明**：`memloom` 当前仍处于 **0.x 开发版本**（`0.2.4`），尚未发布稳定版。当前桌面端仅完成 Windows `win-x64` 安装程序（NSIS `.exe`）构建与验证，macOS / Linux 目标仅在配置中预留扩展段。
 
 ---
 
 ## 核心能力（已实现）
 
 - **双宿主自动发现与插件/存储双态探测**：
-  - 自动发现本机 DSH 默认库（`$DSH_HOME/storages/memory.json` 或 `~/.dsh/storages/memory.json`）、DSH 各 profile 库（`profiles/*/storages/memory.json`）及 AGY 默认/环境变量库（`MEMLOOM_STORE_PATH`、`MEMLOOM_DATA_DIR`、`PLUGIN_DATA` 或 `~/.gemini/config/plugin-data/memloom/memory.json`），同时兼容检测遗留旧路径并提供一键接入。
+  - 自动发现本机 DSH 默认库（`$DSH_HOME/storages/memory.json` 或 `~/.dsh/storages/memory.json`）、DSH 各 profile 库（`profiles/*/storages/memory.json`）及 AGY 多宿主库（`MEMLOOM_STORE_PATH`、`MEMLOOM_DATA_DIR`、`PLUGIN_DATA`，或真实 Antigravity Desktop / CLI / IDE 路径 `~/.gemini/antigravity/plugin_data/memloom/memory.json`、`~/.gemini/antigravity-cli/plugin_data/memloom/memory.json`、`~/.gemini/antigravity-ide/plugin_data/memloom/memory.json`，并向后兼容旧版 `~/.gemini/config/plugin-data/memloom/memory.json` 与遗留 `dsh-memory` 路径）。
   - 只读探测 DSH profile（`package.json`、`node_modules`、`cordis.patch.yml`）与 AGY 插件目录（`~/.gemini/config/plugins/`、`plugins.json`、`config.json` 与运行时 `config.json`）的安装状态、版本号与启用/禁用状态，并在左侧宿主导航与「宿主配置」顶部卡片直观看板呈现；在桌面 UI 层以 DSH 与 Antigravity（AGY）为等权的一等宿主（新建库仅限尚未初始化的 AGY 库，DSH 库保持由宿主初始化）。
 - **双外层存储格式保真与损坏保护**：
   - 自动识别并无损往返序列化 DSH `dsh-unit`（`{ unit, global, tables }`，完整保留 `unit` 与 `global` 元数据）与 AGY `agy-flat` 两种封装格式。
@@ -65,7 +65,7 @@ pnpm --dir desktop run pack:win
 打包完成后将在 `dist/desktop-release/` 下生成向导式 Windows 安装程序（支持自定义安装路径、创建桌面与开始菜单快捷方式，卸载时保留 `%APPDATA%/memloom-desktop/` 用户数据）：
 
 ```text
-dist/desktop-release/memloom-desktop-0.2.3-win-x64-setup.exe
+dist/desktop-release/memloom-desktop-0.2.4-win-x64-setup.exe
 ```
 
 > [!TIP]

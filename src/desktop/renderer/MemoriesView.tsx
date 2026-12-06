@@ -87,7 +87,12 @@ function formatStamp(iso: string): string {
 }
 
 function formatHostCompact(client: DesktopClientInfo): string {
-  if (client.kind === 'agy') return 'AGY'
+  if (client.kind === 'agy') {
+    if (client.id === 'agy-cli') return 'AGY/CLI'
+    if (client.id === 'agy-ide') return 'AGY/IDE'
+    if (client.id === 'agy-legacy-config') return 'AGY/Legacy'
+    return 'AGY'
+  }
   if (client.kind === 'dsh') {
     return client.profileName !== undefined && client.profileName !== ''
       ? `DSH/${client.profileName}`

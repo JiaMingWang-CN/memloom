@@ -3,6 +3,7 @@ import {
   buildDreamPrompt,
   buildDreamSystemPrompt,
   DREAM_SYSTEM_PROMPT,
+  ORGANIZE_SYSTEM_PROMPT,
 } from '../../src/host/dream-prompt.ts'
 import { checkDreamHealth, type DreamHealth } from '../../src/host/dream-health.ts'
 import { MemoryId } from '../../src/shared/types.ts'
@@ -126,5 +127,11 @@ describe('dream prompt', () => {
     expect(prompt).toContain(
       '- [lesson|pending] Queued proposal (id: mem-pending, importance: 0.7)',
     )
+  })
+
+  it('requires dream and organize prompts to match the user/memory primary language', () => {
+    expect(DREAM_SYSTEM_PROMPT).toMatch(/primary language/i)
+    expect(DREAM_SYSTEM_PROMPT).toMatch(/bilingual/i)
+    expect(ORGANIZE_SYSTEM_PROMPT).toMatch(/primary language/i)
   })
 })

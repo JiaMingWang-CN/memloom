@@ -35,9 +35,10 @@ export interface DiscoveredStore {
   readonly pluginStatus?: HostPluginStatus
 }
 
-/** Result of resolving the default AGY store and any legacy `dsh-memory` candidate. */
+/** Result of resolving the default AGY store, additional host variants, and any legacy candidate. */
 export interface AgyDiscoveryResult {
   readonly primary: DiscoveredStore
+  readonly additional?: readonly DiscoveredStore[]
   readonly legacyCandidatePath?: string
 }
 

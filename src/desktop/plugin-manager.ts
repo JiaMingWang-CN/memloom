@@ -13,7 +13,6 @@ import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveAgyDataPaths } from '../agy/paths.ts'
 import { writeFileAtomic } from '../agy/storage.ts'
 import {
   isSafeRelativePath,
@@ -303,14 +302,9 @@ export class DesktopPluginManager {
       : path.join(this.homeDir, '.dsh')
   }
 
-  private resolveAgyStorePath(): string {
-    const agyPaths = resolveAgyDataPaths({
-      ...this.env,
-      MEMLOOM_DATA_DIR:
-        this.env.MEMLOOM_DATA_DIR?.trim() ||
-        path.join(this.homeDir, '.gemini', 'config', 'plugin-data', 'memloom'),
-    })
-    return agyPaths.storePath
+  private async resolveAgyStorePath(): Promise<string> {
+    const discovered = await this.platform.resolveDefaultAgyStore(this.env)
+    return discovered.primary.storePath
   }
 
   /** Enumerate all local DSH profiles under `$DSH_HOME/profiles/` with `desktop` first. */
@@ -341,7 +335,7 @@ export class DesktopPluginManager {
   async collectEnabledInstalledSyncTargets(): Promise<PendingPluginSyncTarget[]> {
     const targets: PendingPluginSyncTarget[] = []
 
-    const agyStatus = await probeAgyPluginStatus(this.homeDir, this.resolveAgyStorePath())
+    const agyStatus = await probeAgyPluginStatus(this.homeDir, await this.resolveAgyStorePath())
     if (agyStatus.installed && agyStatus.state === 'enabled') {
       targets.push({
         kind: 'agy',
@@ -660,7 +654,7 @@ export class DesktopPluginManager {
     // Fail-closed if host config.json or plugins.json is corrupted
     const { configJson, pluginsJson } = await this.ensureHostJsonReadable(geminiConfigDir)
 
-    const beforeStatus = await probeAgyPluginStatus(this.homeDir, this.resolveAgyStorePath())
+    const beforeStatus = await probeAgyPluginStatus(this.homeDir, await this.resolveAgyStorePath())
     const wasInstalled = beforeStatus.installed
 
     // Verify source plugin.json before touching target
@@ -810,7 +804,7 @@ export class DesktopPluginManager {
     }
 
     await this.registry.refreshDiscovery()
-    const pluginStatus = await probeAgyPluginStatus(this.homeDir, this.resolveAgyStorePath())
+    const pluginStatus = await probeAgyPluginStatus(this.homeDir, await this.resolveAgyStorePath())
     return {
       kind: 'agy',
       action: 'install',
@@ -874,7 +868,7 @@ export class DesktopPluginManager {
     )
 
     await this.registry.refreshDiscovery()
-    const pluginStatus = await probeAgyPluginStatus(this.homeDir, this.resolveAgyStorePath())
+    const pluginStatus = await probeAgyPluginStatus(this.homeDir, await this.resolveAgyStorePath())
     return {
       kind: 'agy',
       action: 'uninstall',

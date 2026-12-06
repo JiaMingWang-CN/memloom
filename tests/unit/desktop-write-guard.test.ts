@@ -180,27 +180,76 @@ describe('createWin32PlatformAdapter and platform factory', () => {
     ])
   })
 
-  it('resolves AGY default store and exposes legacyCandidatePath when primary is missing and legacy exists', async () => {
+  it('resolves AGY real host paths (antigravity/antigravity-cli/antigravity-ide), legacy fallback, and legacyCandidatePath', async () => {
     const home = makeTempDir()
-    const legacyDir = join(home, '.gemini', 'config', 'plugin-data', 'dsh-memory')
-    mkdirSync(legacyDir, { recursive: true })
-    const legacyPath = join(legacyDir, 'memory.json')
-    writeFileSync(legacyPath, '{}', 'utf8')
+    const legacyDshMemDir = join(home, '.gemini', 'config', 'plugin-data', 'dsh-memory')
+    mkdirSync(legacyDshMemDir, { recursive: true })
+    const legacyDshMemPath = join(legacyDshMemDir, 'memory.json')
+    writeFileSync(legacyDshMemPath, '{}', 'utf8')
 
     const adapter = createWin32PlatformAdapter({ homeDir: home })
     const discovered = await adapter.resolveDefaultAgyStore({})
     expect(discovered.primary).toMatchObject({
       id: 'agy-default',
       kind: 'agy',
-      storePath: join(home, '.gemini', 'config', 'plugin-data', 'memloom', 'memory.json'),
+      storePath: join(home, '.gemini', 'antigravity', 'plugin_data', 'memloom', 'memory.json'),
     })
-    expect(discovered.legacyCandidatePath).toBe(legacyPath)
+    expect(discovered.legacyCandidatePath).toBe(legacyDshMemPath)
+    expect(discovered.additional ?? []).toEqual([])
 
-    // Once primary store exists, legacyCandidatePath is no longer surfaced
-    mkdirSync(join(home, '.gemini', 'config', 'plugin-data', 'memloom'), { recursive: true })
-    writeFileSync(discovered.primary.storePath, '{}', 'utf8')
-    const afterPrimaryExists = await adapter.resolveDefaultAgyStore({})
-    expect(afterPrimaryExists.legacyCandidatePath).toBeUndefined()
+    // Backward-compatible fallback: when only legacy config/plugin-data/memloom exists, primary adopts it
+    const legacyConfigMemDir = join(home, '.gemini', 'config', 'plugin-data', 'memloom')
+    mkdirSync(legacyConfigMemDir, { recursive: true })
+    const legacyConfigMemPath = join(legacyConfigMemDir, 'memory.json')
+    writeFileSync(legacyConfigMemPath, '{}', 'utf8')
+    const fallbackToLegacyConfig = await adapter.resolveDefaultAgyStore({})
+    expect(fallbackToLegacyConfig.primary.storePath).toBe(legacyConfigMemPath)
+    expect(fallbackToLegacyConfig.legacyCandidatePath).toBeUndefined()
+
+    // Once real AGY Desktop, CLI, and IDE stores exist, Desktop is primary and CLI/IDE/Legacy Config appear in additional
+    const agyDesktopPath = join(
+      home,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'memloom',
+      'memory.json',
+    )
+    const agyCliPath = join(
+      home,
+      '.gemini',
+      'antigravity-cli',
+      'plugin_data',
+      'memloom',
+      'memory.json',
+    )
+    const agyIdePath = join(
+      home,
+      '.gemini',
+      'antigravity-ide',
+      'plugin_data',
+      'memloom',
+      'memory.json',
+    )
+    mkdirSync(join(home, '.gemini', 'antigravity', 'plugin_data', 'memloom'), { recursive: true })
+    mkdirSync(join(home, '.gemini', 'antigravity-cli', 'plugin_data', 'memloom'), {
+      recursive: true,
+    })
+    mkdirSync(join(home, '.gemini', 'antigravity-ide', 'plugin_data', 'memloom'), {
+      recursive: true,
+    })
+    writeFileSync(agyDesktopPath, '{}', 'utf8')
+    writeFileSync(agyCliPath, '{}', 'utf8')
+    writeFileSync(agyIdePath, '{}', 'utf8')
+
+    const multiHost = await adapter.resolveDefaultAgyStore({})
+    expect(multiHost.primary.storePath).toBe(agyDesktopPath)
+    expect(multiHost.legacyCandidatePath).toBeUndefined()
+    expect(multiHost.additional?.map((s) => ({ id: s.id, storePath: s.storePath }))).toEqual([
+      { id: 'agy-cli', storePath: agyCliPath },
+      { id: 'agy-ide', storePath: agyIdePath },
+      { id: 'agy-legacy-config', storePath: legacyConfigMemPath },
+    ])
   })
 
   it('exposes darwin and linux conservative fail-closed stubs via createPlatformAdapter', async () => {

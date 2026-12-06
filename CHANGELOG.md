@@ -9,12 +9,18 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-06
+
 ### Changed
 
+- Aligned Dream and Organize system prompts (`src/core/dream-prompt.ts`) with the primary language of the user's episodes/memories (while preserving verbatim code identifiers, file paths, commands, error codes, and proper nouns, and encouraging bilingual search tags when helpful) to prevent Chinese BM25 recall misses caused by English-language drift.
 - Kept `zod` aligned with the DSH packages (`4.6.6`) instead of overriding via `pnpm-workspace.yaml`, fenced Dependabot's `zod` ignore rule to version updates only (keeping security alerts enabled), and documented the `zod`/DSH alignment rule in `CONTRIBUTING.md` and `src/remote-spec.ts`.
 
 ### Fixed
 
+- Fixed AGY default data-path resolution and Memloom Desktop store discovery (`src/agy/paths.ts`, `src/desktop/platform/win32.ts`, `src/desktop/registry.ts`, `src/desktop/plugin-manager.ts`) to use the real Antigravity `plugin_data` locations (`~/.gemini/antigravity/plugin_data/memloom`, plus automatic discovery of existing `antigravity-cli` and `antigravity-ide` stores) while preserving backward-compatible fallback for legacy `~/.gemini/config/plugin-data/memloom`.
+- Unified aborted/cancelled/interrupted turn filtering in `src/core/capture-filter.ts` (`isInterruptedTurnOutcome`) and wired it into DSH `src/host/capture.ts` and AGY `src/agy/transcript-capture.ts`, fixing DSH `outcome: "aborted"` turns leaking into the episode queue without user corrections.
+- Hardened AGY `transcript.jsonl` capture and `Stop` hook (`src/agy/transcript-capture.ts`, `src/agy/hook-cli.ts`) to suppress dream/organize subagent self-capture (even when reporting back via `send_message`), skip empty-prompt noise turns without file edits/failures/corrections, advance `turn` numbers monotonically across multi-stop continuations, and avoid setting `pendingAutoDreamCheck` on inferred subagent sessions.
 - Bounded hung CI workflow steps with explicit job/step timeouts and cancelled superseded pull-request runs in `.github/workflows/ci.yml`.
 - Invoked `pnpm pack` via `spawnSync` shell matching `pack-check` on Windows CI runners in `scripts/build-desktop-plugins.mjs`, and skipped private local design-spec assertions in `tests/unit/docs-consistency.test.ts` when `docs/specs/` is absent.
 
@@ -213,7 +219,8 @@ The project is in 0.x development and has not published a stable release.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.0...v0.2.1

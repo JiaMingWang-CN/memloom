@@ -6,7 +6,13 @@ import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveAgyDataPaths } from '../../agy/paths.ts'
+import {
+  AGY_CLI_DATA_REL,
+  AGY_DESKTOP_DATA_REL,
+  AGY_IDE_DATA_REL,
+  LEGACY_AGY_CONFIG_DATA_REL,
+  resolveAgyDataPaths,
+} from '../../agy/paths.ts'
 import type {
   AgyDiscoveryResult,
   DiscoveredStore,
@@ -153,6 +159,12 @@ export function parseWin32ProcessOutput(rawJson: string): DshProcessProbeResult 
     uncertain: false,
     matchedProcesses,
   }
+}
+
+function sameResolvedPath(left: string, right: string): boolean {
+  const a = path.resolve(left)
+  const b = path.resolve(right)
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -600,50 +612,111 @@ export async function discoverDefaultDshStores(
 
 /**
  * Shared AGY default store discovery helper.
- * Exposes `legacyCandidatePath` when the primary store is missing and the legacy
- * `dsh-memory` store file exists.
+ * Prefers the real Antigravity Desktop `plugin_data` store (`~/.gemini/antigravity/plugin_data/memloom/memory.json`),
+ * falls back to the legacy `~/.gemini/config/plugin-data/memloom/memory.json` path when only the legacy
+ * file exists, surfaces any additional existing AGY CLI / IDE / legacy-config stores in `additional`,
+ * and exposes `legacyCandidatePath` when the primary store is missing and a legacy `dsh-memory` store exists.
  */
 export async function discoverDefaultAgyStore(
   homeDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<AgyDiscoveryResult> {
-  const agyPaths = hasAgyEnvOverride(env)
-    ? resolveAgyDataPaths(env)
-    : resolveAgyDataPaths({
-        ...env,
-        MEMLOOM_DATA_DIR: path.join(homeDir, '.gemini', 'config', 'plugin-data', 'memloom'),
-      })
+  if (hasAgyEnvOverride(env)) {
+    const agyPaths = resolveAgyDataPaths(env)
+    const pluginStatus = await probeAgyPluginStatus(homeDir, agyPaths.storePath)
+    const primary: DiscoveredStore = {
+      id: 'agy-default',
+      name: 'AGY (Default)',
+      kind: 'agy',
+      storePath: agyPaths.storePath,
+      pluginStatus,
+    }
+    if (await fileExists(primary.storePath)) {
+      return { primary }
+    }
+    const legacyCandidates = [
+      path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', 'dsh-memory', 'memory.json'),
+      path.join(homeDir, '.gemini', 'config', 'plugin-data', 'dsh-memory', 'memory.json'),
+    ]
+    for (const legacyPath of legacyCandidates) {
+      if (!sameResolvedPath(legacyPath, primary.storePath) && (await fileExists(legacyPath))) {
+        return { primary, legacyCandidatePath: legacyPath }
+      }
+    }
+    return { primary }
+  }
 
-  const pluginStatus = await probeAgyPluginStatus(homeDir, agyPaths.storePath)
+  const desktopStorePath = path.join(homeDir, ...AGY_DESKTOP_DATA_REL, 'memory.json')
+  const cliStorePath = path.join(homeDir, ...AGY_CLI_DATA_REL, 'memory.json')
+  const ideStorePath = path.join(homeDir, ...AGY_IDE_DATA_REL, 'memory.json')
+  const legacyConfigStorePath = path.join(homeDir, ...LEGACY_AGY_CONFIG_DATA_REL, 'memory.json')
+
+  const [desktopExists, cliExists, ideExists, legacyConfigExists] = await Promise.all([
+    fileExists(desktopStorePath),
+    fileExists(cliStorePath),
+    fileExists(ideStorePath),
+    fileExists(legacyConfigStorePath),
+  ])
+
+  const primaryStorePath =
+    desktopExists || !legacyConfigExists ? desktopStorePath : legacyConfigStorePath
+  const primaryExists = desktopExists || legacyConfigExists
+  const primaryPluginStatus = await probeAgyPluginStatus(homeDir, primaryStorePath)
+
   const primary: DiscoveredStore = {
     id: 'agy-default',
     name: 'AGY (Default)',
     kind: 'agy',
-    storePath: agyPaths.storePath,
-    pluginStatus,
+    storePath: primaryStorePath,
+    pluginStatus: primaryPluginStatus,
   }
 
-  const primaryExists = await fileExists(primary.storePath)
+  const extraCandidates: { id: string; name: string; storePath: string; exists: boolean }[] = [
+    { id: 'agy-cli', name: 'AGY (CLI)', storePath: cliStorePath, exists: cliExists },
+    { id: 'agy-ide', name: 'AGY (IDE)', storePath: ideStorePath, exists: ideExists },
+    {
+      id: 'agy-legacy-config',
+      name: 'AGY (Legacy Config)',
+      storePath: legacyConfigStorePath,
+      exists: desktopExists && legacyConfigExists,
+    },
+  ]
+
+  const additional: DiscoveredStore[] = []
+  for (const candidate of extraCandidates) {
+    if (!candidate.exists) continue
+    if (sameResolvedPath(candidate.storePath, primary.storePath)) continue
+    additional.push({
+      id: candidate.id,
+      name: candidate.name,
+      kind: 'agy',
+      storePath: candidate.storePath,
+      pluginStatus: await probeAgyPluginStatus(homeDir, candidate.storePath),
+    })
+  }
+
   if (primaryExists) {
-    return { primary }
+    return additional.length > 0 ? { primary, additional } : { primary }
   }
 
-  const legacyPath = path.join(
-    homeDir,
-    '.gemini',
-    'config',
-    'plugin-data',
-    'dsh-memory',
-    'memory.json',
-  )
-  if (
-    path.resolve(legacyPath) !== path.resolve(primary.storePath) &&
-    (await fileExists(legacyPath))
-  ) {
-    return { primary, legacyCandidatePath: legacyPath }
+  const legacyDshMemCandidates = [
+    path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', 'dsh-memory', 'memory.json'),
+    path.join(homeDir, '.gemini', 'config', 'plugin-data', 'dsh-memory', 'memory.json'),
+  ]
+  for (const legacyPath of legacyDshMemCandidates) {
+    if (
+      path.resolve(legacyPath) !== path.resolve(primary.storePath) &&
+      (await fileExists(legacyPath))
+    ) {
+      return {
+        primary,
+        ...(additional.length > 0 ? { additional } : {}),
+        legacyCandidatePath: legacyPath,
+      }
+    }
   }
 
-  return { primary }
+  return additional.length > 0 ? { primary, additional } : { primary }
 }
 
 /** Create the Windows {@link PlatformAdapter} implementation. */

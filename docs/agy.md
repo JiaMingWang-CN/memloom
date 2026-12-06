@@ -62,7 +62,7 @@ AGY 适配层按以下顺序解析数据存储路径（优先取第一个非空�
 1. `MEMLOOM_STORE_PATH`（向后兼容旧变量 `DSH_MEMORY_STORE_PATH`）：直接指定主存储 JSON 文件路径（其所在目录同时作为数据目录）。
 2. `MEMLOOM_DATA_DIR`（向后兼容旧变量 `DSH_MEMORY_DATA_DIR`）：指定插件数据目录（使用 `<dir>/memory.json`）。
 3. `PLUGIN_DATA`：AGY 宿主自动注入的插件数据目录（使用 `${PLUGIN_DATA}/memory.json`）。
-4. 兜底目录（未设置上述环境变量时）：`~/.gemini/config/plugin-data/memloom/memory.json`。
+4. 兜底目录（未设置上述环境变量时）：`~/.gemini/antigravity/plugin_data/memloom/memory.json`（与 Antigravity Desktop 实际 `PLUGIN_DATA` 布局一致；Antigravity CLI / IDE 分别对应 `~/.gemini/antigravity-cli/plugin_data/memloom/` 与 `~/.gemini/antigravity-ide/plugin_data/memloom/`，如需跨 AGY 变体共享同一记忆库，可显式设置 `MEMLOOM_DATA_DIR`）。
 
 ### `${PLUGIN_DATA}` 目录结构
 

@@ -54,6 +54,7 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
     '- Skip parameter constraints already stated in the tool definitions (required parameters, argument formats and return shapes).',
     '- Never write secrets such as API keys, tokens, passwords or private keys; record only where the credential is configured.',
     '- Every memory must include at least one sourceEpisodeIds entry citing a supplied episode; never shorten an episode id.',
+    '- Match the primary language of the user messages in the supplied episodes for title, body, and tags (for example, write Chinese titles and bodies for Chinese sessions); keep code identifiers, file paths, CLI commands, error codes, and proper nouns verbatim, and include bilingual keywords in tags when helpful for search.',
     allowWorklog
       ? '- Keep titles short and bodies concise Markdown. Types are lesson (a reusable rule), wiki (project knowledge), preference (a stable user preference) and worklog (a daily summary).'
       : '- Do NOT output type "worklog" memories because worklog capture is disabled. Keep titles short and bodies concise Markdown. Types are lesson (a reusable rule), wiki (project knowledge) and preference (a stable user preference).',
@@ -124,6 +125,7 @@ export const ORGANIZE_SYSTEM_PROMPT = [
   '- Every output MUST include a non-empty supersedes array of the exact ids of the memories it replaces.',
   '- Do not output a memory that merely repeats one existing memory; leave memories that need no change untouched.',
   '- One topic per memory; keep titles short and bodies concise Markdown.',
+  '- Preserve the primary language of the supplied memories for title, body, and tags; keep code identifiers, file paths, CLI commands, error codes, and proper nouns verbatim.',
   '- Never write secrets such as API keys, tokens, passwords or private keys; record only where the credential is configured.',
 ].join('\n')
 

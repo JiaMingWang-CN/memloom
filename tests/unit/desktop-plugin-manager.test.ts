@@ -457,4 +457,55 @@ describe('DesktopPluginManager', () => {
     await firstDone
     expect(pm.isBusy()).toBe(false)
   })
+
+  it('respects legacy config/plugin-data disabled config and PLUGIN_DATA env override in collectEnabledInstalledSyncTargets', async () => {
+    const { root, homeDir, platform, registry } = await setupEnv()
+    const bundled = await createFakeBundled(root, '0.2.3')
+
+    // Install AGY plugin under ~/.gemini/config/plugins/memloom
+    const legacyDataDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'memloom')
+    await fs.mkdir(legacyDataDir, { recursive: true })
+    await fs.writeFile(
+      path.join(legacyDataDir, 'memory.json'),
+      '{"name":"memory","version":1,"memories":{}}',
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(legacyDataDir, 'config.json'),
+      JSON.stringify({ enabled: false }),
+      'utf8',
+    )
+
+    const pmLegacy = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env: {},
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+    })
+    const installRes = await pmLegacy.installBundled({ kind: 'agy' })
+    expect(installRes.pluginStatus.state).toBe('disabled')
+    const legacyTargets = await pmLegacy.collectEnabledInstalledSyncTargets()
+    expect(legacyTargets.some((t) => t.kind === 'agy')).toBe(false)
+
+    // When PLUGIN_DATA points to an enabled data dir, env override takes precedence
+    const customPluginData = path.join(root, 'custom-plugin-data')
+    await fs.mkdir(customPluginData, { recursive: true })
+    await fs.writeFile(
+      path.join(customPluginData, 'config.json'),
+      JSON.stringify({ enabled: true }),
+      'utf8',
+    )
+    const pmEnv = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env: { PLUGIN_DATA: customPluginData },
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+    })
+    const envTargets = await pmEnv.collectEnabledInstalledSyncTargets()
+    expect(envTargets.some((t) => t.kind === 'agy')).toBe(true)
+  })
 })

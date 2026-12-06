@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AgyConfigStore } from '../../src/agy/config-store.ts'
 import { handleHookEvent, resolveHookTargetTool, runHookCli } from '../../src/agy/hook-cli.ts'
 import { resolveAgyDataPaths } from '../../src/agy/paths.ts'
+import { AgySessionStateStore } from '../../src/agy/session-state.ts'
 import { FileMemoryDomain } from '../../src/agy/storage.ts'
 import { SENSITIVE_TOOL_NAMES } from '../../src/agy/tools.ts'
 import { HOST_CONTEXT_ARG_KEY, verifyHostContextNonce } from '../../src/agy/workspace-resolver.ts'
@@ -1000,5 +1001,66 @@ describe('handleHookEvent — Stop & CLI', () => {
       env,
     )
     expect(cooledDown).toEqual({})
+
+    // A dream-runner subagent Stop turn must NOT create episodes or flag pendingAutoDreamCheck
+    const dreamSubTranscript = join(dataDir, 'transcript-dream-sub.jsonl')
+    writeFileSync(
+      dreamSubTranscript,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: 'Running dream commit and reporting back.',
+          tool_calls: [
+            {
+              name: 'call_mcp_tool',
+              args: {
+                ServerName: 'memloom_memory',
+                ToolName: 'memory_dream_commit',
+                Arguments: {},
+              },
+            },
+            {
+              name: 'send_message',
+              args: { Recipient: 'parent-1', Message: 'Dream completed' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'SYSTEM',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '{}',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: 'sent',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await handleHookEvent(
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-dream-sub-runner',
+        workspacePaths: ['/ws/auto'],
+        transcriptPath: dreamSubTranscript,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      env,
+    )
+    const subSessionState = await new AgySessionStateStore(join(dataDir, 'sessions')).read(
+      'conv-dream-sub-runner',
+    )
+    expect(subSessionState?.pendingAutoDreamCheck).not.toBe(true)
   })
 })

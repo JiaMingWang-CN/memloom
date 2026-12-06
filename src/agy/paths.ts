@@ -4,11 +4,20 @@
  * Resolves paths strictly in priority order:
  * `MEMLOOM_STORE_PATH` > `DSH_MEMORY_STORE_PATH` >
  * `MEMLOOM_DATA_DIR` > `DSH_MEMORY_DATA_DIR` > `PLUGIN_DATA` >
- * `~/.gemini/config/plugin-data/memloom`.
+ * `~/.gemini/antigravity/plugin_data/memloom`.
  * @module memloom/agy/paths
  */
 import os from 'node:os'
 import path from 'node:path'
+
+/** Standard Antigravity Desktop plugin data directory segments under `~`. */
+export const AGY_DESKTOP_DATA_REL = ['.gemini', 'antigravity', 'plugin_data', 'memloom'] as const
+/** Standard Antigravity CLI plugin data directory segments under `~`. */
+export const AGY_CLI_DATA_REL = ['.gemini', 'antigravity-cli', 'plugin_data', 'memloom'] as const
+/** Standard Antigravity IDE plugin data directory segments under `~`. */
+export const AGY_IDE_DATA_REL = ['.gemini', 'antigravity-ide', 'plugin_data', 'memloom'] as const
+/** Legacy pre-0.2.4 fallback directory segments under `~`. */
+export const LEGACY_AGY_CONFIG_DATA_REL = ['.gemini', 'config', 'plugin-data', 'memloom'] as const
 
 /** Resolved file-system paths used by the AGY adapter. */
 export interface AgyDataPaths {
@@ -48,7 +57,7 @@ export function resolveAgyDataPaths(env: NodeJS.ProcessEnv = process.env): AgyDa
     dataDir =
       dirOverride !== undefined
         ? path.resolve(dirOverride)
-        : path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'memloom')
+        : path.join(os.homedir(), ...AGY_DESKTOP_DATA_REL)
     storePath = path.join(dataDir, 'memory.json')
   }
 
