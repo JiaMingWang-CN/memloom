@@ -84,5 +84,13 @@ export const MEMORY_REMOTE_SPEC: TypertRemoteSpec = {
   },
 }
 
-/** Mountable Client contribution and Host descriptor source for the namespace. */
+/**
+ * Mountable Client contribution and Host descriptor source for the namespace.
+ *
+ * The `zod` passed here must be the exact version the `@deepseek-ai/dsh-*`
+ * packages pin (see the dependency policy in CONTRIBUTING.md). A different root
+ * version makes pnpm install a second copy, and `createTypertRemoteInfo`
+ * rejects it at this call with TS2345 because the two copies expose
+ * structurally unrelated types.
+ */
 export const MEMORY_REMOTE: TypertRemoteInfo = createTypertRemoteInfo(MEMORY_REMOTE_SPEC, z)

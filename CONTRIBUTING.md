@@ -22,6 +22,10 @@ pnpm format:check
 
 Every change must pass lint, typecheck, tests, build and formatting before review. New behavior needs tests; bug fixes need a test that fails without the fix. Do not claim verification that was not run.
 
+## Dependency policy
+
+`zod` must match the exact version pinned by the `@deepseek-ai/dsh-*` packages it runs beside (currently `4.6.6` for DSH `0.2.2-rc.5`). Those packages declare `zod` as a plain dependency with an exact version, so a differing root version makes pnpm install two copies and `createTypertRemoteInfo` then rejects the root instance at `src/remote-spec.ts` with TS2345. Dependabot ignores `zod` for this reason: re-align it only when retargeting DSH, and never force it with a pnpm override — an override does not travel with the published `.tgz`, so the shipped plugin would still pull its own copy next to the host's.
+
 ## Commit convention
 
 Use Conventional Commits in English:

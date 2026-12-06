@@ -15,6 +15,17 @@ updates:
       - dependency-name: '*'
         update-types:
           - version-update:semver-major
+      # zod must stay on the exact version pinned by the @deepseek-ai/dsh-*
+      # packages (4.6.6 for DSH 0.2.2-rc.5). Bumping zod alone installs a second
+      # copy next to the host's and breaks the typert remote-spec type check.
+      # Re-align zod only when retargeting DSH itself.
+      # All three update-types are named so this fences off version updates only:
+      # a bare dependency-name rule would also suppress security updates.
+      - dependency-name: 'zod'
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
   - package-ecosystem: github-actions
     directory: /
     schedule:

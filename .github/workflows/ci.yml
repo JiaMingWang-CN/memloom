@@ -5,10 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+# Cancel superseded pull-request runs. Main pushes share one group, so a third
+# rapid push can still displace a queued (not running) main run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     name: Verify (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
+    # A normal run finishes in under two minutes; this only bounds a hung step.
+    # It cannot rescue a runner-acquisition stall, which fails before any step.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -24,9 +33,11 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        timeout-minutes: 5
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+        timeout-minutes: 8
       - run: pnpm build
       - run: pnpm build:agy
       - run: pnpm build:desktop
