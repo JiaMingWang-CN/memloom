@@ -15,7 +15,7 @@
 
 [项目简介](#项目简介) · [使用场景](#使用场景) · [工作方式](#工作方式) · [管理体验](#管理体验) · [隐私与安全](#隐私与安全) · [安装](#安装) · [配置](#配置) · [架构说明](#架构说明) · [发布说明](#发布说明) · [FAQ](#faq)
 
-[![Status](https://img.shields.io/badge/status-0.2.4--dev-blue)](#开发进度)
+[![Status](https://img.shields.io/badge/status-0.3.0--dev-blue)](#开发进度)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#安装)
 [![License](https://img.shields.io/badge/license-MIT-green)](#许可证)
 [![Local first](https://img.shields.io/badge/data-local--first-brightgreen)](#隐私与安全)
@@ -23,7 +23,7 @@
 </div>
 
 > [!NOTE]
-> **当前为 `0.2.4` 开发版本（0.x），仅通过 GitHub Releases 分发（含 Antigravity 原生插件、DSH Bundle 与 Memloom Desktop 独立桌面端），不发布 npm 包。**
+> **当前为 `0.3.0` 开发版本（0.x），仅通过 GitHub Releases 分发（含 Antigravity 原生插件、DSH Bundle 与 Memloom Desktop 独立桌面端），不发布 npm 包。**
 >
 > 本文描述的能力与当前仓库实现保持同步；在达到正式稳定版前，界面、配置与行为仍可能调整。完整核对清单见 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
@@ -169,7 +169,7 @@ Dreaming 的可靠性行为（已实现）：
 
 ## 管理体验
 
-`0.2.4` 提供三种互补的管理方式，覆盖多端协同桌面台、宿主内置界面与对话内工作流：
+`0.3.0` 提供三种互补的管理方式，覆盖多端协同桌面台、宿主内置界面与对话内工作流：
 
 ### 1. Memloom Desktop（跨宿主独立桌面客户端）
 
@@ -256,13 +256,13 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 ## 安装
 
-> memloom **仅通过 GitHub 仓库与 GitHub Releases 分发（不发布 npm 包）**。`0.2.4` 仍处于 0.x 开发阶段。
+> memloom **仅通过 GitHub 仓库与 GitHub Releases 分发（不发布 npm 包）**。`0.3.0` 仍处于 0.x 开发阶段。
 
-**通用环境要求**：Node.js `>=24.9.0`（从源码构建需额外准备 `pnpm`）。各端产物从 [GitHub Releases v0.2.4](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.2.4) 获取或本地构建，三端产物互不混用且隔离校验：
+**通用环境要求**：Node.js `>=24.9.0`（从源码构建需额外准备 `pnpm`）。各端产物从 [GitHub Releases v0.3.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.3.0) 获取或本地构建，三端产物互不混用且隔离校验：
 
 ### 方式 A：Antigravity（AGY）原生插件
 
-- **从 Release 安装（推荐）**：下载 [`memloom-agy-plugin-0.2.4.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.2.4/memloom-agy-plugin-0.2.4.zip)，解压至 `~/.gemini/config/plugins/memloom` 并在 `plugins.json` 中启用（零外部 `node_modules` 依赖，仅需本机 Node.js）。
+- **从 Release 安装（推荐）**：下载 [`memloom-agy-plugin-0.3.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-agy-plugin-0.3.0.zip)，解压至 `~/.gemini/config/plugins/memloom` 并在 `plugins.json` 中启用（零外部 `node_modules` 依赖，仅需本机 Node.js）。
 - **从源码构建**：
   ```bash
   git clone https://github.com/JiaMingWang-CN/memloom.git
@@ -276,20 +276,20 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 - **从 Release 安装（推荐）**：
   ```bash
-  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.2.4/memloom-0.2.4.tgz
+  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-0.3.0.tgz
   ```
-  也可下载 `memloom-0.2.4.tgz` 后在 DSH 的 Plugins 页面手动安装，完成后重启 DSH。
+  也可下载 `memloom-0.3.0.tgz` 后在 DSH 的 Plugins 页面手动安装，完成后重启 DSH。
 - **从源码构建与调试**：
   ```bash
   pnpm build          # 产出 dist/host 与 dist/client.js
   dsh plugin --profile desktop add link:./
-  # 或执行 pnpm pack 生成 memloom-0.2.4.tgz
+  # 或执行 pnpm pack 生成 memloom-0.3.0.tgz
   ```
   最小 patch 配置示例见 [`examples/cordis.patch.yml`](examples/cordis.patch.yml)，卸载可执行 `dsh plugin --profile desktop remove memloom`。
 
 ### 方式 C：Memloom Desktop（独立桌面客户端）
 
-- **Windows `win-x64` 安装程序**：下载 Release 中的 [`memloom-desktop-0.2.4-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.2.4/memloom-desktop-0.2.4-win-x64-setup.exe) 安装运行（支持同时发现并管理本机 AGY 与 DSH 记忆库）。
+- **Windows `win-x64` 安装程序**：下载 Release 中的 [`memloom-desktop-0.3.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-desktop-0.3.0-win-x64-setup.exe) 安装运行（支持同时发现并管理本机 AGY 与 DSH 记忆库）。
 - **免签名本地浏览器应用模式 / 源码打包**：
   ```bash
   pnpm run start:desktop   # 通过本机 Node.js + Edge App 窗口零拦截启动（共享 desktop-state.json）
@@ -298,7 +298,19 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
   pnpm --dir desktop install && pnpm --dir desktop run pack:win
   ```
 
-详见 [`docs/agy.md`](docs/agy.md) 与 [`docs/desktop.md`](docs/desktop.md)。
+### 方式 D：Hermes Agent 原生插件（薄插件 + MCP Server）
+
+在仓库根目录构建并将 `.hermes-plugin/` 挂载至 `<HERMES_HOME>/plugins/memloom`，启用插件后执行非交互式 `setup`：
+
+```bash
+pnpm run build:hermes && pnpm run pack:hermes:check
+hermes plugins enable memloom/.hermes-plugin
+hermes memloom setup
+```
+
+支持多 Profile 共享全局 `preference` + 隔离 `workspace`、双 `pre_tool_call` 安全门禁（`approvals.mode: off` / `--yolo` 下 4 类高危操作强制 `block` 并引导 `/memloom`）、后台异步轮次捕获与可配置模型/提供商/思考强度的 `ctx.llm` 两阶段 Dreaming。
+
+详见 [`docs/agy.md`](docs/agy.md)、[`docs/hermes.md`](docs/hermes.md) 与 [`docs/desktop.md`](docs/desktop.md)。
 
 ## 快速开始
 
@@ -319,7 +331,7 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 ## 配置
 
-共享内核配置默认值由 [`src/core/config.ts`](src/core/config.ts) 统一定义，完整字段见 [`docs/configuration.md`](docs/configuration.md)。`0.2.4` 的关键默认行为：
+共享内核配置默认值由 [`src/core/config.ts`](src/core/config.ts) 统一定义，完整字段见 [`docs/configuration.md`](docs/configuration.md)。`0.3.0` 的关键默认行为：
 
 | 配置 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -330,7 +342,7 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 | `redactSecrets` | `true` | 持久化前执行秘密脱敏。 |
 | `injectForSubagents` | `false` | 默认不给每个子任务注入固定上下文。 |
 
-在 AGY 中可通过 `${PLUGIN_DATA}/config.json` 或 **Memloom Desktop** 宿主配置页可视化调整全部 23 项配置；在 DSH 中可通过 profile patch YAML 覆盖：
+在 AGY 中可通过 `${PLUGIN_DATA}/config.json` 或 **Memloom Desktop** 宿主配置页可视化调整全部 24 项配置；在 DSH 中可通过 profile patch YAML 覆盖：
 
 ```yaml
 - insert:
@@ -349,10 +361,11 @@ memloom 采用同仓共享内核的多宿主分层架构，核心记忆引擎（
 - **Shared Core（`src/core/` + `src/shared/`）**：承载 6 表领域模型（记忆、episode、dream、审计、操作日志、会话游标）、BM25 检索、操作日志崩溃恢复、容量与脱敏策略、导入导出与两阶段 Dream/Organize 引擎。
 - **AGY 原生插件（`src/agy/`）**：以跨进程 `.memory.lock` 文件锁 JSON 存储（`${PLUGIN_DATA}/memory.json`）、20 个分级 MCP 工具、统一 Hooks（`PreInvocation` / `Stop` / `PreToolUse`）及内置 Skills 打包为自包含目录 `dist/agy-plugin/`。
 - **DSH 插件（`src/host/` + `src/client/`）**：以单一 `MemoryService` 注册 `memory` 服务（持久化至 `storageDomain`，默认 `$DSH_HOME/storages/memory.json`），提供 6 个原生工具、`/memory` 命令与 Settings → Memory 管理页（`ctx.remote.memory.*`）。
+- **Hermes Agent 插件（`.hermes-plugin/` + `src/hermes/`）**：以纯 Python 3.11+ 标准库薄插件复用 20 个 Stdio MCP 工具，实现多 Profile 双域存储（共享 `global.json` + 隔离 `memory.json`）、双 `pre_tool_call` 安全门禁（含 `approvals.mode: off` 强制 `block`）、`/memloom` 人工通道、异步轮次捕获与可配置 `auxiliary.memloom_dream` 的 `ctx.llm` 后台两阶段 Dreaming（[`docs/hermes.md`](docs/hermes.md)）。
 - **Memloom Desktop（`src/desktop/` + `desktop/`）**：采用独立桌面设计系统（`--ml-*` 双主题浮岛工作台、自定义精工控件与官方 DSH / AGY 宿主标识），以无损双格式读写（`dsh-unit` 与 `agy-flat`）、DSH 运行态只读写保护（`WriteGuard`）、写前自动快照备份、跨端聚合检索与跨库迁移桥构建 Electron 桌面客户端。
 - **一致性与兼容性**：多表写入均通过 `operations` 状态机与 `contentRevision` 乐观并发控制实现崩溃恢复；兼容导入旧版 `dsh-memory` 导出 JSON。
 
-详见 [`docs/architecture.md`](docs/architecture.md)、[`docs/agy.md`](docs/agy.md)、[`docs/desktop.md`](docs/desktop.md)、[`docs/memory-model.md`](docs/memory-model.md)、[`docs/dreaming.md`](docs/dreaming.md) 与 [`docs/security.md`](docs/security.md)。
+详见 [`docs/architecture.md`](docs/architecture.md)、[`docs/agy.md`](docs/agy.md)、[`docs/hermes.md`](docs/hermes.md)、[`docs/desktop.md`](docs/desktop.md)、[`docs/memory-model.md`](docs/memory-model.md)、[`docs/dreaming.md`](docs/dreaming.md) 与 [`docs/security.md`](docs/security.md)。
 
 ## 明确不做什么
 
@@ -368,13 +381,14 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 
 ## 开发进度
 
-仓库当前处于 **`0.2.4` 开发版本（0.x）**，已实现并完成自动化测试的范围包括：
+仓库当前处于 **`0.3.0` 开发版本（0.x）**，已实现并完成自动化测试的范围包括：
 
 - 零宿主依赖共享核心（`src/core/`）：领域存储、CRUD、作用域隔离、版本控制、操作日志、审计、容量控制、导入导出与崩溃恢复；
 - 本地 BM25 检索、新会话记忆索引注入（基线与可选增量刷新）、Episode 白名单捕获、条件 `worklog(turn)`、口头“记住”直接写入与 Dreaming / Organize 整理闭环；
 - Dream 队列启动恢复与冷会话启动对账、失败分类/退避/进程内暂停、健康检查、证据分级、worklog 预算、强密钥拒写与按批撤销；
 - **Antigravity（AGY）原生插件**：跨进程文件锁持久化、20 个分级 MCP 工具、`PreInvocation`/`Stop`/`PreToolUse` Hooks、两阶段整理 Skills 与自包含构建校验（[`docs/agy.md`](docs/agy.md)）；
 - **DSH 插件 Bundle**：6 个结构化原生工具、`/memory` 命令、Settings → Memory 4-Tab 管理页、会话用量小字与 `engines.dsh` 兼容声明；
+- **Hermes Agent 原生插件（一期）**：多 Profile 双域存储、20 个分级 MCP 工具、双 `pre_tool_call` 安全门禁（含 `approvals.mode: off` 强制 `block`）、`/memloom` 人工命令、异步轮次捕获与可配置模型/提供商/思考强度的 `ctx.llm` 后台两阶段 Dreaming（[`docs/hermes.md`](docs/hermes.md)）；
 - **Memloom Desktop（`0.2.4` 全新重设计）**：`--ml-*` 浮岛工作台与零原生控件、官方 DSH / AGY 矢量 Logo、五大核心视图（全部记忆、待审阅提案、跨端迁移桥、整理与审计、宿主配置）、DSH `WriteGuard` 并发写保护、写前 20 份自动备份与 Windows `win-x64` NSIS 安装程序（[`docs/desktop.md`](docs/desktop.md)）。
 
 当前默认策略保持 `autoDream=false`、`refreshIndexOnChange=false`、`autoCaptureEpisodes=true`；安装与使用见上文[安装](#安装)与[快速开始](#快速开始)。
@@ -387,7 +401,7 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 ## FAQ
 
 **memloom 现在可以用来长期使用吗？**
-仓库处于 `0.2.4` 开发版本（0.x），尚未发布稳定版。功能可用且有自动化测试覆盖，但接口、配置与界面仍可能调整。
+仓库处于 `0.3.0` 开发版本（0.x），尚未发布稳定版。功能可用且有自动化测试覆盖，但接口、配置与界面仍可能调整。
 
 **会自动整理我的记忆吗？**
 默认不会。`autoDream=false`，由你手动触发（AGY 可通过 `memory-dream` Skill，DSH 可运行 `/memory dream` 或点击 `Dream now`）；即使开启自动整理，产物也先进入 `pending` 待审阅。
@@ -423,6 +437,6 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 
 **让经验留下来，让每个新会话接着前进。**
 
-memloom · Local-first long-term memory · 0.2.4-dev
+memloom · Local-first long-term memory · 0.3.0-dev
 
 </div>

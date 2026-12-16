@@ -57,3 +57,13 @@ memloom 的全部可调项都在 `src/host/config.ts` 的 `Config` schema 中定
 
 - `dreamSubagentModel` 默认 `flash`：控制 AGY 端 `memory-dream` 与原生 `autoDream` 派生后台子代理的模型档位（可选 `flash_lite` / `flash` / `pro` / `inherit`）。
 - 失败分类、退避与自动 dream 暂停状态只保存在 DSH 进程内，进程重启后重置。
+
+## Hermes Agent 后台 Dream 配置对照
+
+在 Hermes Agent 适配器中，`${profileDataDir}/config.json` 与 `<HERMES_HOME>/config.yaml` 的 `auxiliary.memloom_dream` 保持自动同步（详见 [`docs/hermes.md`](hermes.md)）：
+
+- **模式选择（`dreamModelMode`）**：
+  - `follow-session`：同步将 `auxiliary.memloom_dream.provider` 置为 `auto`、`auxiliary.memloom_dream.model` 置为空字符串，跟随当前会话模型，同时保留思考强度设置；
+  - `fixed`：将 `dreamProvider` 与 `dreamModel` 显式写入 `auxiliary.memloom_dream.provider` 与 `auxiliary.memloom_dream.model`。
+- **思考强度（`dreamReasoningEffort`）**：同步写入 `auxiliary.memloom_dream.reasoning_effort`，支持 8 档合法枚举：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`（非法值会被校验拒绝）。
+- **多入口热生效**：通过 `hermes memloom config set`、`/memloom config set` 或 MCP `memory_config` 修改上述字段后，下一次后台 Dream 调用 `ctx.llm` 前会自动检测差异并同步至 `auxiliary.memloom_dream`。

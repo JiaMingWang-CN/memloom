@@ -9,6 +9,18 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Hermes Agent Phase 1 adapter (`src/hermes/`, `.hermes-plugin/`, `scripts/build-hermes.mjs`, `scripts/pack-hermes-check.mjs`, `docs/hermes.md`):
+  - Multi-profile split storage (`SplitFileMemoryDomain`) sharing global `preference` records (`<HERMES_ROOT>/memloom/global.json`) while isolating per-profile workspace data (`<PROFILE_HERMES_HOME>/memloom/memory.json`) with deadlock-free lock ordering (`global` before `profile`) and clone-drift `profileDataDir` verification.
+  - Reused 20-tool Stdio MCP Server (`dist/hermes-plugin/bin/mcp-server.mjs`), 3 shared Skills (`memory`, `memory-dream`, `memory-review`), non-interactive `hermes memloom {setup,status,config}` CLI commands, and bundle/injection-scanner validation (`pnpm build:hermes`, `pnpm pack:hermes:check`).
+  - Session prompt baseline injection (`register_system_prompt_section`) and optional incremental `pre_llm_call` index refresh with zero-Node fast-skips for subagents, cron jobs, and non-first turns when refresh is disabled.
+  - Dual `pre_tool_call` security gates: pure-Python atomic `.runtime-nonce` host context injection (`__hermesHostContext`) followed by fail-closed approval gating with per-call unique `rule_key` (`memloom:<tool>:<12hex>`) and mandatory `block` downgrade for `memory_review`, `memory_delete`, `memory_purge`, and `memory_import(mode="replace")` when `approvals.mode == "off"` or `--yolo` is active, paired with the human-only `/memloom` slash command (`status`, `pending`, `review`, `delete`, `purge`, `import`, `workspace`, `config`, `dream`).
+  - Non-blocking background `post_llm_call` turn capture (`src/hermes/turn-capture.ts`, `capture-turn`) with strict field whitelisting, `mcp__memloom__*` self-tool filtering, secret redaction, `(sessionId, turnId)` cursor deduplication, and conditional `worklog(turn)` creation.
+  - Background `ctx.llm` two-stage Dreaming (`.hermes-plugin/dream_runner.py`, `memloom_dream` auxiliary task slot, `on_session_end` single-flight trigger, and `dream-check`/`dream-prepare`/`dream-commit`/`dream-fail`/`config-sync` CLI commands) with configurable `dreamModelMode`, `dreamProvider`, `dreamModel`, and 8-level `dreamReasoningEffort` synced to `auxiliary.memloom_dream` and strict `pending` proposal staging.
+
 ## [0.2.4] - 2026-12-06
 
 ### Changed
@@ -219,7 +231,8 @@ The project is in 0.x development and has not published a stable release.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.1...v0.2.2

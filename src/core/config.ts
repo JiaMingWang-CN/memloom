@@ -127,6 +127,17 @@ export const AGY_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
   'searchLimit',
 ] as const
 
+/** Runtime configuration keys editable from Hermes `memory_config` and `/memory config`. */
+export const HERMES_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
+  ...AGY_EDITABLE_CONFIG_FIELDS,
+  'dreamModelMode',
+  'dreamProvider',
+  'dreamModel',
+  'dreamReasoningEffort',
+  'dreamMaxTokens',
+  'dreamMaxSessionsPerRun',
+] as const
+
 const natural = () => z.number().int().nonnegative()
 
 const patchSchema = z

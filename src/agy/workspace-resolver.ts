@@ -11,12 +11,16 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
+import { OperationError } from '../core/operations.ts'
 import { normalizeWorkspaceKey, type WorkspaceIdentity } from '../core/workspace.ts'
 import type { AgySessionStateStore } from './session-state.ts'
 import { readFileWithRetry } from './storage.ts'
 
 /** Reserved internal argument key injected by AGY `PreToolUse` `overwrite`. */
 export const HOST_CONTEXT_ARG_KEY = '__agyHostContext'
+
+/** Reserved internal argument key injected by Hermes `pre_tool_call` `modify`. */
+export const HERMES_HOST_CONTEXT_ARG_KEY = '__hermesHostContext'
 
 const RUNTIME_NONCE_FILENAME = '.runtime-nonce'
 const NONCE_BYTES = 32
@@ -28,6 +32,8 @@ export interface HostContextPayload {
   readonly workspaceRoot?: string
   readonly conversationId?: string
   readonly approvedScopeOverride?: boolean
+  readonly profileDataDir?: string
+  readonly profileName?: string
   readonly nonce: string
 }
 
@@ -225,18 +231,28 @@ function parseHostContextPayload(raw: unknown): HostContextPayload | null {
       ? raw.conversationId.trim()
       : undefined
   const approvedScopeOverride = raw.approvedScopeOverride === true
+  const profileDataDir =
+    typeof raw.profileDataDir === 'string' && raw.profileDataDir.trim().length > 0
+      ? raw.profileDataDir.trim()
+      : undefined
+  const profileName =
+    typeof raw.profileName === 'string' && raw.profileName.trim().length > 0
+      ? raw.profileName.trim()
+      : undefined
 
   return {
     nonce: raw.nonce,
     ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
     ...(conversationId === undefined ? {} : { conversationId }),
     ...(approvedScopeOverride ? { approvedScopeOverride: true } : {}),
+    ...(profileDataDir === undefined ? {} : { profileDataDir }),
+    ...(profileName === undefined ? {} : { profileName }),
   }
 }
 
 /**
  * Resolve the authoritative workspace, conversation identity, and scope-override
- * grant for an AGY MCP tool call. Never trusts forged `__agyHostContext` payloads
+ * grant for an AGY/Hermes MCP tool call. Never trusts forged host context payloads
  * or arbitrary model-supplied `workspaceRoot` arguments.
  */
 export async function resolveCallContext(input: {
@@ -244,15 +260,34 @@ export async function resolveCallContext(input: {
   dataDir: string
   sessionStore: AgySessionStateStore
   listRoots?: () => Promise<readonly string[]>
+  expectedProfileDataDir?: string
 }): Promise<ResolvedCallContext> {
   let workspace: WorkspaceIdentity | null = null
   let conversationId: string | undefined
   let trustedHost = false
   let approvedScopeOverride = false
 
-  // Priority 1: verified PreToolUse-injected __agyHostContext
-  const payload = parseHostContextPayload(input.args[HOST_CONTEXT_ARG_KEY])
+  // Priority 1: verified PreToolUse / pre_tool_call injected host context
+  const hermesRaw = input.args[HERMES_HOST_CONTEXT_ARG_KEY]
+  const agyRaw = input.args[HOST_CONTEXT_ARG_KEY]
+  const isHermesContext = hermesRaw !== undefined
+  const payload = parseHostContextPayload(isHermesContext ? hermesRaw : agyRaw)
   if (payload !== null && (await verifyHostContextNonce(input.dataDir, payload.nonce))) {
+    if (
+      isHermesContext &&
+      input.expectedProfileDataDir !== undefined &&
+      payload.profileDataDir !== undefined
+    ) {
+      const expectedKey = normalizeWorkspaceKey(path.resolve(input.expectedProfileDataDir))
+      const actualKey = normalizeWorkspaceKey(path.resolve(payload.profileDataDir))
+      if (expectedKey !== actualKey) {
+        const profileHint = payload.profileName ?? '<name>'
+        throw new OperationError(
+          'MEMORY_FORBIDDEN_SCOPE',
+          `Hermes profileDataDir mismatch: expected '${input.expectedProfileDataDir}', got '${payload.profileDataDir}'. Run 'hermes -p ${profileHint} memloom setup' to update this profile.`,
+        )
+      }
+    }
     trustedHost = true
     approvedScopeOverride = payload.approvedScopeOverride === true
     conversationId = payload.conversationId

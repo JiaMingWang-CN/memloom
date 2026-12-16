@@ -27,6 +27,7 @@ export default tseslint.config(
       'src/shared/**/*.ts',
       'src/core/**/*.ts',
       'src/agy/**/*.ts',
+      'src/hermes/**/*.ts',
       'src/desktop/**/*.ts',
       'src/desktop/**/*.tsx',
     ],

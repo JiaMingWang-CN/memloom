@@ -75,6 +75,12 @@ export interface MemoryDomainHandle {
   close(): Promise<void>
 }
 
+/** Syncable, lock-capable memory domain handle implemented by file-backed backends. */
+export interface SyncableMemoryDomain extends MemoryDomainHandle {
+  syncFromDiskIfChanged(): Promise<boolean>
+  withWriteLock<T>(fn: () => Promise<T>): Promise<T>
+}
+
 /** Canonical zod schemas for all six memory domain tables. */
 export const MEMORY_TABLE_SCHEMAS: {
   readonly [N in MemoryTableName]: z.ZodType<MemoryTableValueMap[N]>

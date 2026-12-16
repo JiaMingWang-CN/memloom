@@ -1,0 +1,17 @@
+name: memloom
+version: '0.3.0'
+description: 'Local-first long-term experience memory for Hermes Agent: multi-profile shared global preferences, isolated workspace memory, BM25 retrieval, dreaming, and human review.'
+author: memloom
+cli_commands:
+  - memloom
+commands:
+  - memory
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_llm_call
+  - on_session_end
+skills:
+  - memory
+  - memory-dream
+  - memory-review

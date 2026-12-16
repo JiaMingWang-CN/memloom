@@ -18,12 +18,17 @@ import {
 import type { MemoryEngine, RawDreamProposalInput } from '../core/engine.ts'
 import type { ExportScope, ImportOptions, MemoryExport } from '../core/exchange.ts'
 import { OperationError, type OperationErrorCode } from '../core/operations.ts'
+import type { SyncableMemoryDomain } from '../core/storage-contract.ts'
 import { normalizeWorkspaceKey } from '../core/workspace.ts'
 import { DreamId, memoryStatusSchema, memoryTypeSchema, type MemoryScope } from '../shared/types.ts'
 import type { AgyConfigStore } from './config-store.ts'
 import type { AgySessionStateStore } from './session-state.ts'
-import { readFileWithRetry, type FileMemoryDomain } from './storage.ts'
-import { HOST_CONTEXT_ARG_KEY, type ResolvedCallContext } from './workspace-resolver.ts'
+import { readFileWithRetry } from './storage.ts'
+import {
+  HERMES_HOST_CONTEXT_ARG_KEY,
+  HOST_CONTEXT_ARG_KEY,
+  type ResolvedCallContext,
+} from './workspace-resolver.ts'
 
 /** 12 regular model-facing memory tools (no mandatory confirmation unless scope-escalated). */
 export const REGULAR_TOOL_NAMES = [
@@ -63,14 +68,14 @@ export interface AgyToolDefinition {
 }
 
 export interface CreateAgyToolsDeps {
-  domain: FileMemoryDomain
+  domain: SyncableMemoryDomain
   engine: MemoryEngine
   configStore: AgyConfigStore
   sessionStore: AgySessionStateStore
   dataDir: string
+  editableConfigFields?: readonly (keyof MemoryConfig)[]
+  hostLabel?: 'AGY' | 'Hermes'
 }
-
-const EDITABLE_CONFIG_KEY_SET = new Set<string>(AGY_EDITABLE_CONFIG_FIELDS)
 
 const MEMORY_WRITE_DESCRIPTION =
   'Create or update one long-term memory. Write only durable knowledge the environment cannot give back: reusable rules, verified approaches, pitfalls and stable user preferences. Do not write task progress, completed actions, code or file contents, current config values, git history or command output. Never copy, paraphrase or summarize already auto-loaded project instructions or docs (such as AGENTS.md, CLAUDE.md, README or the injected skills list). When given a broad request to perform memory operations and the current session has no new discoveries, pitfalls, decisions or user corrections, do not copy existing docs to fill the store. Keep each memory concise and focused on a single independent topic with a searchable title; never bundle unrelated modules or constraints into one long note. Search first and update an existing memory (id + expectedContentRevision) instead of duplicating it. Explicit writes are active immediately. Literal \\n sequences in title or body are normalized to real newlines when the text has no real newlines. Strong secrets (private keys, API keys, tokens) are refused; record where the credential is configured instead.'
@@ -423,34 +428,51 @@ const memoryPurgeSchema = z
   })
   .strict()
 
-const memoryConfigSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    indexMaxBytes: z.number().int().min(1024).max(32_768).optional(),
-    autoCaptureEpisodes: z.boolean().optional(),
-    autoDream: z.boolean().optional(),
-    autoAcceptProposals: z.boolean().optional(),
-    dreamIdleDelayMs: naturalInt().optional(),
-    autoDreamMinIntervalMs: naturalInt().optional(),
-    dreamSubagentModel: z.enum(['flash_lite', 'flash', 'pro', 'inherit']).optional(),
-    dreamMaxEpisodes: naturalInt().optional(),
-    dreamLookbackDays: naturalInt().optional(),
-    dreamProcessingTimeoutMs: naturalInt().optional(),
-    refreshIndexOnChange: z.boolean().optional(),
-    refreshMinIntervalMs: naturalInt().optional(),
-    refreshMaxBytes: naturalInt().optional(),
-    refreshResetBytes: naturalInt().optional(),
-    worklogCapture: z.enum(['significant', 'off']).optional(),
-    worklogRetentionDays: naturalInt().optional(),
-    episodeRetentionDays: naturalInt().optional(),
-    archivePurgePolicy: z.enum(['manual', 'after-export', 'age']).optional(),
-    archiveRetentionDays: naturalInt().optional(),
-    rebuildLookbackDays: naturalInt().optional(),
-    injectForSubagents: z.boolean().optional(),
-    redactSecrets: z.boolean().optional(),
-    searchLimit: naturalInt().optional(),
-  })
-  .strict()
+const CONFIG_FIELD_SCHEMAS: Partial<Record<keyof MemoryConfig, z.ZodTypeAny>> = {
+  enabled: z.boolean().optional(),
+  indexMaxBytes: z.number().int().min(1024).max(32_768).optional(),
+  autoCaptureEpisodes: z.boolean().optional(),
+  autoDream: z.boolean().optional(),
+  autoAcceptProposals: z.boolean().optional(),
+  dreamIdleDelayMs: naturalInt().optional(),
+  autoDreamMinIntervalMs: naturalInt().optional(),
+  dreamModelMode: z.enum(['follow-session', 'fixed']).optional(),
+  dreamProvider: z.string().optional(),
+  dreamModel: z.string().optional(),
+  dreamReasoningEffort: z.string().optional(),
+  dreamSubagentModel: z.enum(['flash_lite', 'flash', 'pro', 'inherit']).optional(),
+  dreamMaxEpisodes: naturalInt().optional(),
+  dreamMaxSessionsPerRun: naturalInt().optional(),
+  dreamMaxTokens: naturalInt().optional(),
+  dreamLookbackDays: naturalInt().optional(),
+  dreamProcessingTimeoutMs: naturalInt().optional(),
+  refreshIndexOnChange: z.boolean().optional(),
+  refreshMinIntervalMs: naturalInt().optional(),
+  refreshMaxBytes: naturalInt().optional(),
+  refreshResetBytes: naturalInt().optional(),
+  worklogCapture: z.enum(['significant', 'off']).optional(),
+  worklogRetentionDays: naturalInt().optional(),
+  episodeRetentionDays: naturalInt().optional(),
+  archivePurgePolicy: z.enum(['manual', 'after-export', 'age']).optional(),
+  archiveRetentionDays: naturalInt().optional(),
+  rebuildLookbackDays: naturalInt().optional(),
+  injectForSubagents: z.boolean().optional(),
+  redactSecrets: z.boolean().optional(),
+  searchLimit: naturalInt().optional(),
+}
+
+function buildMemoryConfigSchema(
+  editableFields: readonly (keyof MemoryConfig)[],
+): z.ZodObject<Record<string, z.ZodTypeAny>> {
+  const shape: Record<string, z.ZodTypeAny> = {}
+  for (const field of editableFields) {
+    const fieldSchema = CONFIG_FIELD_SCHEMAS[field]
+    if (fieldSchema !== undefined) {
+      shape[field] = fieldSchema
+    }
+  }
+  return z.object(shape).strict()
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -476,7 +498,7 @@ function stripHostContext(rawArgs: Record<string, unknown>): Record<string, unkn
   }
   const clean: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(rawArgs)) {
-    if (key === HOST_CONTEXT_ARG_KEY) continue
+    if (key === HOST_CONTEXT_ARG_KEY || key === HERMES_HOST_CONTEXT_ARG_KEY) continue
     clean[key] = value
   }
   return clean
@@ -598,6 +620,10 @@ function resolveDreamMemoryScope(
  */
 export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefinition[] {
   const { domain, engine, configStore } = deps
+  const editableFields = deps.editableConfigFields ?? AGY_EDITABLE_CONFIG_FIELDS
+  const hostLabel = deps.hostLabel ?? 'AGY'
+  const editableConfigKeySet = new Set<string>(editableFields)
+  const memoryConfigSchema = buildMemoryConfigSchema(editableFields)
 
   async function syncConfig(): Promise<void> {
     const cfg = await configStore.syncIfChanged()
@@ -1286,17 +1312,16 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
 
     {
       name: 'memory_config',
-      description:
-        'Update AGY runtime configuration fields persisted in config.json and hot-apply immediately without restarting. Rejects DSH-only, non-editable capacity, and unknown fields.',
+      description: `Update ${hostLabel} runtime configuration fields persisted in config.json and hot-apply immediately without restarting. Rejects DSH-only, non-editable capacity, and unknown fields.`,
       inputSchema: toJsonSchema(memoryConfigSchema),
       sensitive: true,
       async execute(rawArgs) {
         const stripped = stripHostContext(rawArgs)
-        const disallowed = Object.keys(stripped).filter((key) => !EDITABLE_CONFIG_KEY_SET.has(key))
+        const disallowed = Object.keys(stripped).filter((key) => !editableConfigKeySet.has(key))
         if (disallowed.length > 0) {
           throw new OperationError(
             'MEMORY_INVALID_CONFIG',
-            `config field(s) not editable in AGY: ${disallowed.join(', ')}`,
+            `config field(s) not editable in ${hostLabel}: ${disallowed.join(', ')}`,
           )
         }
         const parsed = parseArgs(memoryConfigSchema, rawArgs, 'MEMORY_INVALID_CONFIG')
@@ -1312,6 +1337,27 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       },
     },
   ]
+
+  if (hostLabel === 'Hermes') {
+    return tools.map((tool) => {
+      const existingProps = isPlainObject(tool.inputSchema.properties)
+        ? tool.inputSchema.properties
+        : {}
+      return {
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: {
+            ...existingProps,
+            [HERMES_HOST_CONTEXT_ARG_KEY]: {
+              type: 'object',
+              description: 'Host-injected call context; never set this parameter yourself.',
+            },
+          },
+        },
+      }
+    })
+  }
 
   return tools
 }

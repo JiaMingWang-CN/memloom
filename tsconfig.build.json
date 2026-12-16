@@ -9,5 +9,5 @@
     "declarationMap": true
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/client/**", "src/agy/**", "src/desktop/**"]
+  "exclude": ["src/client/**", "src/agy/**", "src/hermes/**", "src/desktop/**"]
 }

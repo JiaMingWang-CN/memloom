@@ -181,6 +181,7 @@ export interface PrepareDreamInput {
   maxEpisodes?: number
   since?: string
   trigger?: Exclude<DreamTrigger, 'organize'>
+  provider?: string
   model?: string
 }
 
@@ -1349,7 +1350,7 @@ export class MemoryEngine {
       scopeKey,
       status: 'running',
       startedAt,
-      provider: 'agy',
+      provider: input.provider?.trim() || 'agy',
       model: input.model?.trim() || `subagent:${this.resolvedConfig.dreamSubagentModel}`,
       episodes: 0,
       committed: 0,
