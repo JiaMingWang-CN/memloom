@@ -1,8 +1,8 @@
 # 配置参考
 
-memloom 的全部可调项都在 `src/host/config.ts` 的 `Config` schema 中定义，并由 `resolveMemoryConfig()` 解析：用户 patch 未提供的字段使用下列默认值，显式提供的值优先；未知字段会被拒绝。本文与代码逐项对齐（0.1.0 开发版本）。
+memloom 的全部可调项默认定义在共享内核 `src/core/config.ts` 中，并由 DSH 侧 `src/host/config.ts` 的 `Config` schema 镜像校验、`resolveMemoryConfig()` 解析：用户显式提供的值优先，未提供的字段使用下列默认值；未知字段会被拒绝。本文与代码逐项对齐（0.3.0 开发版本）。
 
-配置通常通过 DSH 插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入；普通字段保存后插件会重启。
+在 DSH 中可通过插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入（普通字段保存后插件会重启）；在 AGY 中通过 `${PLUGIN_DATA}/config.json` 或 Memloom Desktop「宿主配置」页编辑 24 项 AGY 适用配置；在 Hermes 中通过 `${profileDataDir}/config.json`、`hermes memloom config`、`/memloom config` 或 MCP `memory_config` 调整 30 项 Hermes 适用配置。
 
 ## 默认值表
 

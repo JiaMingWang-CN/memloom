@@ -37,10 +37,10 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
   const rules = [
     'You consolidate captured work sessions into durable long-term memories.',
     'Return ONE JSON object and nothing else, with the shape:',
-    `{"memories":[{"type":"${allowedTypes}","title":"...","body":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}],"wikiUpdates":[]}`,
+    `{"memories":[{"type":"${allowedTypes}","title":"...","body":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}]}`,
     '',
     'Rules you must follow:',
-    '- Default to empty output {"memories":[],"wikiUpdates":[]} whenever episodes contain only routine execution, one-off status updates, transient errors, or facts already covered in Related memories.',
+    '- Default to empty output {"memories":[]} whenever episodes contain only routine execution, one-off status updates, transient errors, or facts already covered in Related memories.',
     '- Use only facts supported by the supplied episodes; do not add outside knowledge and do not invent details.',
     '- Content the user stated explicitly is evidence: record it as user stated and cite the supplying episode id in sourceEpisodeIds; do not downgrade it just because no tool output confirms it.',
     '- An assistant claim without a tool result or a user statement behind it is unverified: omit it unless it is an explicit user-confirmed caveat, and mark any remaining caveat unverified in the body.',

@@ -557,4 +557,48 @@ describe('dream quality tightening', () => {
     expect(store.getEpisode(ep1.id)?.status).toBe('processed')
     expect(store.getEpisode(ep2.id)?.status).toBe('skipped')
   })
+
+  it('accepts memories-only output without wikiUpdates for both empty and populated batches', async () => {
+    const { store, runner } = await openStore()
+    const ep1 = await addEpisode(store, 1)
+    const ep2 = await addEpisode(store, 2)
+    const llm = scriptedLlm([
+      JSON.stringify({ memories: [] }),
+      JSON.stringify({
+        memories: [
+          {
+            type: 'wiki',
+            title: 'Structured output drops wikiUpdates',
+            body: 'Dream system prompt and JSON schema only use memories.',
+            confidence: 0.9,
+            importance: 0.7,
+            sourceEpisodeIds: [ep2.id],
+          },
+        ],
+      }),
+    ])
+    const dreamer = new MemoryDreamer({ store, runner, config: resolveMemoryConfig({}), llm })
+
+    await dreamer.enqueue({
+      scopeKey: 'ws-a',
+      scopeKind: 'workspace',
+      scopeRoot: 'C:/ws/a',
+      trigger: 'auto',
+      maxEpisodes: 1,
+    })
+    await dreamer.flush()
+    expect(store.getEpisode(ep1.id)?.status).toBe('skipped')
+
+    await dreamer.enqueue({
+      scopeKey: 'ws-a',
+      scopeKind: 'workspace',
+      scopeRoot: 'C:/ws/a',
+      trigger: 'auto',
+    })
+    await dreamer.flush()
+
+    const pending = store.list({ workspaceKey: 'ws-a', status: 'pending' }).items
+    expect(pending.map((item) => item.title)).toContain('Structured output drops wikiUpdates')
+    expect(store.getEpisode(ep2.id)?.status).toBe('processed')
+  })
 })

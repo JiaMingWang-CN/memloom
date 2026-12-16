@@ -568,8 +568,18 @@ describe('MemoryEngine two-stage dream, organize and lifecycle', () => {
 
     const prepared = await engine.prepareDream({ scope: WS_SCOPE })
     expect(prepared.systemPrompt).toContain('Do NOT output type "worklog"')
+    expect(prepared.systemPrompt).toContain('Default to empty output {"memories":[]}')
+    expect(prepared.systemPrompt).not.toContain('wikiUpdates')
     expect(prepared.userPrompt).toContain('[lesson|pending] Already queued pending lesson')
     expect(JSON.stringify(prepared.outputSchema)).not.toContain('"worklog"')
+    expect(prepared.outputSchema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['memories'],
+    })
+    expect(
+      Object.keys((prepared.outputSchema as { properties: Record<string, unknown> }).properties),
+    ).toEqual(['memories'])
 
     await expect(
       engine.commitDream({

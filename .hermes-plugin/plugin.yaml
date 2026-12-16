@@ -5,7 +5,7 @@ author: memloom
 cli_commands:
   - memloom
 commands:
-  - memory
+  - memloom
 provides_hooks:
   - pre_llm_call
   - pre_tool_call

@@ -5,6 +5,7 @@ Thanks for improving memloom.
 ## Development environment
 
 - Node.js `>=24.9.0`
+- Python `>=3.11` (for Hermes Agent plugin unit tests)
 - pnpm (see `packageManager`-independent setup in README)
 - Windows, macOS and Ubuntu are supported by CI.
 
@@ -13,8 +14,16 @@ pnpm install
 pnpm lint
 pnpm typecheck
 pnpm test
+python -m unittest discover -s tests/hermes -p "test_*.py"
 pnpm build
+pnpm build:agy
+pnpm build:hermes
+pnpm build:desktop
+pnpm build:desktop:plugins
 pnpm pack:check
+pnpm pack:agy:check
+pnpm pack:hermes:check
+node scripts/pack-desktop-check.mjs --require-bundled
 pnpm format:check
 ```
 

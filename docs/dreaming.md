@@ -1,11 +1,11 @@
 # Dreaming
 
-Dreaming 是 memloom 的离线记忆整理引擎，输入是 `episodes` 队列和（可选）最近的冷会话，输出是 `pending` 记忆或 wiki 更新。0.1.0 的 dreaming 仍是单次模型调用、无工具调用、不读取会话转录原文；本文描述已实现的触发方式、启动恢复、失败处理、prompt 规则、pending 语义、`proposalKey` 去重与撤销。
+Dreaming 是 memloom 的离线记忆整理引擎，输入是 `episodes` 队列和（可选）最近的冷会话，输出是 `pending` 记忆或 wiki 更新。当前（0.3.0 开发版本）的 dreaming 仍是单次模型调用（或 AGY 两阶段协议）、无转录读取工具；本文描述已实现的触发方式、启动恢复、失败处理、prompt 规则、pending 语义、`proposalKey` 去重与撤销。
 
 ## 触发方式
 
-- **手动**：`/memory dream` 命令或 `memory_dream` 工具，立即入队并返回 dream id；可处理当前工作区中 `status` 为 `new`、`failed-retryable` 或 `skipped` 的 episode，`since` 可选，且只按 episode 创建时间过滤（`createdAt >= since`）。
-- **自动（代码存在，默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；每个工作区额外受 `autoDreamMinIntervalMs`（默认 5 分钟）限制；队列全局并发 1。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。
+- **手动**：DSH 中通过 `/memory dream` 命令或 `memory_dream` 工具立即入队；AGY 中通过 `memory-dream` Skill 驱动 `memory_dream_prepare` / `memory_dream_commit` 两阶段工具；Hermes 中通过 `/memloom dream run` 或 MCP 两阶段工具触发。可处理当前工作区中 `status` 为 `new`、`failed-retryable` 或 `skipped` 的 episode，`since` 可选，且只按 episode 创建时间过滤（`createdAt >= since`）。
+- **自动（代码存在，默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；每个工作区额外受 `autoDreamMinIntervalMs`（默认 5 分钟）限制；队列全局并发 1。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。在 Hermes 中，正常结束的主会话（`on_session_end`）按 `(hermes_home, scope_key)` 单飞锁在后台通过 `ctx.llm`（`auxiliary.memloom_dream`）异步执行两阶段整理。
 - **冷会话回填（随 autoDream 开启）**：`sessionCursors` 按 `sessionId` 记录 `lastProcessedSeq`，只扫描最近 `dreamLookbackDays`（默认 7 天）内、属于本工作区的会话，从游标之后读取以避免重复提炼，每次最多 `dreamMaxSessionsPerRun`（默认 10）个会话。
 
 无论手动还是自动，Dreaming 生成的提案默认先进入 `pending`，等待人工审阅（除非用户显式开启 `autoAcceptProposals`）。
@@ -71,7 +71,7 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 ### 记录与噪声过滤原则
 
 - **捕获期过滤**：自动捕获阶段会跳过常见瞬时/通用工具失败（如 `UNKNOWN`、`UNKNOWN_TOOL`、`FS_NOT_FOUND`、`FS_EDIT_NOT_FOUND`、`SEARCH_FAILED`、`WEB_PROVIDER_ERROR`、`TIMEOUT` / `RATE_LIMIT` 等），以及未包含用户纠正的中止/取消轮次（`interrupted` / `cancelled` / `aborted`），避免低价值噪声进入 `episodes` 队列。
-- **宁缺毋滥与空输出收敛**：当批次片段仅包含常规执行、一次性状态快照、未验证猜测或与现有记录重复的信息时，模型应直接返回空数组 `{"memories":[],"wikiUpdates":[]}`；空输出与本次未被任何提案引用的已认领片段会标记为 `skipped`（不再退回 `failed-retryable` 循环重跑）。
+- **宁缺毋滥与空输出收敛**：当批次片段仅包含常规执行、一次性状态快照、未验证猜测或与现有记录重复的信息时，模型应直接返回空数组 `{"memories":[]}`；空输出与本次未被任何提案引用的已认领片段会标记为 `skipped`（不再退回 `failed-retryable` 循环重跑）。
 - **尊重 `worklogCapture: "off"`**：当关闭工作日志捕获时，Dream 系统提示词、输出 schema 与提交校验均会禁止输出 `worklog` 类型。
 - **纳入已有 `pending` 去重上下文**：Assemble `## Related memories` 时同时纳入当前作用域的 `active` 与 `pending` 提案（标注 `|pending`），避免对未审阅队列中的同类主题重复提案。
 - **一条一主题**：一条记忆只讲一个主题，混合主题时拆开。

@@ -15,7 +15,7 @@ memloom 的 Hermes Agent 适配采用「薄原生插件 + 复用共享内核 Std
 Hermes 支持多 Profile（Bots）隔离运行。memloom 采用双域存储策略：
 
 - **全局偏好共享**：`<HERMES_ROOT>/memloom/global.json` 存放跨 Profile 共享的全局 `preference` 记录。
-- **工作区记忆隔离**：每个 Profile 独立拥有 `<PROFILE_HERMES_HOME>/memloom/memloom.json`，存放该 Profile 的 `workspace` 记忆、`episodes`、`dreams`、`audit`、`operations` 与 `session_cursors`。
+- **工作区记忆隔离**：每个 Profile 独立拥有 `<PROFILE_HERMES_HOME>/memloom/memory.json`，存放该 Profile 的 `workspace` 记忆、`episodes`、`dreams`、`audit`、`operations` 与 `session_cursors`。
 - **双域锁序与防串写**：跨进程写锁严格按「先 `global`、后 `profile`」顺序加锁并逆序释放；MCP Server 启动时会校验每次调用注入的 `profileDataDir`，若因 `hermes profile create --clone` 导致配置指向旧 Profile，将 fail-closed 拒写并提示重新运行 `hermes -p <name> memloom setup`。
 - **无有效工作区降级**：当会话没有 `cwd` 或 `cwd` 等于/位于 `$HERMES_HOME` 内部时（如部分 Gateway 聊天会话），自动降级为仅 `global` 偏好可见，绝不污染无关工作区；用户可通过 `/memloom workspace <abs-path>` 为当前会话显式绑定工作区。
 
@@ -146,7 +146,7 @@ hermes memloom config set --dream-mode follow-session --dream-reasoning-effort m
   1. 执行 `hermes plugins disable memloom/.hermes-plugin`；
   2. 从 `<HERMES_HOME>/config.yaml` 移除 `mcp_servers.memloom` 与 `auxiliary.memloom_dream`；
   3. 删除挂载点（Windows 使用 `rmdir "%LOCALAPPDATA%\hermes\plugins\memloom"`，仅移除 Junction 不影响源码与数据；POSIX 使用 `rm "$HOME/.hermes/plugins/memloom"`）。
-  4. 用户记忆数据保留在 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HERMES_HOME>/memloom/memloom.json`，如需清理请先导出备份再手动删除。
+  4. 用户记忆数据保留在 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HERMES_HOME>/memloom/memory.json`，如需清理请先导出备份再手动删除。
 
 ## 后续评估方向（非当前功能）
 

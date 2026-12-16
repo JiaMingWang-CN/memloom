@@ -23,7 +23,7 @@ description: >-
    - 根据用户指示（批准、编辑后批准或拒绝），调用 `memory_review`：
      - 批准：`action: "accept"`，若用户要求微调措辞，可同时传入修订后的 `title`、`body`、`tags` 或 `importance`；
      - 拒绝：`action: "reject"`。
-   - **确认门禁**：每次调用 `memory_review` 都会触发 `PreToolUse` `force_ask` 弹窗确认；批准时系统会先归档 `supersedes` 中的旧 `active` 记忆，再激活新记忆并升级为 `ownership: "user"`。
+   - **确认门禁**：在 AGY 中每次调用 `memory_review` 都会触发 `PreToolUse` `force_ask` 弹窗确认；在 Hermes 中受 `pre_tool_call` 审批保护（当处于 `approvals.mode: off` 或 `--yolo` 时 `memory_review` 会被强制阻断，应直接引导用户执行 `/memloom review accept <id>` 或 `/memloom review reject <id>`）。批准时系统会先归档 `supersedes` 中的旧 `active` 记忆，再激活新记忆并升级为 `ownership: "user"`。
 5. **批量或单条处理**：若有多条提案，逐条或按用户明确指定的集合依次展示并调用 `memory_review`，禁止未经用户逐项/明确确认自行批量批准。
 
 ## 撤销已执行的整理

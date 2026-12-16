@@ -127,7 +127,7 @@ export const AGY_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
   'searchLimit',
 ] as const
 
-/** Runtime configuration keys editable from Hermes `memory_config` and `/memory config`. */
+/** Runtime configuration keys editable from Hermes `memory_config` and `/memloom config`. */
 export const HERMES_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
   ...AGY_EDITABLE_CONFIG_FIELDS,
   'dreamModelMode',

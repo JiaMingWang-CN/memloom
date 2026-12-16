@@ -25,6 +25,8 @@ const REQUIRED_FILES = [
   'SECURITY.md',
   'docs/architecture.md',
   'docs/agy.md',
+  'docs/desktop.md',
+  'docs/hermes.md',
   'docs/memory-model.md',
   'docs/dreaming.md',
   'docs/configuration.md',
@@ -42,6 +44,8 @@ const STATUS_SCAN = [
   'docs/DETAIL.md',
   'docs/architecture.md',
   'docs/agy.md',
+  'docs/desktop.md',
+  'docs/hermes.md',
   'docs/memory-model.md',
   'docs/dreaming.md',
   'docs/configuration.md',
@@ -343,5 +347,24 @@ describe('documentation consistency', () => {
         /[A-Za-z]:[\\/](?:Users|Programs)[\\/]/i,
       )
     }
+  })
+
+  it('keeps public READMEs free of private checklist links and aligns Hermes manifest/docs', () => {
+    for (const relative of ['README.md', 'README.en.md']) {
+      expect(
+        readText(relative),
+        `${relative} must not link to private docs/release-checklist.md`,
+      ).not.toContain('docs/release-checklist.md')
+    }
+    const hermesDoc = readText('docs/hermes.md')
+    expect(hermesDoc).not.toContain('memloom.json')
+    expect(hermesDoc).toContain('memory.json')
+
+    const pluginYaml = readText('.hermes-plugin/plugin.yaml')
+    const commandsBlock =
+      pluginYaml.match(/^commands:\r?\n((?:[ \t]+-[^\r\n]*\r?\n?)*)/m)?.[1] ?? ''
+    const commands = [...commandsBlock.matchAll(/^[ \t]+-\s*([^\s#]+)/gm)].map((m) => m[1])
+    expect(commands).toContain('memloom')
+    expect(commands).not.toContain('memory')
   })
 })

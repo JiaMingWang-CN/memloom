@@ -1,6 +1,6 @@
 # memloom 插件详情
 
-memloom（原 `dsh-memory`）是一个本地优先、面向编码 Agent（DSH 与 Antigravity）的原生长期记忆插件，提供可安装、可审阅、可遗忘的长期记忆能力。本页描述 0.1.0 开发版本已实现并验证的行为。
+memloom（原 `dsh-memory`）是一个本地优先、面向多编码 Agent（DSH、Antigravity 与 Hermes Agent）的长期记忆系统，提供可安装、可审阅、可遗忘的长期记忆能力。本页聚焦 0.3.0 开发版本（0.x）DSH Bundle 插件已实现并验证的行为（AGY、Hermes 与 Memloom Desktop 详见对应专题文档）。
 
 ## 功能
 
@@ -45,7 +45,7 @@ memloom（原 `dsh-memory`）是一个本地优先、面向编码 Agent（DSH �
 - **无跨设备同步**：数据默认只在本机 `$DSH_HOME`，没有云端账户或跨设备同步。
 - **工作区隔离**：记忆按规范化 `workspaceKey` 过滤，默认只显示当前工作区与全局偏好；只有显式切换到“所有可访问工作区”才展示其他工作区。
 - **破坏性操作需确认**：永久删除、`Purge all`、全量 `rebuild`、导入 `replace`、扩大作用域与关闭安全保护，仍需用户明确确认；替换导入要求文件中的每个工作区都有映射，缺失时整次替换被拒绝；`rebuild` 删除派生记录并重置 episode/游标，随后在会话历史可用时重放最近 `rebuildLookbackDays` 天的会话，不保证恢复用户拥有的记忆。
-- **开发版本与分发渠道**：0.1.0 为 0.x 开发版本，仅以 GitHub 插件形式通过 GitHub Releases 分发，不发布 npm 包。
+- **开发版本与分发渠道**：`0.3.0` 仍处于 0.x 开发版本，仅以 GitHub 插件与桌面端安装包形式通过 GitHub Releases（及 Hermes 源码插件）分发，不发布 npm 包。
 
 ## 数据与隐私
 

@@ -3,6 +3,7 @@ dist/
 coverage/
 .codegraph/
 .agents/
+skills-lock.json
 /AGENTS.md
 *.tsbuildinfo
 *.log

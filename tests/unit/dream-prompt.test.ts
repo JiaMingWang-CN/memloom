@@ -105,11 +105,13 @@ describe('dream prompt', () => {
   })
 
   it('builds high-bar system prompt and forbids worklogs when allowWorklog is false', () => {
-    expect(DREAM_SYSTEM_PROMPT).toContain('Default to empty output')
+    expect(DREAM_SYSTEM_PROMPT).toContain('Default to empty output {"memories":[]}')
+    expect(DREAM_SYSTEM_PROMPT).not.toContain('wikiUpdates')
     expect(DREAM_SYSTEM_PROMPT).toContain('FS_EDIT_NOT_FOUND')
     const noWorklog = buildDreamSystemPrompt({ allowWorklog: false })
     expect(noWorklog).toContain('"type":"lesson|wiki|preference"')
     expect(noWorklog).toContain('Do NOT output type "worklog"')
+    expect(noWorklog).not.toContain('wikiUpdates')
   })
 
   it('marks pending related memories with |pending in dream user prompt', () => {

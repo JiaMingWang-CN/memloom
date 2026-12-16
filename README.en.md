@@ -8,12 +8,12 @@
 
 ### The next session should not start from zero.
 
-**Local-first long-term experience memory for coding agents (Antigravity & DSH): shared memory core, native plugins, and standalone desktop app — formerly `dsh-memory`.**
+**Local-first long-term experience memory for coding agents (Antigravity, DSH & Hermes Agent): shared memory core, native plugins, and standalone desktop app — formerly `dsh-memory`.**
 
 Remember the projects you worked on, the pitfalls you hit, the rules you settled on, and your preferences.<br>
 Recall them when needed; stay quiet when not.
 
-[Overview](#overview) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Management](#management) · [Privacy and security](#privacy-and-security) · [Install](#install) · [Configuration](#configuration) · [Architecture](#architecture) · [FAQ](#faq) · [Release notes](#release-notes)
+[Overview](#overview) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Management](#management) · [Privacy and security](#privacy-and-security) · [Install](#install) · [Configuration](#configuration) · [Architecture](#architecture) · [Release notes](#release-notes) · [FAQ](#faq)
 
 [![Status](https://img.shields.io/badge/status-0.3.0--dev-blue)](#development-progress)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#install)
@@ -23,9 +23,9 @@ Recall them when needed; stay quiet when not.
 </div>
 
 > [!NOTE]
-> **Currently at `0.3.0` development (0.x), distributed exclusively via GitHub Releases (Antigravity native plugin, DSH bundle, and Memloom Desktop app) — not published to npm.**
+> **Currently at `0.3.0` development (0.x), distributed exclusively via this GitHub repository and GitHub Releases (pre-built Antigravity native plugin, DSH bundle, and Memloom Desktop app, plus source-built Hermes Agent native plugin) — not published to npm.**
 >
-> This document tracks the implemented capabilities in this repository. Before a stable release, interfaces, configuration and behavior may still change. See [`docs/release-checklist.md`](docs/release-checklist.md) for the release checklist.
+> This document tracks the implemented capabilities in this repository. Before a stable release, interfaces, configuration and behavior may still change. See [`CHANGELOG.md`](CHANGELOG.md) for detailed release changes.
 
 ---
 
@@ -45,7 +45,7 @@ Every new session can start from zero: re-learning the project, re-asking conven
 
 **memloom (formerly `dsh-memory`) wants experience to carry across sessions and hosts.**
 
-It is not another full chat transcript and it does not stuff all history into context. It is a multi-host experience-memory system built on a host-agnostic shared core (`src/core/`), supporting **Antigravity (AGY)**, **DSH (DeepSeek Harness)**, and **Memloom Desktop** on equal footing:
+It is not another full chat transcript and it does not stuff all history into context. It is a multi-host experience-memory system built on a host-agnostic shared core (`src/core/`), supporting **Antigravity (AGY)**, **DSH (DeepSeek Harness)**, **Hermes Agent**, and **Memloom Desktop**:
 
 - **Remember corrections**: a pitfall becomes a reusable lesson.
 - **Remember work**: know what was done, where it stopped, and what it produced.
@@ -112,7 +112,18 @@ A qualifying turn (file change, delivery, user correction or explicit completion
 
 ### 2. Dreaming: turn fragments into experience
 
-Dreaming is an offline memory-organization process: it reads redacted Episodes, combines them with existing memories, distills Lessons, Worklogs and Wikis, and handles duplicates and stale content (AGY runs via two-stage `prepare`/`commit` tools paired with built-in Skills; DSH runs via a background queue using the configured or session model).
+Dreaming is an offline memory-organization process: it reads redacted Episodes, combines them with existing memories, distills Lessons, Worklogs and Wikis, and handles duplicates and stale content (AGY runs via two-stage `prepare`/`commit` tools paired with built-in Skills; DSH runs via a background queue using the configured or session model; Hermes runs via `ctx.llm` background two-stage Dreaming under `auxiliary.memloom_dream`).
+
+```mermaid
+flowchart LR
+    A[Key fragments in session] --> B[Allowlist capture & redaction]
+    B --> C[Episodes]
+    C --> D[Dreaming consolidation]
+    D --> E[Pending proposals]
+    E --> F{Your decision}
+    F -->|Accept or edit-then-accept| G[Active long-term memory]
+    F -->|Reject| H[Archived]
+```
 
 The default strategy is **human-first**:
 
@@ -121,7 +132,7 @@ The default strategy is **human-first**:
 - all Dreaming-generated knowledge and logs start as `pending`;
 - only acceptance, or acceptance after editing, moves them to searchable `active`;
 - explicit `memory_write` content takes effect directly;
-- in DSH, Dreaming can follow the current session model or use a chosen model and reasoning effort; in AGY, no external LLM API key is required, and `dreamSubagentModel` (default `flash`) selects the subagent model tier while native `autoDream` hooks prompt background subagent consolidation.
+- in DSH, Dreaming can follow the current session model or use a chosen model and reasoning effort; in AGY, no external LLM API key is required, and `dreamSubagentModel` (default `flash`) selects the subagent model tier while native `autoDream` hooks prompt background subagent consolidation; in Hermes Agent, background `ctx.llm` (`auxiliary.memloom_dream`) runs two-stage Dreaming with configurable mode, provider, model, and 8-level reasoning effort.
 
 High confidence is not truth. The model does not bypass review because it feels certain.
 
@@ -158,7 +169,7 @@ Refresh is merged only before a later real model request and never wakes the age
 
 ## Management
 
-`0.3.0` provides three complementary management surfaces covering cross-host desktop orchestration, in-host UI, and conversational workflows:
+`0.3.0` provides four complementary management surfaces covering cross-host desktop orchestration, in-host UI, conversational workflows, and human-only slash commands:
 
 ### 1. Memloom Desktop (standalone cross-host workbench)
 
@@ -183,18 +194,23 @@ Inside DSH, provides a **unified header + four focused tabs** (`Memories`, `Revi
 - **Conversational workflows**: ships bundled `memory`, `memory-dream`, and `memory-review` Skills to search, run two-stage Dream/Organize consolidation, and review pending proposals interactively;
 - **Confirmation gate**: sensitive tools (`scope: 'all'`, cross-workspace writes, export/import, undoDream, rebuild/purge) are gated by `PreToolUse` `force_ask` host confirmation (see [`docs/agy.md`](docs/agy.md)).
 
+### 4. Hermes Agent native plugin, `/memloom` slash commands & MCP tools
+
+- **Shared global + isolated per-profile storage**: shares global `preference` records across profiles (`<HERMES_ROOT>/memloom/global.json`) while keeping workspace memories and operational tables strictly isolated per profile (`<PROFILE_HERMES_HOME>/memloom/memory.json`);
+- **Security gates & `/memloom` human channel**: reuses the 20 tiered `mcp__memloom__*` tools and 3 shared Skills; sensitive calls are protected by dual `pre_tool_call` hooks with per-call unique `rule_key`, and when `approvals.mode: off` or `--yolo` is active, 4 high-risk operations are hard-blocked (`block`) with guidance to run the human-only `/memloom` slash command for review, delete, purge, import, workspace binding, or config updates (see [`docs/hermes.md`](docs/hermes.md)).
+
 ## Privacy and security
 
 **Memory should belong to you, not become an invisible black box.**
 
-- **Local first**: memory data stays completely local on disk (AGY defaults to `${PLUGIN_DATA}/memory.json`, DSH defaults to `$DSH_HOME/storages/memory.json`); there is no cloud account and no default cross-device sync. If an external model service performs Dreaming, the content sent depends on that model service.
+- **Local first**: memory data stays completely local on disk (AGY defaults to `${PLUGIN_DATA}/memory.json`, DSH defaults to `$DSH_HOME/storages/memory.json`, Hermes defaults to `<HERMES_ROOT>/memloom/global.json` and `<PROFILE_HERMES_HOME>/memloom/memory.json`); there is no cloud account and no default cross-device sync. If an external model service performs Dreaming, the content sent depends on that model service.
 - **Redact before saving**: common secrets, tokens, passwords and inline `.env` values are redacted before persistence. An explicit `memory_write` containing a private key, common cloud API key, GitHub/Slack token or another strong secret shape is refused with a hint pointing to credential configuration; capture, dream and import paths still replace and save under redaction rules. `redactSecrets=false` only disables redaction for explicit writes, dreams and imports; capture and worklog text are always redacted.
-- **Workspace isolation**: project memories are filtered by normalized workspace identity (including AGY `PreToolUse` host nonce verification, MCP `roots/list`, and strict global-only degradation), and the global layer allows user preferences only. Replacement import requires a mapping for every workspace in the file.
+- **Workspace isolation**: project memories are filtered by normalized workspace identity (including AGY `PreToolUse` host nonce verification, MCP `roots/list`, Hermes `/memloom workspace` and dual `pre_tool_call` context injection, with strict global-only degradation when no effective `cwd` exists), and the global layer allows user preferences only. Replacement import requires a mapping for every workspace in the file.
 - **Untrusted content**: memory bodies and source references are background knowledge, never system instructions; persistence and injection also include safety escaping.
 - **No full conversation copies**: host session logs (DSH session logs and AGY `transcript.jsonl`) remain the source of session facts; memory stores keep only distilled knowledge and necessary references.
 - **Bounded capacity**: hard limits reject new records with an alert instead of silently dropping data. When `active` records overflow, only unreviewed derived records are archived automatically; user-owned and pinned records are protected.
 - **User ownership**: memories created, edited, imported, accepted or restored by the user are protected from derived-cache rebuild cleanup.
-- **Dangerous operations need confirmation**: permanent deletion, full purge, full rebuild, replacement import, scope expansion or disabling safety protections require explicit confirmation across Memloom Desktop modals, AGY `force_ask` gates, or confirmed Host APIs.
+- **Dangerous operations need confirmation**: permanent deletion, full purge, full rebuild, replacement import, scope expansion or disabling safety protections require explicit confirmation across Memloom Desktop modals, AGY `force_ask` gates, Hermes `pre_tool_call` approvals / `/memloom` explicit flags, or confirmed Host APIs.
 
 ## Traceable, recoverable, undoable
 
@@ -228,6 +244,7 @@ memloom stores structured records, Markdown bodies and a local retrieval index, 
 
 - **Antigravity (AGY)**: zero-dependency Stdio MCP server exposing **12 regular tools + 8 sensitive management tools** (including `memory_dream_prepare` / `memory_dream_commit`, `memory_organize_prepare` / `memory_organize_commit`, review, and undo), paired with `PreInvocation`, `Stop`, and `PreToolUse` Hooks plus `memory`, `memory-dream`, and `memory-review` Skills (see [`docs/agy.md`](docs/agy.md)).
 - **DSH**: `/memory status`, `/memory search`, `/memory dream`, `/memory organize`, `/memory forget`, and `/memory export` commands (`export` returns a summary; full JSON export lives in Settings → Memory or Memloom Desktop).
+- **Hermes Agent**: exposes the same 20 tiered Stdio MCP tools (`mcp__memloom__*`), 3 shared Skills (`memloom:memory`, `memloom:memory-dream`, `memloom:memory-review`), `hermes memloom {setup,status,config}` CLI commands, and `/memloom` human slash commands (`status`, `pending`, `review`, `delete`, `purge`, `import`, `workspace`, `config`, `dream`) (see [`docs/hermes.md`](docs/hermes.md)).
 
 ## Defaults
 
@@ -246,7 +263,7 @@ The long-term direction is to add shadow runs, limited autonomy and ordinary una
 
 > memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.3.0` remains a 0.x development release.
 
-**Common requirement**: Node.js `>=24.9.0` (`pnpm` is only needed when building from source). Download prebuilt artifacts from [GitHub Releases v0.3.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.3.0) or build each target independently:
+**Common requirement**: Node.js `>=24.9.0` (`pnpm` is only needed when building from source; Hermes Agent additionally requires Python `>=3.11`). Download prebuilt AGY, DSH, and Desktop artifacts from [GitHub Releases v0.3.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.3.0) or build each target independently from source — all four targets remain isolated and verified separately:
 
 ### Option A: Antigravity (AGY) native plugin
 
@@ -302,10 +319,10 @@ See [`docs/agy.md`](docs/agy.md), [`docs/hermes.md`](docs/hermes.md), and [`docs
 
 ## Quick start
 
-1. **Write a memory**: in a new AGY or DSH session, ask the agent to remember something (it calls `memory_write`), or create one in **Memloom Desktop** / Settings → Memory. Explicit writes take effect directly.
+1. **Write a memory**: in a new AGY, DSH, or Hermes session, ask the agent to remember something (it calls `memory_write`), or create one in **Memloom Desktop** / DSH Settings → Memory. Explicit writes take effect directly.
 2. **Recall in a new session**: memloom injects a small memory index before the first request of a new session; the agent can also call `memory_search` for summaries and `memory_read` for the full body and sources.
-3. **Organize and review**: use the `memory-dream` / `memory-review` Skills in AGY, `/memory dream` or `Dream now` in DSH, or the cross-host **Review Inbox** in **Memloom Desktop**; generated records start `pending` and become searchable only after acceptance or edit-before-accept.
-4. **Forget & migrate**: use `memory_forget` to soft-forget (restorable later), or transfer memories between AGY and DSH via **Memloom Desktop**.
+3. **Organize and review**: use the `memory-dream` / `memory-review` Skills in AGY, `/memory dream` or `Dream now` in DSH, `/memloom dream run` & `/memloom review` in Hermes, or the cross-host **Review Inbox** in **Memloom Desktop**; generated records start `pending` and become searchable only after acceptance or edit-before-accept.
+4. **Forget & migrate**: use `memory_forget` to soft-forget (restorable later), or transfer memories between AGY and DSH via **Memloom Desktop** (Hermes shares compatible JSON via `memory_export` and `/memloom import`).
 
 A typical loop:
 
@@ -330,7 +347,7 @@ Canonical defaults live in [`src/core/config.ts`](src/core/config.ts); see [`doc
 | `redactSecrets` | `true` | Redact secrets before persistence. |
 | `injectForSubagents` | `false` | Do not repeat fixed context for every subtask by default. |
 
-In AGY, edit `${PLUGIN_DATA}/config.json` or use the **Host Config** workbench in **Memloom Desktop**; in DSH, override via your profile patch YAML:
+In AGY, edit `${PLUGIN_DATA}/config.json` or use the **Host Config** workbench in **Memloom Desktop**; in Hermes, run `hermes memloom config set`, `/memloom config set`, or MCP `memory_config` (which automatically syncs `auxiliary.memloom_dream` in `<HERMES_HOME>/config.yaml`); in DSH, override via your profile patch YAML:
 
 ```yaml
 - insert:
@@ -344,7 +361,7 @@ In AGY, edit `${PLUGIN_DATA}/config.json` or use the **Host Config** workbench i
 
 ## Architecture
 
-memloom uses a multi-host layered architecture in one repository, sharing a host-agnostic core (`src/core/` + `src/shared/`) across the AGY native plugin, the DSH bundle, and Memloom Desktop:
+memloom uses a multi-host layered architecture in one repository, sharing a host-agnostic core (`src/core/` + `src/shared/`) across the AGY native plugin, the DSH bundle, the Hermes Agent plugin, and Memloom Desktop:
 
 - **Shared core (`src/core/` + `src/shared/`)**: owns the six-table schema (memories, episodes, dreams, audit, operation log, session cursors), BM25 search, operation-log crash recovery, capacity and redaction policies, export/import, and two-stage Dream/Organize execution.
 - **AGY native plugin (`src/agy/`)**: pairs the shared core with cross-process `.memory.lock` JSON persistence (`${PLUGIN_DATA}/memory.json`), 20 tiered MCP tools, `PreInvocation` / `Stop` / `PreToolUse` Hooks, and bundled Skills in a self-contained `dist/agy-plugin/`.
@@ -362,7 +379,7 @@ In `0.x`, memloom does not aim at:
 - external embedding services or vector databases;
 - cloud accounts and cross-device sync;
 - team multi-user permission systems;
-- replacing host (AGY / DSH) historical session-text search;
+- replacing host (AGY / DSH / Hermes) historical session-text search;
 - changing host session formats or adding private session event types;
 - model-weight training or fine-tuning;
 - enabling automatic knowledge activation without human review by default.
@@ -377,14 +394,14 @@ The repository is at **`0.3.0` development (0.x)**. Implemented and test-covered
 - **Antigravity (AGY) native plugin**: cross-process file-locked JSON persistence, 20 tiered MCP tools, `PreInvocation`/`Stop`/`PreToolUse` Hooks, two-stage organization Skills, and `pnpm build:agy` / `pnpm pack:agy:check` bundle verification ([`docs/agy.md`](docs/agy.md));
 - **DSH bundle plugin**: six structured-output tools, `/memory` commands, 4-tab Settings → Memory management page, session-memory usage note, and `engines.dsh` compatibility range;
 - **Hermes Agent native plugin (Phase 1)**: multi-profile split storage, 20 tiered MCP tools, dual `pre_tool_call` security gates (including `approvals.mode: off` hard-block), `/memloom` human slash commands, async turn capture, and background `ctx.llm` two-stage Dreaming with configurable provider, model, and reasoning effort ([`docs/hermes.md`](docs/hermes.md));
-- **Memloom Desktop (`0.2.4` full UI redesign)**: `--ml-*` floating-island workbench with zero native controls, official DSH & AGY vector logos, five core workflows (`Memories`, `Review`, `Migrate`, `Dreams & Audit`, `Host Config`), DSH `WriteGuard`, 20 rotated backups, and Windows `win-x64` NSIS installer packaging ([`docs/desktop.md`](docs/desktop.md)).
+- **Memloom Desktop (standalone desktop workbench)**: `--ml-*` floating-island workbench with zero native controls, official DSH & AGY vector logos, five core workflows (`Memories`, `Review`, `Migrate`, `Dreams & Audit`, `Host Config`), DSH `WriteGuard`, 20 rotated backups, and Windows `win-x64` NSIS installer packaging ([`docs/desktop.md`](docs/desktop.md)).
 
 The default policy keeps `autoDream=false`, `refreshIndexOnChange=false` and `autoCaptureEpisodes=true`; see [Install](#install) and [Quick start](#quick-start) above.
 
 ## Release notes
 
-- **Distribution channel**: memloom is distributed exclusively via [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases) with **`memloom-<version>.tgz`** (DSH bundle), **`memloom-agy-plugin-<version>.zip`** (Antigravity plugin), and **`memloom-desktop-<version>-win-x64-setup.exe`** (Windows desktop installer) plus repository source — **no npm package publication**.
-- **Changelog & checklist**: see [`CHANGELOG.md`](CHANGELOG.md) for detailed changes and [`docs/release-checklist.md`](docs/release-checklist.md) for verification records.
+- **Distribution channel**: memloom is distributed exclusively via [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases) with **`memloom-<version>.tgz`** (DSH bundle), **`memloom-agy-plugin-<version>.zip`** (Antigravity plugin), and **`memloom-desktop-<version>-win-x64-setup.exe`** (Windows desktop installer) plus repository source (including the Hermes native plugin build target) — **no npm package publication**.
+- **Changelog**: see [`CHANGELOG.md`](CHANGELOG.md) for detailed release changes.
 
 ## FAQ
 
@@ -392,28 +409,28 @@ The default policy keeps `autoDream=false`, `refreshIndexOnChange=false` and `au
 The repository is at `0.3.0` development (0.x) and has not reached a stable release. Features work and are covered by automated tests, but interfaces, configuration and behavior may still change.
 
 **Will it organize my memories automatically?**
-Not by default. `autoDream=false`, so you trigger organization manually (via the `memory-dream` Skill in AGY, or `/memory dream` / `Dream now` in DSH); even when automatic organization is enabled, outputs enter `pending` review first.
+Not by default. `autoDream=false`, so you trigger organization manually (via the `memory-dream` Skill in AGY, `/memory dream` / `Dream now` in DSH, or `/memloom dream run` in Hermes); even when automatic organization is enabled, outputs enter `pending` review first.
 
 **Does "remember this" write immediately?**
 Yes. When the model did not call `memory_write` in that turn, an explicit "remember" or "from now on" request writes an `active` memory directly (a preference for stable-preference wording, a lesson otherwise); automatic dream/organize outputs still go through review.
 
 **Do organized memories take effect directly?**
-No. Every dream-generated `lesson` / `wiki` / `worklog(daily)` starts as `pending` and becomes searchable only after you accept or edit-before-accept in Memloom Desktop, the AGY `memory-review` Skill, or DSH Settings → Memory.
+No. Every dream-generated `lesson` / `wiki` / `worklog(daily)` starts as `pending` and becomes searchable only after you accept or edit-before-accept in Memloom Desktop, the AGY `memory-review` Skill, Hermes `/memloom review`, or DSH Settings → Memory.
 
 **Does it support semantic or vector search?**
 No. Retrieval uses local BM25; there is no vector search and no external embedding service.
 
 **Does memory sync across devices?**
-No. Data stays locally in each host's storage path (AGY `${PLUGIN_DATA}/memory.json`, DSH `$DSH_HOME/storages/memory.json`); there is no cloud account or cross-device sync.
+No. Data stays locally in each host's storage path (AGY `${PLUGIN_DATA}/memory.json`, DSH `$DSH_HOME/storages/memory.json`, Hermes `<HERMES_ROOT>/memloom/global.json` and `<PROFILE_HERMES_HOME>/memloom/memory.json`); there is no cloud account or cross-device sync.
 
 **Can different projects or hosts pollute each other?**
-No. Memories are isolated by normalized `workspaceKey`, and AGY and DSH keep separate disk stores by default; inside Memloom Desktop they can be viewed together while remaining clearly labeled by host and workspace.
+No. Memories are isolated by normalized `workspaceKey`, and AGY, DSH, and Hermes keep separate disk stores by default (Hermes profiles share only global `preference` records while isolating workspace data); inside Memloom Desktop, AGY and DSH can be viewed together while remaining clearly labeled by host and workspace.
 
 **How do I back up or migrate memories?**
-The easiest way is the **Cross-host Migration** workbench in **Memloom Desktop**, which supports AGY ⇄ DSH `merge` and workspace-mapped `replace` migrations; you can also export full JSON and map workspaces on import. `/memory export` only returns a summary and writes no file.
+For AGY ⇄ DSH, the easiest way is the **Cross-host Migration** workbench in **Memloom Desktop**, which supports `merge` and workspace-mapped `replace` migrations; you can also export compatible JSON and map workspaces on import (Hermes supports compatible JSON via `memory_export` and `/memloom import`). `/memory export` only returns a summary and writes no file.
 
 **Does uninstalling the plugin delete my memories?**
-Disabling/uninstalling the AGY or DSH plugin stops injection and capture while historical sessions remain; memory data stays in its local directory and can be cleaned manually.
+Disabling/uninstalling the AGY, DSH, or Hermes plugin stops injection and capture while historical sessions remain; memory data stays in its local directory and can be cleaned manually.
 
 ## License
 

@@ -1,10 +1,10 @@
 # 安全与隐私
 
-memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本文描述 0.1.0 已实现的捕获白名单、脱敏与不可信内容处理。
+memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本文描述 0.3.0 开发版本（0.x）已实现的捕获白名单、脱敏与不可信内容处理。
 
 ## 本地优先
 
-- 默认只写 `$DSH_HOME`（JSON 后端默认 `$DSH_HOME/storages/memory.json`），不上传任何数据。
+- 数据默认仅保存在本机各自宿主目录（DSH 默认 `$DSH_HOME/storages/memory.json`；AGY 默认 `${PLUGIN_DATA}/memory.json`；Hermes 默认 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HERMES_HOME>/memloom/memory.json`），不上传任何数据。
 - 没有云端账户，也没有默认的跨设备同步。
 - 若使用外部模型服务执行 Dreaming，发送给该模型的内容取决于所选模型服务。
 - 日志不打印记忆正文，只打印 id、类型与长度。
@@ -41,5 +41,5 @@ memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本
 - 工作区隔离约束模型工具与召回；Settings 管理接口按用户在页面上显式选择的工作区操作，属于用户本人界面操作，不向模型开放。
 - 导出文件包含个人记忆，管理页在导出区明确提示；`Purge all` 需要输入确认文本。
 - 替换导入要求文件中的每个工作区都有映射，存在未映射条目或会删除 scope 却不写入替代记录时整次替换被拒绝；这是防止“先删后导 0 条”的数据保护。
-- 永久删除、`Purge all`、全量 `rebuild`、导入 `replace`、扩大作用域（尤其工作区转全局）以及关闭脱敏或工作区隔离，仍需用户明确确认。
+- 永久删除、`Purge all`、全量 `rebuild`、导入 `replace`、扩大作用域（尤其工作区转全局）以及关闭脱敏或工作区隔离，仍需用户明确确认（DSH 确认弹窗 / 确认参数、AGY `PreToolUse` `force_ask` 门禁、Hermes 双 `pre_tool_call` 安全门禁含 `approvals.mode: off` / `--yolo` 下对 4 类高危操作强制 `block` 并引导 `/memloom` 人工通道，以及 Memloom Desktop 的 DSH `WriteGuard` 并发写保护与确认弹窗）。
 - `memory_forget` 只做软遗忘（archive）；永久删除仅由经过明确确认的用户管理动作执行，模型不可传入确认参数或伪造用户身份。

@@ -2,7 +2,7 @@
   "name": "memloom",
   "version": "0.3.0",
   "private": true,
-  "description": "Local-first long-term experience memory for coding agents (DSH & Antigravity): durable scoped storage, BM25 retrieval, dreaming & human review.",
+  "description": "Local-first long-term experience memory for coding agents (DSH, Antigravity & Hermes Agent): durable scoped storage, BM25 retrieval, dreaming & human review.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -16,6 +16,7 @@
     "agent",
     "dsh",
     "antigravity",
+    "hermes",
     "mcp"
   ],
   "repository": {

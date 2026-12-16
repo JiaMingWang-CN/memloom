@@ -33,6 +33,9 @@ const REQUIRED_PLUGIN_FILES = [
   '.hermes-plugin/setup.py',
   '.hermes-plugin/node_bridge.py',
   '.hermes-plugin/hooks.py',
+  '.hermes-plugin/commands.py',
+  '.hermes-plugin/security_gate.py',
+  '.hermes-plugin/dream_runner.py',
   '.hermes-plugin/rules/MEMORY_RULES.md',
 ]
 
@@ -238,6 +241,13 @@ export function validateHermesPlugin(outDir = defaultOutDir) {
     if (match === null || match[1].trim() !== pkg.version) {
       problems.push(
         `.hermes-plugin/plugin.yaml version (${match?.[1] ?? 'missing'}) does not match package.json (${pkg.version})`,
+      )
+    }
+    const commandsBlock = yamlText.match(/^commands:\r?\n((?:[ \t]+-[^\r\n]*\r?\n?)*)/m)?.[1] ?? ''
+    const commands = [...commandsBlock.matchAll(/^[ \t]+-\s*([^\s#]+)/gm)].map((m) => m[1])
+    if (!commands.includes('memloom') || commands.includes('memory')) {
+      problems.push(
+        `.hermes-plugin/plugin.yaml commands must declare 'memloom' (not 'memory'): found [${commands.join(', ')}]`,
       )
     }
   }
