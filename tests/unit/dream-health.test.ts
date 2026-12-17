@@ -71,7 +71,13 @@ describe('dream health', () => {
     expect(health.pendingProposals).toBe(1)
     expect(health.duplicatePendingTitles).toEqual(['Always run typecheck first'])
     expect(health.missingDaily).toBe(false)
-    expect(health.activeByType).toEqual({ lesson: 1, worklog: 1, wiki: 0, preference: 0 })
+    expect(health.activeByType).toEqual({
+      lesson: 1,
+      worklog: 1,
+      wiki: 0,
+      preference: 0,
+      profile: 0,
+    })
     expect(health.issues).toHaveLength(4)
     expect(renderDreamHealth(health).split('\n')).toHaveLength(4)
   })
@@ -99,7 +105,13 @@ describe('dream health', () => {
     expect(health.pendingProposals).toBe(0)
     expect(health.duplicatePendingTitles).toEqual([])
     expect(health.missingDaily).toBe(false)
-    expect(health.activeByType).toEqual({ lesson: 0, worklog: 1, wiki: 0, preference: 0 })
+    expect(health.activeByType).toEqual({
+      lesson: 0,
+      worklog: 1,
+      wiki: 0,
+      preference: 0,
+      profile: 0,
+    })
     expect(health.issues).toEqual([])
     expect(renderDreamHealth(health)).toBe('')
   })

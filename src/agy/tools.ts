@@ -19,7 +19,7 @@ import type { MemoryEngine, RawDreamProposalInput } from '../core/engine.ts'
 import type { ExportScope, ImportOptions, MemoryExport } from '../core/exchange.ts'
 import { OperationError, type OperationErrorCode } from '../core/operations.ts'
 import type { SyncableMemoryDomain } from '../core/storage-contract.ts'
-import { normalizeWorkspaceKey } from '../core/workspace.ts'
+import { normalizeWorkspaceKey, parseBotScopeKey, type BotIdentity } from '../core/workspace.ts'
 import { DreamId, memoryStatusSchema, memoryTypeSchema, type MemoryScope } from '../shared/types.ts'
 import type { AgyConfigStore } from './config-store.ts'
 import type { AgySessionStateStore } from './session-state.ts'
@@ -75,38 +75,14 @@ export interface CreateAgyToolsDeps {
   dataDir: string
   editableConfigFields?: readonly (keyof MemoryConfig)[]
   hostLabel?: 'AGY' | 'Hermes'
+  enableBotScope?: boolean
+  defaultBot?: BotIdentity | null
 }
 
 const MEMORY_WRITE_DESCRIPTION =
-  'Create or update one long-term memory. Write only durable knowledge the environment cannot give back: reusable rules, verified approaches, pitfalls and stable user preferences. Do not write task progress, completed actions, code or file contents, current config values, git history or command output. Never copy, paraphrase or summarize already auto-loaded project instructions or docs (such as AGENTS.md, CLAUDE.md, README or the injected skills list). When given a broad request to perform memory operations and the current session has no new discoveries, pitfalls, decisions or user corrections, do not copy existing docs to fill the store. Keep each memory concise and focused on a single independent topic with a searchable title; never bundle unrelated modules or constraints into one long note. Search first and update an existing memory (id + expectedContentRevision) instead of duplicating it. Explicit writes are active immediately. Literal \\n sequences in title or body are normalized to real newlines when the text has no real newlines. Strong secrets (private keys, API keys, tokens) are refused; record where the credential is configured instead.'
+  'Create or update one long-term memory. Write only durable knowledge the environment cannot give back: reusable rules, verified approaches, pitfalls, user profile and stable user preferences. Do not write task progress, completed actions, code or file contents, current config values, git history or command output. Never copy, paraphrase or summarize already auto-loaded project instructions or docs (such as AGENTS.md, CLAUDE.md, README or the injected skills list). When given a broad request to perform memory operations and the current session has no new discoveries, pitfalls, decisions or user corrections, do not copy existing docs to fill the store. Keep each memory concise and focused on a single independent topic with a searchable title; never bundle unrelated modules or constraints into one long note. Search first and update an existing memory (id + expectedContentRevision) instead of duplicating it. Explicit writes are active immediately. Literal \\n sequences in title or body are normalized to real newlines when the text has no real newlines. Strong secrets (private keys, API keys, tokens) are refused; record where the credential is configured instead.'
 
 const naturalInt = () => z.number().int().nonnegative()
-
-const memorySearchSchema = z
-  .object({
-    query: z
-      .string()
-      .optional()
-      .describe(
-        'Search keywords. Omit or leave empty to list visible active memories by priority.',
-      ),
-    type: memoryTypeSchema.optional().describe('Restrict results to one memory type.'),
-    tags: z.array(z.string().min(1)).optional().describe('Require every listed tag to match.'),
-    scope: z
-      .enum(['auto', 'workspace', 'global'])
-      .optional()
-      .describe(
-        'auto: current workspace + global (default); workspace: current workspace only; global: global preferences only.',
-      ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(50)
-      .optional()
-      .describe('Maximum number of hits (1-50, default 20).'),
-  })
-  .strict()
 
 const memoryReadSchema = z
   .object({
@@ -120,56 +96,10 @@ const memoryReadSchema = z
   })
   .strict()
 
-const memoryWriteSchema = z
-  .object({
-    id: z.string().min(1).optional().describe('Existing memory id to update; omit to create.'),
-    type: memoryTypeSchema.describe('Memory type.'),
-    title: z.string().min(1).describe('Short title (1-200 characters).'),
-    body: z.string().min(1).describe('Markdown body (1-65536 bytes).'),
-    scope: z
-      .enum(['workspace', 'global'])
-      .optional()
-      .describe('workspace (default when a workspace exists) or global (preferences only).'),
-    tags: z.array(z.string()).optional().describe('Optional tags.'),
-    importance: z.number().min(0).max(1).optional().describe('Importance in [0, 1].'),
-    expectedContentRevision: z
-      .number()
-      .int()
-      .min(1)
-      .optional()
-      .describe('Required when updating: the contentRevision last read by the caller.'),
-  })
-  .strict()
-
 const memoryForgetSchema = z
   .object({
     id: z.string().min(1).describe('Memory id to archive.'),
     reason: z.string().optional().describe('Optional reason recorded for the audit trail.'),
-  })
-  .strict()
-
-const memoryListSchema = z
-  .object({
-    scope: z
-      .enum(['current', 'workspace', 'global', 'all'])
-      .optional()
-      .describe(
-        'current (default: current workspace + global), workspace, global, or all (requires confirmation).',
-      ),
-    workspaceRoot: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        'Explicit workspace root to inspect (cross-workspace access requires confirmation).',
-      ),
-    status: memoryStatusSchema.optional().describe('Filter by lifecycle status.'),
-    type: memoryTypeSchema.optional().describe('Filter by memory type.'),
-    tags: z.array(z.string().min(1)).optional().describe('Filter by required tags.'),
-    query: z.string().optional().describe('Case-insensitive substring filter.'),
-    limit: z.number().int().min(1).max(200).optional().describe('Page size (1-200).'),
-    offset: z.number().int().min(0).optional().describe('Pagination offset.'),
-    includeExpired: z.boolean().optional().describe('Include expired active records.'),
   })
   .strict()
 
@@ -184,52 +114,247 @@ const memoryAuditSchema = z
   })
   .strict()
 
-const memoryExportSchema = z
-  .object({
-    scope: z
-      .enum(['current', 'workspace', 'global', 'all'])
-      .optional()
-      .describe(
-        'current (default: current workspace + global), workspace, global, or all (requires confirmation).',
-      ),
-    workspaceRoot: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        'Explicit workspace root to export (cross-workspace access requires confirmation).',
-      ),
-    includeArchived: z.boolean().optional().describe('Include archived records (default true).'),
-    outputPath: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        'Optional destination file path (requires confirmation; never overwrites an existing file).',
-      ),
-  })
-  .strict()
+function buildToolSchemas(enableBotScope: boolean) {
+  const searchScopeSchema = enableBotScope
+    ? z
+        .enum(['auto', 'workspace', 'bot', 'global'])
+        .optional()
+        .describe(
+          'auto: global + current bot + current workspace (default); workspace: current workspace only; bot: current bot only; global: global profile/preferences only.',
+        )
+    : z
+        .enum(['auto', 'workspace', 'global'])
+        .optional()
+        .describe(
+          'auto: current workspace + global (default); workspace: current workspace only; global: global profile/preferences only.',
+        )
 
-const memoryDreamPrepareSchema = z
-  .object({
-    scope: z
-      .enum(['workspace', 'global'])
-      .optional()
-      .describe('Target scope for episode consolidation (defaults to workspace when available).'),
-    maxEpisodes: z.number().int().min(1).optional().describe('Maximum episodes to claim.'),
-    since: z.string().min(1).optional().describe('Only claim episodes at or after this ISO time.'),
-    trigger: z.enum(['auto', 'manual', 'rebuild']).optional().describe('Dream trigger label.'),
-    model: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Optional model or subagent tier label recorded on the DreamRun.'),
-  })
-  .strict()
+  const writeScopeSchema = enableBotScope
+    ? z
+        .enum(['workspace', 'bot', 'global'])
+        .optional()
+        .describe(
+          'Target scope: global (profile/shared preferences), bot (current bot memories), or workspace (shared repository memories).',
+        )
+    : z
+        .enum(['workspace', 'global'])
+        .optional()
+        .describe(
+          'workspace (default when a workspace exists) or global (profile/preferences only).',
+        )
+
+  const listScopeSchema = enableBotScope
+    ? z
+        .enum(['current', 'workspace', 'bot', 'global', 'all'])
+        .optional()
+        .describe(
+          'current (default: visible global + bot + workspace), workspace, bot, global, or all (requires confirmation).',
+        )
+    : z
+        .enum(['current', 'workspace', 'global', 'all'])
+        .optional()
+        .describe(
+          'current (default: current workspace + global), workspace, global, or all (requires confirmation).',
+        )
+
+  const dreamScopeSchema = enableBotScope
+    ? z
+        .enum(['workspace', 'bot', 'global'])
+        .optional()
+        .describe(
+          'Target scope for consolidation (defaults to workspace when available, else bot).',
+        )
+    : z
+        .enum(['workspace', 'global'])
+        .optional()
+        .describe('Target scope for consolidation (defaults to workspace when available).')
+
+  return {
+    memorySearchSchema: z
+      .object({
+        query: z
+          .string()
+          .optional()
+          .describe(
+            'Search keywords. Omit or leave empty to list visible active memories by priority.',
+          ),
+        type: memoryTypeSchema.optional().describe('Restrict results to one memory type.'),
+        tags: z.array(z.string().min(1)).optional().describe('Require every listed tag to match.'),
+        scope: searchScopeSchema,
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe('Maximum number of hits (1-50, default 20).'),
+      })
+      .strict(),
+    memoryWriteSchema: z
+      .object({
+        id: z.string().min(1).optional().describe('Existing memory id to update; omit to create.'),
+        type: memoryTypeSchema.describe('Memory type.'),
+        title: z.string().min(1).describe('Short title (1-200 characters).'),
+        body: z.string().min(1).describe('Markdown body (1-65536 bytes).'),
+        scope: writeScopeSchema,
+        tags: z.array(z.string()).optional().describe('Optional tags.'),
+        importance: z.number().min(0).max(1).optional().describe('Importance in [0, 1].'),
+        expectedContentRevision: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe('Required when updating: the contentRevision last read by the caller.'),
+      })
+      .strict(),
+    memoryListSchema: z
+      .object({
+        scope: listScopeSchema,
+        workspaceRoot: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Explicit workspace root to inspect (cross-workspace access requires confirmation).',
+          ),
+        status: memoryStatusSchema.optional().describe('Filter by lifecycle status.'),
+        type: memoryTypeSchema.optional().describe('Filter by memory type.'),
+        tags: z.array(z.string().min(1)).optional().describe('Filter by required tags.'),
+        query: z.string().optional().describe('Case-insensitive substring filter.'),
+        limit: z.number().int().min(1).max(200).optional().describe('Page size (1-200).'),
+        offset: z.number().int().min(0).optional().describe('Pagination offset.'),
+        includeExpired: z.boolean().optional().describe('Include expired active records.'),
+      })
+      .strict(),
+    memoryExportSchema: z
+      .object({
+        scope: listScopeSchema,
+        workspaceRoot: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Explicit workspace root to export (cross-workspace access requires confirmation).',
+          ),
+        includeArchived: z
+          .boolean()
+          .optional()
+          .describe('Include archived records (default true).'),
+        outputPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Optional destination file path (requires confirmation; never overwrites an existing file).',
+          ),
+      })
+      .strict(),
+    memoryDreamPrepareSchema: z
+      .object({
+        scope: dreamScopeSchema,
+        maxEpisodes: z.number().int().min(1).optional().describe('Maximum episodes to claim.'),
+        since: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Only claim episodes at or after this ISO time.'),
+        trigger: z.enum(['auto', 'manual', 'rebuild']).optional().describe('Dream trigger label.'),
+        model: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional model or subagent tier label recorded on the DreamRun.'),
+      })
+      .strict(),
+    memoryOrganizePrepareSchema: z
+      .object({
+        scope: dreamScopeSchema,
+        maxRecords: z
+          .number()
+          .int()
+          .min(1)
+          .max(60)
+          .optional()
+          .describe('Maximum active memories to include (1-60).'),
+        model: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional model or subagent tier label recorded on the DreamRun.'),
+      })
+      .strict(),
+    memoryImportSchema: z
+      .object({
+        payload: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe('DSH/AGY/Hermes compatible MemoryExport JSON object.'),
+        inputPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional path to a JSON export file on disk.'),
+        mode: z.enum(['merge', 'replace']).optional().describe('merge (default) or replace.'),
+        mapping: z
+          .record(
+            z.string(),
+            z
+              .object({
+                key: z.string().min(1),
+                root: z.string().min(1),
+              })
+              .strict(),
+          )
+          .optional()
+          .describe('Optional source workspaceKey to local workspace mapping.'),
+        targetScope: listScopeSchema,
+        workspaceRoot: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Explicit workspace root for replace mode (cross-workspace requires confirmation).',
+          ),
+        confirm: z.boolean().optional().describe('Required true for replace mode.'),
+      })
+      .strict(),
+    memoryRebuildSchema: z
+      .object({
+        scope: listScopeSchema,
+        workspaceRoot: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Explicit workspace root to rebuild (cross-workspace requires confirmation).'),
+        since: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Only rebuild derived records updated since ISO time.'),
+        confirm: z.boolean().optional().describe('Explicit confirmation flag.'),
+      })
+      .strict(),
+    memoryPurgeSchema: z
+      .object({
+        scope: listScopeSchema,
+        workspaceRoot: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Explicit workspace root to purge (cross-workspace requires confirmation).'),
+        confirmText: z
+          .string()
+          .min(1)
+          .describe('Exact confirmation phrase "PURGE <scopeKey>" required to proceed.'),
+      })
+      .strict(),
+  }
+}
 
 const dreamProposalSchema = z
   .object({
     type: memoryTypeSchema,
+    scope: z.enum(['global', 'bot', 'workspace']).optional(),
     title: z.string(),
     body: z.string(),
     confidence: z.number(),
@@ -248,27 +373,6 @@ const memoryDreamCommitSchema = z
       .describe(
         'Structured proposals to stage as pending (empty array marks claimed episodes skipped).',
       ),
-  })
-  .strict()
-
-const memoryOrganizePrepareSchema = z
-  .object({
-    scope: z
-      .enum(['workspace', 'global'])
-      .optional()
-      .describe('Target scope for full-store organization (defaults to workspace when available).'),
-    maxRecords: z
-      .number()
-      .int()
-      .min(1)
-      .max(60)
-      .optional()
-      .describe('Maximum active memories to include (1-60).'),
-    model: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Optional model or subagent tier label recorded on the DreamRun.'),
   })
   .strict()
 
@@ -348,83 +452,6 @@ const memoryDeleteSchema = z
 const memoryUndoDreamSchema = z
   .object({
     dreamId: z.string().min(1).describe('Dream run id whose committed changes should be reverted.'),
-  })
-  .strict()
-
-const memoryImportSchema = z
-  .object({
-    payload: z
-      .record(z.string(), z.unknown())
-      .optional()
-      .describe('DSH/AGY compatible MemoryExport JSON object.'),
-    inputPath: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Optional path to a JSON export file on disk.'),
-    mode: z.enum(['merge', 'replace']).optional().describe('merge (default) or replace.'),
-    mapping: z
-      .record(
-        z.string(),
-        z
-          .object({
-            key: z.string().min(1),
-            root: z.string().min(1),
-          })
-          .strict(),
-      )
-      .optional()
-      .describe('Optional source workspaceKey to local workspace mapping.'),
-    targetScope: z
-      .enum(['current', 'workspace', 'global', 'all'])
-      .optional()
-      .describe('Target scope for replace mode.'),
-    workspaceRoot: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        'Explicit workspace root for replace mode (cross-workspace requires confirmation).',
-      ),
-    confirm: z.boolean().optional().describe('Required true for replace mode.'),
-  })
-  .strict()
-
-const memoryRebuildSchema = z
-  .object({
-    scope: z
-      .enum(['current', 'workspace', 'global', 'all'])
-      .optional()
-      .describe('Scope to rebuild derived data for (all requires confirmation).'),
-    workspaceRoot: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Explicit workspace root to rebuild (cross-workspace requires confirmation).'),
-    since: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Only rebuild derived records updated since ISO time.'),
-    confirm: z.boolean().optional().describe('Explicit confirmation flag.'),
-  })
-  .strict()
-
-const memoryPurgeSchema = z
-  .object({
-    scope: z
-      .enum(['current', 'workspace', 'global', 'all'])
-      .optional()
-      .describe('Scope to permanently purge (all requires confirmation).'),
-    workspaceRoot: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Explicit workspace root to purge (cross-workspace requires confirmation).'),
-    confirmText: z
-      .string()
-      .min(1)
-      .describe('Exact confirmation phrase "PURGE <scopeKey>" required to proceed.'),
   })
   .strict()
 
@@ -541,9 +568,10 @@ function resolveCrossWorkspaceRoot(rawRoot: string, ctx: ResolvedCallContext): s
 }
 
 function resolveExportLikeScope(
-  scope: 'current' | 'workspace' | 'global' | 'all' | undefined,
+  scope: 'current' | 'workspace' | 'bot' | 'global' | 'all' | undefined,
   workspaceRoot: string | undefined,
   ctx: ResolvedCallContext,
+  bot: BotIdentity | null,
 ): ExportScope {
   if (scope === 'all') {
     if (!ctx.approvedScopeOverride) {
@@ -560,6 +588,12 @@ function resolveExportLikeScope(
   if (scope === 'global') {
     return 'global'
   }
+  if (scope === 'bot') {
+    if (bot === null) {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'bot scope requires an active bot context')
+    }
+    return { botKey: bot.key }
+  }
   if (scope === 'workspace') {
     if (ctx.workspace === null) {
       throw new OperationError(
@@ -570,13 +604,14 @@ function resolveExportLikeScope(
     return { workspaceKey: ctx.workspace.key }
   }
   if (ctx.workspace === null) {
-    return 'global'
+    return bot !== null ? { botKey: bot.key } : 'global'
   }
   return { workspaceKey: ctx.workspace.key }
 }
 
 function toRawProposal(item: {
   type: RawDreamProposalInput['type']
+  scope?: 'global' | 'bot' | 'workspace' | undefined
   title: string
   body: string
   confidence: number
@@ -587,6 +622,7 @@ function toRawProposal(item: {
 }): RawDreamProposalInput {
   return {
     type: item.type,
+    ...(item.scope === undefined ? {} : { scope: item.scope }),
     title: item.title,
     body: item.body,
     confidence: item.confidence,
@@ -598,12 +634,25 @@ function toRawProposal(item: {
 }
 
 function resolveDreamMemoryScope(
-  requested: 'workspace' | 'global' | undefined,
+  requested: 'workspace' | 'bot' | 'global' | undefined,
   ctx: ResolvedCallContext,
+  bot: BotIdentity | null,
 ): MemoryScope {
-  const desired = requested ?? (ctx.workspace === null ? 'global' : 'workspace')
+  const desired =
+    requested ?? (ctx.workspace !== null ? 'workspace' : bot !== null ? 'bot' : 'global')
   if (desired === 'global') {
     return { kind: 'global' }
+  }
+  if (desired === 'bot') {
+    if (bot === null) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'bot operation requires an active bot context',
+      )
+    }
+    return bot.name === undefined
+      ? { kind: 'bot', key: bot.key }
+      : { kind: 'bot', key: bot.key, name: bot.name }
   }
   if (ctx.workspace === null) {
     throw new OperationError(
@@ -622,8 +671,26 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
   const { domain, engine, configStore } = deps
   const editableFields = deps.editableConfigFields ?? AGY_EDITABLE_CONFIG_FIELDS
   const hostLabel = deps.hostLabel ?? 'AGY'
+  const enableBotScope = deps.enableBotScope ?? hostLabel === 'Hermes'
+  const defaultBot = deps.defaultBot ?? null
   const editableConfigKeySet = new Set<string>(editableFields)
   const memoryConfigSchema = buildMemoryConfigSchema(editableFields)
+  const {
+    memorySearchSchema: activeSearchSchema,
+    memoryWriteSchema: activeWriteSchema,
+    memoryListSchema: activeListSchema,
+    memoryExportSchema: activeExportSchema,
+    memoryDreamPrepareSchema: activeDreamPrepareSchema,
+    memoryOrganizePrepareSchema: activeOrganizePrepareSchema,
+    memoryImportSchema: activeImportSchema,
+    memoryRebuildSchema: activeRebuildSchema,
+    memoryPurgeSchema: activePurgeSchema,
+  } = buildToolSchemas(enableBotScope)
+
+  function effectiveBotOf(ctx: ResolvedCallContext): BotIdentity | null {
+    if (!enableBotScope) return null
+    return ctx.bot ?? defaultBot
+  }
 
   async function syncConfig(): Promise<void> {
     const cfg = await configStore.syncIfChanged()
@@ -662,6 +729,15 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
     if (dream === undefined) return
     if (dream.scopeKey === 'global') return
     if (ctx.approvedScopeOverride) return
+    const bot = effectiveBotOf(ctx)
+    const parsedBot = parseBotScopeKey(dream.scopeKey)
+    if (parsedBot !== null) {
+      if (bot !== null && bot.key === parsedBot) return
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        `dream '${dreamId}' is not visible in the current bot scope`,
+      )
+    }
     if (ctx.workspace === null || dream.scopeKey !== ctx.workspace.key) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
@@ -677,22 +753,27 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
     {
       name: 'memory_search',
       description:
-        'Search active long-term memories in the current workspace and global scope using BM25, or omit query to browse by priority. Increments matchCount only (not useCount). Use memory_read for full body.',
-      inputSchema: toJsonSchema(memorySearchSchema),
+        'Search active long-term memories in the current scope using BM25, or omit query to browse by priority. Increments matchCount only (not useCount). Use memory_read for full body.',
+      inputSchema: toJsonSchema(activeSearchSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memorySearchSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const args = parseArgs(activeSearchSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         await syncForRead()
 
-        const scope = args.scope ?? 'auto'
-        const workspace = scope === 'global' ? null : ctx.workspace
+        const scope = (args.scope ?? 'auto') as 'auto' | 'workspace' | 'bot' | 'global'
+        const bot = effectiveBotOf(ctx)
+        const workspace = scope === 'global' || scope === 'bot' ? null : ctx.workspace
         if (scope === 'workspace' && workspace === null) {
+          return { results: [], total: 0, truncated: false }
+        }
+        if (scope === 'bot' && bot === null) {
           return { results: [], total: 0, truncated: false }
         }
 
         const query = args.query?.trim() ?? ''
         const filter = {
           workspaceKey: workspace?.key ?? null,
+          botKey: bot?.key ?? null,
           scope,
           ...(args.type === undefined ? {} : { types: [args.type] }),
           ...(args.tags === undefined ? {} : { tags: args.tags }),
@@ -733,10 +814,11 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         const args = parseArgs(memoryReadSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         await syncForRead()
 
+        const botKey = effectiveBotOf(ctx)?.key ?? null
         const record =
           args.includeNonActive === true
-            ? engine.read(args.id, ctx.workspace?.key ?? null)
-            : engine.readForModel(args.id, ctx.workspace?.key ?? null)
+            ? engine.read(args.id, ctx.workspace?.key ?? null, botKey)
+            : engine.readForModel(args.id, ctx.workspace?.key ?? null, botKey)
         let latest = record
         if (record.status === 'active') {
           try {
@@ -773,10 +855,11 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
     {
       name: 'memory_write',
       description: MEMORY_WRITE_DESCRIPTION,
-      inputSchema: toJsonSchema(memoryWriteSchema),
+      inputSchema: toJsonSchema(activeWriteSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryWriteSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
+        const args = parseArgs(activeWriteSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
+        const bot = effectiveBotOf(ctx)
         return await runWrite(async () => {
           const result = await engine.write(
             {
@@ -795,6 +878,8 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
                 : {}),
             },
             ctx.workspace,
+            undefined,
+            bot,
           )
           return {
             id: result.record.id,
@@ -823,8 +908,15 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           )
         }
         const args = parseArgs(memoryForgetSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const botKey = effectiveBotOf(ctx)?.key ?? null
         return await runWrite(async () => {
-          const archived = await engine.forget(args.id, ctx.workspace?.key ?? null, args.reason)
+          const archived = await engine.forget(
+            args.id,
+            ctx.workspace?.key ?? null,
+            args.reason,
+            undefined,
+            botKey,
+          )
           return {
             id: archived.id,
             status: archived.status,
@@ -838,17 +930,20 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
     {
       name: 'memory_list',
       description:
-        'Read-only paginated listing of memories. Defaults to current workspace plus global preferences; requesting scope="all" or another workspaceRoot requires explicit host confirmation.',
-      inputSchema: toJsonSchema(memoryListSchema),
+        'Read-only paginated listing of memories. Defaults to current visible scope; requesting scope="all" or another workspaceRoot requires explicit host confirmation.',
+      inputSchema: toJsonSchema(activeListSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryListSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const args = parseArgs(activeListSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         await syncForRead()
 
+        const bot = effectiveBotOf(ctx)
+        const requestedScope = args.scope as
+          'current' | 'workspace' | 'bot' | 'global' | 'all' | undefined
         let workspaceKey: string | 'all' | null
-        let scopeKind: 'workspace' | 'global' | undefined
+        let scopeKind: 'workspace' | 'bot' | 'global' | undefined
         let management = false
-        if (args.scope === 'all') {
+        if (requestedScope === 'all') {
           if (!ctx.approvedScopeOverride) {
             throw new OperationError(
               'MEMORY_FORBIDDEN_SCOPE',
@@ -859,12 +954,22 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           management = true
         } else if (args.workspaceRoot !== undefined) {
           workspaceKey = resolveCrossWorkspaceRoot(args.workspaceRoot, ctx)
-          if (args.scope === 'workspace') scopeKind = 'workspace'
-          else if (args.scope === 'global') scopeKind = 'global'
-        } else if (args.scope === 'global') {
+          if (requestedScope === 'workspace') scopeKind = 'workspace'
+          else if (requestedScope === 'global') scopeKind = 'global'
+          else if (requestedScope === 'bot') scopeKind = 'bot'
+        } else if (requestedScope === 'global') {
           workspaceKey = null
           scopeKind = 'global'
-        } else if (args.scope === 'workspace') {
+        } else if (requestedScope === 'bot') {
+          if (bot === null) {
+            throw new OperationError(
+              'MEMORY_FORBIDDEN_SCOPE',
+              'bot scope requires an active bot context',
+            )
+          }
+          workspaceKey = null
+          scopeKind = 'bot'
+        } else if (requestedScope === 'workspace') {
           if (ctx.workspace === null) {
             throw new OperationError(
               'MEMORY_FORBIDDEN_SCOPE',
@@ -879,6 +984,7 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
 
         return engine.list({
           workspaceKey,
+          ...(bot === null ? {} : { botKey: bot.key }),
           ...(scopeKind === undefined ? {} : { scopeKind }),
           ...(management ? { management: true } : {}),
           ...(args.status === undefined ? {} : { status: args.status }),
@@ -933,10 +1039,10 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_export',
       description:
         'Strictly read-only export of DSH/AGY-compatible memory JSON. Never purges archives even when archivePurgePolicy="after-export". Using scope="all", another workspaceRoot, or outputPath requires explicit host confirmation; outputPath never overwrites existing files.',
-      inputSchema: toJsonSchema(memoryExportSchema),
+      inputSchema: toJsonSchema(activeExportSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryExportSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const args = parseArgs(activeExportSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         await syncForRead()
 
         if (args.outputPath !== undefined && !ctx.approvedScopeOverride) {
@@ -947,7 +1053,8 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         }
 
         const includeArchived = args.includeArchived ?? true
-        const targetScope = resolveExportLikeScope(args.scope, args.workspaceRoot, ctx)
+        const bot = effectiveBotOf(ctx)
+        const targetScope = resolveExportLikeScope(args.scope, args.workspaceRoot, ctx, bot)
         const basePayload = engine.export({ scope: targetScope, includeArchived })
 
         let payload: MemoryExport = basePayload
@@ -1009,11 +1116,11 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_dream_prepare',
       description:
         'Stage 1 of two-stage dreaming: claim unprocessed episodes as processing, create a running DreamRun, and return prompts, output schema, and recommendedSubagentModel for consolidation.',
-      inputSchema: toJsonSchema(memoryDreamPrepareSchema),
+      inputSchema: toJsonSchema(activeDreamPrepareSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryDreamPrepareSchema, rawArgs, 'MEMORY_INVALID_QUERY')
-        const scope = resolveDreamMemoryScope(args.scope, ctx)
+        const args = parseArgs(activeDreamPrepareSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const scope = resolveDreamMemoryScope(args.scope, ctx, effectiveBotOf(ctx))
         return await runWrite(async () => {
           const prepared = await engine.prepareDream({
             scope,
@@ -1053,11 +1160,11 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_organize_prepare',
       description:
         'Stage 1 of two-stage full-store organization: select up to 60 active memories in the current scope, create a running organize DreamRun, and return consolidation prompts, schema, and recommendedSubagentModel.',
-      inputSchema: toJsonSchema(memoryOrganizePrepareSchema),
+      inputSchema: toJsonSchema(activeOrganizePrepareSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryOrganizePrepareSchema, rawArgs, 'MEMORY_INVALID_QUERY')
-        const scope = resolveDreamMemoryScope(args.scope, ctx)
+        const args = parseArgs(activeOrganizePrepareSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const scope = resolveDreamMemoryScope(args.scope, ctx, effectiveBotOf(ctx))
         return await runWrite(async () => {
           const prepared = await engine.prepareOrganize({
             scope,
@@ -1203,10 +1310,10 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_import',
       description:
         'Import a DSH/AGY-compatible MemoryExport JSON payload (from inline payload or inputPath) in merge or replace mode.',
-      inputSchema: toJsonSchema(memoryImportSchema),
+      inputSchema: toJsonSchema(activeImportSchema),
       sensitive: true,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryImportSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
+        const args = parseArgs(activeImportSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
         if (args.payload === undefined && args.inputPath === undefined) {
           throw new OperationError(
             'MEMORY_INVALID_CONTENT',
@@ -1257,14 +1364,16 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         }
 
         const mode = args.mode ?? 'merge'
+        const bot = effectiveBotOf(ctx)
         const targetScope =
           mode === 'replace' || args.targetScope !== undefined || args.workspaceRoot !== undefined
-            ? resolveExportLikeScope(args.targetScope, args.workspaceRoot, ctx)
+            ? resolveExportLikeScope(args.targetScope, args.workspaceRoot, ctx, bot)
             : undefined
 
         const options: ImportOptions = {
           mode,
           ...(mapping === undefined ? {} : { mapping }),
+          ...(bot === null ? {} : { defaultBot: bot }),
           ...(targetScope === undefined ? {} : { targetScope }),
           ...(args.confirm === undefined ? {} : { confirm: args.confirm }),
         }
@@ -1277,11 +1386,16 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_rebuild',
       description:
         'Delete derived, unreviewed, unpinned memories and reset episodes/session cursors in a scope while strictly preserving user-owned memories.',
-      inputSchema: toJsonSchema(memoryRebuildSchema),
+      inputSchema: toJsonSchema(activeRebuildSchema),
       sensitive: true,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryRebuildSchema, rawArgs, 'MEMORY_INVALID_QUERY')
-        const scope = resolveExportLikeScope(args.scope, args.workspaceRoot, ctx)
+        const args = parseArgs(activeRebuildSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const scope = resolveExportLikeScope(
+          args.scope,
+          args.workspaceRoot,
+          ctx,
+          effectiveBotOf(ctx),
+        )
         return await runWrite(() =>
           engine.rebuild({
             scope,
@@ -1296,11 +1410,16 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       name: 'memory_purge',
       description:
         'Permanently purge all memories, episodes, and session cursors in a scope. Requires exact confirmText "PURGE <scopeKey>".',
-      inputSchema: toJsonSchema(memoryPurgeSchema),
+      inputSchema: toJsonSchema(activePurgeSchema),
       sensitive: true,
       async execute(rawArgs, ctx) {
-        const args = parseArgs(memoryPurgeSchema, rawArgs, 'MEMORY_INVALID_QUERY')
-        const scope = resolveExportLikeScope(args.scope, args.workspaceRoot, ctx)
+        const args = parseArgs(activePurgeSchema, rawArgs, 'MEMORY_INVALID_QUERY')
+        const scope = resolveExportLikeScope(
+          args.scope,
+          args.workspaceRoot,
+          ctx,
+          effectiveBotOf(ctx),
+        )
         return await runWrite(() =>
           engine.purgeAll({
             scope,

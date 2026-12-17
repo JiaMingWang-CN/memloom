@@ -241,7 +241,7 @@ describe('Hermes Stdio MCP Server integration', () => {
     }
   })
 
-  it('shares global preferences across two profile MCP instances while isolating workspace memories', async () => {
+  it('shares global profile and workspace lessons across bots while isolating bot memories and handling botless/import routing', async () => {
     const root = makeTempDir()
     const envA = { HERMES_HOME: join(root, 'profiles', 'bot-a') }
     const envB = { HERMES_HOME: join(root, 'profiles', 'bot-b') }
@@ -256,7 +256,7 @@ describe('Hermes Stdio MCP Server integration', () => {
       const nonceA = await createHostContextNonce(pathsA.profileDataDir)
       const nonceB = await createHostContextNonce(pathsB.profileDataDir)
 
-      // Profile A writes 1 global preference + 1 workspace lesson
+      // Profile A writes global profile + workspace lesson + bot lesson + bot preference
       parseToolResult(
         await serverA.client.request(10, 'tools/call', {
           name: 'memory_write',
@@ -266,11 +266,11 @@ describe('Hermes Stdio MCP Server integration', () => {
               workspaceRoot: repoPath,
               profileDataDir: pathsA.profileDataDir,
               profileName: pathsA.profileName,
+              botKey: 'bot-a',
             },
-            type: 'preference',
-            scope: 'global',
-            title: 'Shared global preference',
-            body: 'Always prefer concise answers.',
+            type: 'profile',
+            title: 'Shared user profile',
+            body: 'Staff infrastructure engineer.',
           },
         }),
       )
@@ -284,18 +284,57 @@ describe('Hermes Stdio MCP Server integration', () => {
               workspaceRoot: repoPath,
               profileDataDir: pathsA.profileDataDir,
               profileName: pathsA.profileName,
+              botKey: 'bot-a',
             },
             type: 'lesson',
             scope: 'workspace',
-            title: 'Profile A private lesson',
-            body: 'Only bot-a should see this workspace lesson.',
+            title: 'Shared workspace lesson',
+            body: 'Always run pnpm test in this repo.',
           },
         }),
       )
 
-      // Profile B searches the same repo path: sees global preference, does NOT see Profile A workspace lesson
+      const botLessonRes = parseToolResult(
+        await serverA.client.request(12, 'tools/call', {
+          name: 'memory_write',
+          arguments: {
+            [HERMES_HOST_CONTEXT_ARG_KEY]: {
+              nonce: nonceA,
+              profileDataDir: pathsA.profileDataDir,
+              profileName: pathsA.profileName,
+              botKey: 'bot-a',
+            },
+            type: 'lesson',
+            title: 'Bot-A private lesson',
+            body: 'Only bot-a should see this lesson.',
+          },
+        }),
+      ) as { id: string; scope: { kind: string; key?: string } }
+      expect(botLessonRes.scope.kind).toBe('bot')
+      expect(botLessonRes.scope.key).toBe('bot-a')
+
+      const botPrefRes = parseToolResult(
+        await serverA.client.request(13, 'tools/call', {
+          name: 'memory_write',
+          arguments: {
+            [HERMES_HOST_CONTEXT_ARG_KEY]: {
+              nonce: nonceA,
+              workspaceRoot: repoPath,
+              profileDataDir: pathsA.profileDataDir,
+              profileName: pathsA.profileName,
+              botKey: 'bot-a',
+            },
+            type: 'preference',
+            title: 'Bot-A tone preference',
+            body: 'Use bullet points.',
+          },
+        }),
+      ) as { id: string; scope: { kind: string; key?: string } }
+      expect(botPrefRes.scope.kind).toBe('bot')
+
+      // Profile B searches same repo: sees global profile + shared workspace lesson, NOT bot-a memories
       const searchB = parseToolResult(
-        await serverB.client.request(12, 'tools/call', {
+        await serverB.client.request(14, 'tools/call', {
           name: 'memory_search',
           arguments: {
             [HERMES_HOST_CONTEXT_ARG_KEY]: {
@@ -303,6 +342,7 @@ describe('Hermes Stdio MCP Server integration', () => {
               workspaceRoot: repoPath,
               profileDataDir: pathsB.profileDataDir,
               profileName: pathsB.profileName,
+              botKey: 'bot-b',
             },
             scope: 'auto',
           },
@@ -310,8 +350,118 @@ describe('Hermes Stdio MCP Server integration', () => {
       ) as { results: Array<{ title: string }> }
 
       const titlesB = searchB.results.map((item) => item.title)
-      expect(titlesB).toContain('Shared global preference')
-      expect(titlesB).not.toContain('Profile A private lesson')
+      expect(titlesB).toContain('Shared user profile')
+      expect(titlesB).toContain('Shared workspace lesson')
+      expect(titlesB).not.toContain('Bot-A private lesson')
+      expect(titlesB).not.toContain('Bot-A tone preference')
+
+      // Profile B attempting to read Profile A bot memory fails with MEMORY_NOT_FOUND or MEMORY_FORBIDDEN_SCOPE
+      const readResB = await serverB.client.request(15, 'tools/call', {
+        name: 'memory_read',
+        arguments: {
+          [HERMES_HOST_CONTEXT_ARG_KEY]: {
+            nonce: nonceB,
+            workspaceRoot: repoPath,
+            profileDataDir: pathsB.profileDataDir,
+            profileName: pathsB.profileName,
+            botKey: 'bot-b',
+          },
+          id: botLessonRes.id,
+        },
+      })
+      const readErrB = readResB.result as { isError?: boolean; content: Array<{ text: string }> }
+      expect(readErrB.isError).toBe(true)
+
+      // Profile B imports an export containing bot:other -> remaps to bot-b; botMapping arg rejected
+      const badImport = await serverB.client.request(16, 'tools/call', {
+        name: 'memory_import',
+        arguments: {
+          [HERMES_HOST_CONTEXT_ARG_KEY]: {
+            nonce: nonceB,
+            profileDataDir: pathsB.profileDataDir,
+            profileName: pathsB.profileName,
+            botKey: 'bot-b',
+          },
+          payload: {
+            format: 'memloom',
+            version: 1,
+            exportedAt: new Date().toISOString(),
+            scope: 'all',
+            includeArchived: true,
+            memories: [],
+            episodes: [],
+          },
+          botMapping: { other: { key: 'forged' } },
+        },
+      })
+      expect((badImport.result as { isError?: boolean }).isError).toBe(true)
+
+      const goodImport = parseToolResult(
+        await serverB.client.request(17, 'tools/call', {
+          name: 'memory_import',
+          arguments: {
+            [HERMES_HOST_CONTEXT_ARG_KEY]: {
+              nonce: nonceB,
+              profileDataDir: pathsB.profileDataDir,
+              profileName: pathsB.profileName,
+              botKey: 'bot-b',
+            },
+            payload: {
+              format: 'memloom',
+              version: 1,
+              exportedAt: new Date().toISOString(),
+              scope: { botKey: 'other' },
+              includeArchived: true,
+              memories: [
+                {
+                  id: 'imported-bot-1',
+                  type: 'lesson',
+                  scope: { kind: 'bot', key: 'other', name: 'Other' },
+                  origin: 'user',
+                  ownership: 'user',
+                  pinned: false,
+                  title: 'Imported bot rule',
+                  body: 'Remapped to bot-b',
+                  tags: [],
+                  status: 'active',
+                  confidence: 1,
+                  importance: 0.8,
+                  contentRevision: 1,
+                  statsRevision: 0,
+                  createdAt: '2026-12-01T00:00:00.000Z',
+                  updatedAt: '2026-12-01T00:00:00.000Z',
+                  sourceRefs: [],
+                  sourceEpisodeIds: [],
+                  supersedes: [],
+                  matchCount: 0,
+                  useCount: 0,
+                  contentHash: 'abc',
+                },
+              ],
+              episodes: [],
+            },
+          },
+        }),
+      ) as { created: number; unmapped: string[] }
+      expect(goodImport.created).toBe(1)
+      expect(goodImport.unmapped).toEqual([])
+
+      const readImported = parseToolResult(
+        await serverB.client.request(18, 'tools/call', {
+          name: 'memory_read',
+          arguments: {
+            [HERMES_HOST_CONTEXT_ARG_KEY]: {
+              nonce: nonceB,
+              profileDataDir: pathsB.profileDataDir,
+              profileName: pathsB.profileName,
+              botKey: 'bot-b',
+            },
+            id: 'imported-bot-1',
+          },
+        }),
+      ) as { scope: { kind: string; key?: string } }
+      expect(readImported.scope.kind).toBe('bot')
+      expect(readImported.scope.key).toBe('bot-b')
     } finally {
       await serverA.stop()
       await serverB.stop()

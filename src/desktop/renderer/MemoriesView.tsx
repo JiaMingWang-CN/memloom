@@ -560,7 +560,12 @@ export function MemoriesView(props: MemoriesViewProps): React.ReactElement {
     { value: 'all', label: t('desktop.filter.allWorkspaces') },
     ...workspaces.map((w) => ({
       value: w.key,
-      label: w.key === 'global' ? t('scope.global') : w.root,
+      label:
+        w.key === 'global'
+          ? t('scope.global')
+          : w.scopeKind === 'bot' || w.key.startsWith('bot:')
+            ? `${t('scope.bot')}: ${w.root}`
+            : w.root,
     })),
   ]
   const statusOptions = [
@@ -725,6 +730,7 @@ export function MemoriesView(props: MemoriesViewProps): React.ReactElement {
         onChange: setTypeFilter,
         items: [
           { id: 'all', label: t('type.all') },
+          { id: 'profile', label: t('type.profile') },
           { id: 'lesson', label: t('type.lesson') },
           { id: 'wiki', label: t('type.wiki') },
           { id: 'worklog', label: t('type.worklog') },
@@ -800,7 +806,9 @@ export function MemoriesView(props: MemoriesViewProps): React.ReactElement {
                         const scopeLabel =
                           item.record.scope.kind === 'global'
                             ? t('scope.global')
-                            : item.record.scope.root
+                            : item.record.scope.kind === 'bot'
+                              ? `bot:${item.record.scope.name ?? item.record.scope.key}`
+                              : item.record.scope.root
                         return h(
                           'div',
                           {
@@ -1071,7 +1079,9 @@ export function MemoriesView(props: MemoriesViewProps): React.ReactElement {
                           { className: 'ml-prop-val ml-mono' },
                           detailRecord.scope.kind === 'global'
                             ? t('scope.global')
-                            : detailRecord.scope.root,
+                            : detailRecord.scope.kind === 'bot'
+                              ? `bot:${detailRecord.scope.name ?? detailRecord.scope.key}`
+                              : detailRecord.scope.root,
                         ),
                       ),
                       h(
@@ -1427,12 +1437,34 @@ function MemoryEditorModal(props: {
 }): React.ReactElement {
   const [clientId, setClientId] = React.useState(props.initialClientId)
   const [type, setType] = React.useState<MemoryType>(props.record?.type ?? 'lesson')
-  const [scopeKind, setScopeKind] = React.useState<'workspace' | 'global'>(
+  const [scopeKind, setScopeKind] = React.useState<'workspace' | 'bot' | 'global'>(
     props.record?.scope.kind ?? 'workspace',
   )
   const [workspaceRoot, setWorkspaceRoot] = React.useState<string>(() => {
     if (props.record?.scope.kind === 'workspace') return props.record.scope.root
-    return props.workspaces.find((w) => w.key !== 'global')?.root ?? ''
+    return (
+      props.workspaces.find(
+        (w) => w.key !== 'global' && w.scopeKind !== 'bot' && !w.key.startsWith('bot:'),
+      )?.root ?? ''
+    )
+  })
+  const existingBots = React.useMemo(
+    () =>
+      props.workspaces
+        .filter((w) => w.scopeKind === 'bot' || w.key.startsWith('bot:'))
+        .map((w) => ({
+          key: w.key.startsWith('bot:') ? w.key.slice(4) : w.key,
+          name: w.root,
+        })),
+    [props.workspaces],
+  )
+  const [botKey, setBotKey] = React.useState<string>(() => {
+    if (props.record?.scope.kind === 'bot') return props.record.scope.key
+    return existingBots[0]?.key ?? ''
+  })
+  const [botName, setBotName] = React.useState<string>(() => {
+    if (props.record?.scope.kind === 'bot') return props.record.scope.name ?? ''
+    return existingBots[0]?.name ?? ''
   })
   const [title, setTitle] = React.useState(props.record?.title ?? '')
   const [body, setBody] = React.useState(props.record?.body ?? '')
@@ -1486,6 +1518,13 @@ function MemoryEditorModal(props: {
     try {
       if (props.mode === 'create') {
         const wsRootTrimmed = workspaceRoot.trim()
+        const normalizedBotKey = botKey.trim().toLowerCase()
+        const trimmedBotName = botName.trim()
+        if (scopeKind === 'bot' && normalizedBotKey === '') {
+          setError(t('error.invalid'))
+          setSaving(false)
+          return
+        }
         const created = unwrapIpc(
           await props.bridge.memory.create({
             clientId,
@@ -1499,6 +1538,12 @@ function MemoryEditorModal(props: {
               ? {
                   workspaceKey: normalizeWorkspaceKey(wsRootTrimmed),
                   workspaceRoot: wsRootTrimmed,
+                }
+              : {}),
+            ...(scopeKind === 'bot'
+              ? {
+                  botKey: normalizedBotKey,
+                  ...(trimmedBotName !== '' ? { botName: trimmedBotName } : {}),
                 }
               : {}),
           }),
@@ -1530,6 +1575,7 @@ function MemoryEditorModal(props: {
   const hostOptions = props.writableHosts.map((c) => ({ value: c.id, label: c.name }))
   const scopeOptions = [
     { value: 'workspace', label: t('scope.workspace') },
+    { value: 'bot', label: t('scope.bot') },
     { value: 'global', label: t('scope.global') },
   ]
 
@@ -1604,9 +1650,14 @@ function MemoryEditorModal(props: {
             disabled: props.mode === 'edit',
             fullWidth: true,
             onChange: (val) => {
-              const next = val === 'global' ? 'global' : 'workspace'
+              const next: 'workspace' | 'bot' | 'global' =
+                val === 'global' ? 'global' : val === 'bot' ? 'bot' : 'workspace'
               setScopeKind(next)
-              if (next === 'global') setType('preference')
+              if (next === 'global' && type !== 'profile' && type !== 'preference') {
+                setType('preference')
+              } else if (next !== 'global' && type === 'profile') {
+                setType('lesson')
+              }
             },
           }),
         ),
@@ -1630,6 +1681,50 @@ function MemoryEditorModal(props: {
           )
         : null,
 
+      scopeKind === 'bot' && props.mode === 'create'
+        ? h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            existingBots.length > 0
+              ? h(
+                  'div',
+                  { className: 'ml-field' },
+                  h('span', { className: 'ml-field-label' }, t('scope.bot')),
+                  h(Dropdown, {
+                    label: t('scope.bot'),
+                    value: existingBots.some((b) => b.key === botKey) ? botKey : '',
+                    options: existingBots.map((b) => ({
+                      value: b.key,
+                      label: b.name !== b.key ? `${b.name} (${b.key})` : b.key,
+                    })),
+                    fullWidth: true,
+                    onChange: (val) => {
+                      const picked = existingBots.find((b) => b.key === val)
+                      setBotKey(val)
+                      if (picked !== undefined) setBotName(picked.name)
+                    },
+                  }),
+                )
+              : null,
+            h(
+              'div',
+              { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' } },
+              h(TextField, {
+                label: 'Bot Key',
+                value: botKey,
+                placeholder: 'default',
+                onChange: setBotKey,
+              }),
+              h(TextField, {
+                label: 'Bot Name',
+                value: botName,
+                placeholder: 'Ops Bot',
+                onChange: setBotName,
+              }),
+            ),
+          )
+        : null,
+
       h(
         'div',
         { className: 'ml-field' },
@@ -1640,16 +1735,27 @@ function MemoryEditorModal(props: {
           value: type,
           onChange: (val) => {
             setType(val)
-            if (val !== 'preference' && scopeKind === 'global') {
-              setScopeKind('workspace')
+            if (props.mode === 'create') {
+              if (val === 'profile') {
+                setScopeKind('global')
+              } else if (val !== 'preference' && scopeKind === 'global') {
+                setScopeKind('workspace')
+              }
             }
           },
           items: [
-            { id: 'lesson', label: t('type.lesson') },
-            { id: 'wiki', label: t('type.wiki') },
-            { id: 'worklog', label: t('type.worklog') },
-            { id: 'preference', label: t('type.preference') },
-          ],
+            { id: 'profile' as MemoryType, label: t('type.profile') },
+            { id: 'lesson' as MemoryType, label: t('type.lesson') },
+            { id: 'wiki' as MemoryType, label: t('type.wiki') },
+            { id: 'worklog' as MemoryType, label: t('type.worklog') },
+            { id: 'preference' as MemoryType, label: t('type.preference') },
+          ].filter((item) => {
+            if (props.mode !== 'edit') return true
+            if (scopeKind === 'global') {
+              return item.id === 'profile' || item.id === 'preference'
+            }
+            return item.id !== 'profile'
+          }),
         }),
       ),
 

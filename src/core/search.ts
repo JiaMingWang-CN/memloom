@@ -8,6 +8,8 @@
  * @module memloom/core/search
  */
 import type { MemoryRecord, MemoryScope, MemoryStatus, MemoryType } from '../shared/types.ts'
+import { isGlobalMemoryType } from './storage-contract.ts'
+import { normalizeBotKey, parseBotScopeKey } from './workspace.ts'
 
 /** Default number of hits returned by one search. */
 export const DEFAULT_SEARCH_LIMIT = 20
@@ -27,9 +29,10 @@ const SNIPPET_LENGTH = 160
  * the same query with the same strength.
  */
 const TYPE_WEIGHT: Record<MemoryType, number> = {
+  profile: 1.3,
+  preference: 1.2,
   lesson: 1,
   wiki: 1,
-  preference: 1.2,
   worklog: 0.6,
 }
 
@@ -76,13 +79,16 @@ interface IndexedDoc {
 export interface SearchRequest {
   /** Free-text query (already plain text, not necessarily tokenized). */
   query: string
-  /** Current workspace key; `null` restricts the query to global memories. */
+  /** Current workspace key; `null` excludes workspace memories. */
   workspaceKey: string | null
+  /** Current bot key; `null` or undefined excludes bot memories. */
+  botKey?: string | null
   /**
-   * Scope selection: `auto` (default) is the workspace plus global;
-   * `workspace` excludes global records; `global` returns only global records.
+   * Scope selection: `auto` (default) is global + current bot + current workspace;
+   * `workspace` returns only current workspace; `bot` returns only current bot;
+   * `global` returns only global records.
    */
-  scope?: 'auto' | 'workspace' | 'global'
+  scope?: 'auto' | 'workspace' | 'bot' | 'global'
   /** Optional type filter. */
   types?: MemoryType[]
   /** Optional tag filter; a record must carry every requested tag. */
@@ -124,12 +130,19 @@ export interface SearchResult {
 function scopeMatches(
   scope: MemoryScope,
   workspaceKey: string | null,
-  mode: 'auto' | 'workspace' | 'global',
+  botKey: string | null,
+  mode: 'auto' | 'workspace' | 'bot' | 'global',
 ): boolean {
   if (mode === 'global') return scope.kind === 'global'
-  if (scope.kind === 'global') return mode === 'auto'
-  if (workspaceKey === null) return false
-  return scope.key === workspaceKey
+  if (mode === 'bot') {
+    return scope.kind === 'bot' && botKey !== null && scope.key === botKey
+  }
+  if (mode === 'workspace') {
+    return scope.kind === 'workspace' && workspaceKey !== null && scope.key === workspaceKey
+  }
+  if (scope.kind === 'global') return true
+  if (scope.kind === 'bot') return botKey !== null && scope.key === botKey
+  return workspaceKey !== null && scope.key === workspaceKey
 }
 
 /** Build a snippet window of the body that covers the most distinct query terms. */
@@ -311,9 +324,8 @@ export class SearchIndex {
    */
   private readonly isIndexable = (record: MemoryRecord): boolean => {
     if (record.status !== 'active') return false
-    // Global scope is reserved for user preferences; ignore malformed global
-    // records so one bad row cannot leak across workspaces.
-    return record.scope.kind !== 'global' || record.type === 'preference'
+    if (record.scope.kind === 'global') return isGlobalMemoryType(record.type)
+    return record.type !== 'profile'
   }
 
   /**
@@ -353,12 +365,17 @@ export class SearchIndex {
   private collectVisible(request: BrowseRequest): MemoryRecord[] {
     const nowMs = (request.now ?? new Date()).getTime()
     const scopeMode = request.scope ?? 'auto'
+    const normalizedBotKey =
+      request.botKey === undefined || request.botKey === null
+        ? null
+        : normalizeBotKey(request.botKey)
     const visible: MemoryRecord[] = []
     for (const doc of this.core.values()) {
       const record = doc.record
-      if (!scopeMatches(record.scope, request.workspaceKey, scopeMode)) continue
+      if (!scopeMatches(record.scope, request.workspaceKey, normalizedBotKey, scopeMode)) continue
       if (record.status !== 'active') continue
-      if (record.scope.kind === 'global' && record.type !== 'preference') continue
+      if (record.scope.kind === 'global' && !isGlobalMemoryType(record.type)) continue
+      if (record.scope.kind !== 'global' && record.type === 'profile') continue
       if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= nowMs) continue
       if (request.types !== undefined && request.types.length > 0) {
         if (!request.types.includes(record.type)) continue
@@ -486,7 +503,8 @@ export class ManagementSearchIndex {
     ) {
       return false
     }
-    return record.scope.kind !== 'global' || record.type === 'preference'
+    if (record.scope.kind === 'global') return isGlobalMemoryType(record.type)
+    return record.type !== 'profile'
   }
 
   /** Add or replace one record in the management index. */
@@ -516,7 +534,13 @@ export class ManagementSearchIndex {
     for (const doc of this.core.values()) {
       const record = doc.record
       if (target !== 'all' && record.scope.kind !== 'global') {
-        if (target === null || record.scope.key !== target) continue
+        if (target === null) continue
+        if (record.scope.kind === 'bot') {
+          const parsedBot = parseBotScopeKey(target)
+          if (parsedBot === null || record.scope.key !== parsedBot) continue
+        } else if (record.scope.key !== target) {
+          continue
+        }
       }
       if (request.statuses !== undefined && request.statuses.length > 0) {
         if (!request.statuses.includes(record.status)) continue

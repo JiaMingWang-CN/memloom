@@ -128,6 +128,54 @@ class TestHermesHooksInject(unittest.TestCase):
         hook_names = [name for name, _ in ctx.hooks]
         self.assertIn("pre_llm_call", hook_names)
 
+    def test_pre_llm_hook_calls_node_on_workspace_switch_or_exit_even_when_refresh_disabled(self) -> None:
+        hooks_mod = load_plugin_module("memloom_hermes_hooks_t4", PLUGIN_DIR / "hooks.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            repo_a = Path(tmp) / "repo-a"
+            repo_b = Path(tmp) / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            sessions_dir = hermes_home / "memloom" / "sessions"
+            sessions_dir.mkdir(parents=True, exist_ok=True)
+            (sessions_dir / "s-switch.json").write_text(
+                f'{{"conversationId": "s-switch", "workspaceRoot": "{str(repo_a.resolve()).replace(chr(92), chr(92)*2)}"}}',
+                encoding="utf-8",
+            )
+
+            ctx = FakePluginContext()
+            hook = hooks_mod.build_pre_llm_hook(ctx)
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                # Same workspace + non-first turn + refresh disabled -> zero Node call
+                with mock.patch.object(hooks_mod, "invoke_hermes_hook") as mock_invoke:
+                    res_same = hook(session_id="s-switch", cwd=str(repo_a), is_first_turn=False)
+                    self.assertIsNone(res_same)
+                    mock_invoke.assert_not_called()
+
+                # Switch A -> B -> MUST call Node pre-llm even when is_first_turn=False
+                with mock.patch.object(
+                    hooks_mod,
+                    "invoke_hermes_hook",
+                    return_value={"ok": True, "context": "<system-reminder>reset B</system-reminder>"},
+                ) as mock_invoke:
+                    res_b = hook(session_id="s-switch", cwd=str(repo_b), is_first_turn=False)
+                    self.assertEqual(res_b, {"context": "<system-reminder>reset B</system-reminder>"})
+                    mock_invoke.assert_called_once()
+                    self.assertEqual(mock_invoke.call_args[0][0], "pre-llm")
+                    self.assertEqual(mock_invoke.call_args[0][1]["cwd"], str(repo_b.resolve()))
+
+                # Exit A -> None -> MUST call Node pre-llm with cwd=None
+                with mock.patch.object(
+                    hooks_mod,
+                    "invoke_hermes_hook",
+                    return_value={"ok": True, "context": "<system-reminder>exited</system-reminder>"},
+                ) as mock_invoke:
+                    res_none = hook(session_id="s-switch", cwd="", is_first_turn=False)
+                    self.assertEqual(res_none, {"context": "<system-reminder>exited</system-reminder>"})
+                    mock_invoke.assert_called_once()
+                    self.assertIsNone(mock_invoke.call_args[0][1].get("cwd"))
+
 
 if __name__ == "__main__":
     unittest.main()

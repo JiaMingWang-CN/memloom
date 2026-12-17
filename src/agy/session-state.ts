@@ -21,6 +21,7 @@ export interface AgySessionState {
   workspaceRoot?: string
   scopeKey?: string
   indexSources: MemoryIndexSource[]
+  staticIndexSources?: MemoryIndexSource[]
   captureTurn: number
   previousAssistantText?: string
   pendingAutoDreamCheck?: boolean
@@ -62,6 +63,9 @@ function parseSessionState(raw: unknown): AgySessionState | undefined {
   return {
     conversationId: obj.conversationId,
     indexSources: obj.indexSources as MemoryIndexSource[],
+    ...(Array.isArray(obj.staticIndexSources)
+      ? { staticIndexSources: obj.staticIndexSources as MemoryIndexSource[] }
+      : {}),
     captureTurn: obj.captureTurn,
     updatedAt: obj.updatedAt,
     ...(typeof obj.workspaceRoot === 'string' ? { workspaceRoot: obj.workspaceRoot } : {}),
@@ -119,6 +123,9 @@ export class AgySessionStateStore {
     const clean: AgySessionState = {
       conversationId: state.conversationId,
       indexSources: state.indexSources,
+      ...(state.staticIndexSources !== undefined
+        ? { staticIndexSources: state.staticIndexSources }
+        : {}),
       captureTurn: state.captureTurn,
       updatedAt: state.updatedAt,
       ...(state.workspaceRoot !== undefined ? { workspaceRoot: state.workspaceRoot } : {}),

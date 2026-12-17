@@ -24,7 +24,7 @@ export function memoryDreamTool(ctx: Context, service: MemoryService): ToolDefin
         type: 'string',
         enum: ['workspace', 'global'],
         description:
-          'workspace (default) consolidates the current workspace; global uses global preferences.',
+          'workspace (default) consolidates the current workspace; global uses global profile and preferences.',
       },
       max_episodes: {
         type: 'integer',

@@ -13,16 +13,22 @@ src/
 ├── agy/       # Antigravity（AGY）原生插件适配层（文件锁 JSON 存储、Stdio MCP Server、Hooks、Assets）
 ├── hermes/    # Hermes Agent 适配层（多 Profile 双域存储、Stdio MCP Server、Hook CLI）
 └── desktop/   # Memloom Desktop 独立桌面端适配层（双格式存储、平台抽象、写保护、多端服务、Electron 壳）
-.hermes-plugin/ # Hermes Agent 纯 Python 标准库原生插件（Hooks、安全门禁、/memloom 命令、后台 Dream）
+.hermes-plugin/ # Hermes Agent Python 原生插件（Hooks、安全门禁、/memloom 命令、后台 Dream）
 desktop/       # 隔离的 Electron 与 electron-builder 打包工程（不进入 DSH bundle）
 ```
 
 - **共享内核（`src/core/`）**：沉淀抽象存储契约（`storage-contract.ts`）、共享配置默认值与校验（`config.ts`）、`MemoryStore`、`OperationRunner` 状态机、本地 BM25 检索（含全状态管理态索引 `ManagementSearchIndex`）、纯索引组合与折叠协议（`indexing.ts` / `index-protocol.ts`）、脱敏与容量控制、审计、导入导出、提案去重、工作日志规则，以及宿主无关的 `MemoryEngine` 门面（含只读打开 `openReadOnly()`、管理面 CRUD 与两阶段 Dreaming / Organize 状态机）。
 - **DSH 适配层（`src/host/` + `src/client/`）**：复用 `src/core/` 与 DSH `storageDomain`、会话事件、模型运行时和管理页集成，对外导出接口与 `pnpm pack` DSH bundle 清单保持向后兼容。
 - **AGY 适配层（`src/agy/`）**：复用 `src/core/`，以跨进程文件锁 JSON 存储（`${PLUGIN_DATA}/memory.json` + `.memory.lock` + 原子写入 + 读前变更重载）、零外部依赖 Stdio MCP Server（20 个分级工具）、统一 Hook CLI（`PreInvocation` / `Stop` / `PreToolUse`）与内置 Rules/Skills 构建为自包含目录 `dist/agy-plugin/`。详见 [`docs/agy.md`](agy.md)。
-- **Hermes 适配层（`src/hermes/` + `.hermes-plugin/`）**：复用 `src/core/` 与 20 个 Stdio MCP 工具，提供多 Profile 双域分离存储（`SplitFileMemoryDomain`：全局共享 `global.json` + Profile 隔离 `memory.json`）、纯 Python 标准库薄插件（注册生命周期钩子、双 `pre_tool_call` 安全门禁含 `approvals.mode: off` 强制 `block`、`/memloom` 人工命令、`hermes memloom` CLI）、非阻塞异步轮次捕获与基于 `ctx.llm`（`auxiliary.memloom_dream`）的后台两阶段 Dreaming，通过 `pnpm build:hermes` 与 `pnpm pack:hermes:check` 构建和校验。详见 [`docs/hermes.md`](hermes.md)。
+- **Hermes 适配层（`src/hermes/` + `.hermes-plugin/`）**：复用 `src/core/` 与 20 个 Stdio MCP 工具，提供多 Profile（Bot）两库双域存储（`SplitFileMemoryDomain`：共享库 `global.json` 承载跨 Bot 共享的 `global + workspace` 记忆，Profile 库 `memory.json` 隔离各 Bot 的记忆、片段、游标和新 Dream 记录，审计与操作按归属分流）、动静分离注入（`render-system-prompt` 冻结 `global + bot`，`pre_llm_call` 专责动态工作区与换区/离区无条件作废）、无强制第三方 Python 依赖的薄插件（双 `pre_tool_call` 安全门禁含 `approvals.mode: off` 强制 `block`、`/memloom` 人工命令含 `import-user-md`、`hermes memloom` CLI）、支持无工作区 `bot` 捕获的异步轮次捕获，以及基于 `ctx.llm`（`auxiliary.memloom_dream`）的多作用域后台两阶段 Dreaming，通过 `pnpm build:hermes` 与 `pnpm pack:hermes:check` 构建和校验。详见 [`docs/hermes.md`](hermes.md)。
 - **Desktop 适配层（`src/desktop/` + `desktop/`）**：复用 `src/core/`、`src/agy/` 存储/锁与 `src/client/` UI 组件，提供 `dsh-unit` / `agy-flat` 双格式保真封装、DSH 进程并发写保护状态机（`WriteGuard`）与写前快照备份（`DshFileDomain`）、多客户端注册表与只读聚合检索、跨库直接迁移，以及基于 `contextIsolation: true` + `sandbox: true` 的 Electron Main/Preload/Renderer 壳；通过 `scripts/build-desktop.mjs` 与隔离打包目录 `desktop/` 构建为 Windows NSIS 安装程序（`memloom-desktop-<version>-win-x64-setup.exe`）。详见 [`docs/desktop.md`](desktop.md)。
 - **隔离边界**：ESLint 导入规则禁止 `src/shared/`、`src/core/`、`src/agy/`、`src/hermes/` 与 `src/desktop/` 引入 `@deepseek-ai/*`；`tsconfig.build.json` 排除 `src/desktop/**`；`pnpm pack:check`、`pnpm pack:agy:check`、`pnpm pack:hermes:check` 与 `pnpm pack:desktop:check` 分别校验 DSH `.tgz` bundle、AGY `dist/agy-plugin/`、Hermes `.hermes-plugin/` + `dist/hermes-plugin/` 与 Desktop `dist/desktop-app/` 产物边界，避免相互混入。
+
+### 跨文件写入与导入边界
+
+- Hermes 双域迁移按共享域、Profile 域的顺序持锁，先备份两库。按 ID 和修订号解决冲突，同修订号比较更新时间。共享副本写入成功后才清理源记录。清理失败时两边可能同时保留副本，下次打开时重试。单独设置 `MEMLOOM_STORE_PATH` 会改用单文件存储。
+- Desktop 用 `bot:<key>` 标识 Bot，在导入前将映射拆为 `botMapping` 和工作区 `mapping`，拒绝混用。`replace` 在串行写入区内检查待导入记忆和片段的重复 ID 及范围外冲突，预检通过后再执行删除和导入。
+- DSH 的 Dream、Organize 和共享引擎的 Dream 支持 `autoAcceptProposals`。共享引擎的 Organize 保留待审状态。详见 [整理规则](dreaming.md)。
 
 ## Host / Client 分层（DSH）
 
@@ -72,13 +78,13 @@ Domain `memory`，`version: 1`，JSON 后端默认 `$DSH_HOME/storages/memory.js
 4. 任一步失败：保留 `applying` 或标记 `failed`；启动时 `recover()` 重放 `planned` / `applying` 操作。
 5. 重放使用 `operation.step` 与当前记录 `contentRevision` 判断：已完成的写入跳过；版本不匹配的标记 `failed` 并提示人工处理，绝不覆盖用户后续编辑。
 
-固定写入顺序保证崩溃窗口不产生“新旧都 active”：
+各类操作的写入顺序与恢复边界如下。
 
 - **Accept dream proposal**：先逐条 `archive` 该提案 `supersedes` 中所有仍为 active 的旧条目（每条独立操作与审计），再激活新条目，最后写 audit。崩溃在中间 → 部分旧条目 archived、新 pending；恢复继续激活，绝不出现两条 active。
 - **Create/update**：先写 `memories`，再写 `audit`。
-- **Delete**：先写 `audit`（含 before 快照），再删除 `memories`，最后幂等清除本操作及历史操作中的正文快照。
-- **Dream run**：先 `dreams(status='running')`，再逐条写 `pending` 记忆与 audit，最后 `dreams(status='completed')`。崩溃时 `dream.run` 是唯一“不续跑、只收尾”的例外：恢复把 `running` 标记 `failed`，已写 pending 保留，未写的不补写，`proposalKey` 阻止重复创建。
-- **Rebuild/Purge/Import**：按 scope 先写 operation，再逐条处理，每条独立审计；整体失败不回滚已完成部分，UI 报告完成条数并要求重试。
+- **永久删除**。先清理历史操作与审计中携带正文的快照。删除操作采用最小审计，执行过程中用于恢复的快照也会被清理。此流程不删除独立备份或源会话日志。
+- **Dream run**：先 `dreams(status='running')`，再逐条写 `pending` 记忆与 audit，最后 `dreams(status='completed')`。已开始的 `dream.run` 中断后只做收尾。恢复把 `running` 标记 `failed`，已写 pending 保留，未写的不补写，`proposalKey` 阻止重复创建。
+- **Rebuild / Purge / Import**。按范围执行并记录汇总。合并导入会报告跳过与失败项。替换导入先预检，执行失败时尽力清理新增项并恢复被移除的记忆和片段。不能依赖该补偿恢复完整的操作与审计历史。
 
 幂等分三层：调用方 `requestId` 做请求去重（保留 `requestDedupeTtlMs`，默认 24 小时）；每次状态转换生成新的 `operationId`；单步靠 `operation.step` + `contentRevision` 判定。`contentRevision` 只随业务字段变化递增，`statsRevision` 只随统计字段变化递增，撤销与 CAS 只比较 `contentRevision`。工具调用把 `exec.callId` 作为 `requestId` 传入，因此同一次工具调用的重试会重放已提交结果；复用的 `requestId` 必须指向同一条记忆。
 
@@ -102,8 +108,8 @@ Host 业务错误在 `attachRemoteMarkers` 之后由 `remote-errors.ts` 包装�
 `inject.ts` 监听 `agent/pre-step`：
 
 - 子代理在 `delegationDepthOf(agent) > 0` 且 `injectForSubagents=false` 时跳过注入。
-- 新会话首次注入一份 durable 基线；`refreshIndexOnChange=false`（默认）时后续不刷新。开启后，在每次即将产生模型请求的 pre-step 比较期望索引与可见状态，只注入差异；不主动唤醒 Agent，不调用 `followup()`。
-- 计算 `scopeKey`（`ctx.workingDirectory.ensure(agent)` + Windows 大小写归一化），用第一条直接用户消息做 BM25 查询，组合高优先级规则（最多 5 条全局 preference + 3 条高重要度 lesson）、相关候选（最多 5 条）与最近日工作日志（最多 3 条）。
+- DSH 新会话首次注入一份持久基线；`refreshIndexOnChange=false`（默认）时后续不刷新。开启后，在每次即将产生模型请求的 pre-step 比较期望索引与可见状态，只注入差异；不主动唤醒 Agent，不调用 `followup()`。
+- 计算 `scopeKey`（`ctx.workingDirectory.ensure(agent)` + Windows 大小写归一化），用第一条直接用户消息做 BM25 查询，组合高优先级规则（最多 5 条全局 `profile` + 最多 5 条全局 `preference` + 3 条高重要度 `lesson`）、相关候选（最多 5 条）与最近工作（最多 3 条，优先日汇总，不足时用近 7 天的轮次日志补足）。在 Hermes 动静分离模式下，`indexing.ts` 进一步提供 `composeStaticMemoryIndex`（冻结 `global + bot`）与 `composeWorkspaceMemoryIndex`（动态 `workspace`，换区或离区时输出 `renderReset` 作废清单）。
 - 基线身份由 `scopeKey + protocolVersion + indexMaxBytes + 索引规则版本` 确定。
 - 状态折叠：按时间顺序处理 session surface 与本轮 claimed 中 `source.kind='memloom'`（兼容旧会话 `'dsh-memory'`）的消息；`reset` 清空旧状态后写完整快照，`add` / `replace` 写对应 id 最新版本，`remove` 删除对应 id 并记录失效版本。未知协议、缺失基线或 scope 不一致时放弃折叠并 `reset`。
 - 期望状态与折叠状态按 `memoryId + contentRevision + 渲染摘要 digest` 比较；统计字段与排序变化不产生注入。相关候选锚定基线时的第一条用户消息，不随每轮话题重算。

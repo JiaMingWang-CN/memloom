@@ -25,7 +25,8 @@ export interface MemoryCreateProps {
   inModal?: boolean
 }
 
-const TYPES: MemoryType[] = ['lesson', 'worklog', 'wiki', 'preference']
+const WORKSPACE_TYPES: MemoryType[] = ['lesson', 'worklog', 'wiki', 'preference']
+const GLOBAL_TYPES: MemoryType[] = ['profile', 'preference']
 
 /**
  * Render the new-memory form.
@@ -42,7 +43,8 @@ export function MemoryCreate(props: MemoryCreateProps): React.ReactElement {
   const [saving, setSaving] = React.useState(false)
   const [error, setError] = React.useState('')
 
-  const effectiveType: MemoryType = scope === 'global' ? 'preference' : type
+  const allowedTypes = scope === 'global' ? GLOBAL_TYPES : WORKSPACE_TYPES
+  const effectiveType: MemoryType = allowedTypes.includes(type) ? type : allowedTypes[0]!
   const canSave = title.trim() !== '' && body.trim() !== '' && !saving
   const dirty = title.trim() !== '' || body.trim() !== '' || tags.length > 0
 
@@ -101,22 +103,16 @@ export function MemoryCreate(props: MemoryCreateProps): React.ReactElement {
         'div',
         { className: 'dsh-mem-field' },
         h('span', { className: 'dsh-mem-label' }, t('create.type')),
-        scope === 'global'
-          ? h(
-              'p',
-              { className: 'dsh-mem-hint', style: { paddingTop: '6px' } },
-              t('create.globalHint'),
-            )
-          : h(Select, {
-              label: t('create.type'),
-              value: type,
-              disabled: saving,
-              options: TYPES.map((value) => ({ value, label: t(`type.${value}`) })),
-              onChange: (value) => {
-                const next = TYPES.find((candidate) => candidate === value)
-                if (next !== undefined) setType(next)
-              },
-            }),
+        h(Select, {
+          label: t('create.type'),
+          value: effectiveType,
+          disabled: saving,
+          options: allowedTypes.map((value) => ({ value, label: t(`type.${value}`) })),
+          onChange: (value) => {
+            const next = allowedTypes.find((candidate) => candidate === value)
+            if (next !== undefined) setType(next)
+          },
+        }),
       ),
     ),
     h(TextField, {

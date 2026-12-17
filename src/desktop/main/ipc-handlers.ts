@@ -136,6 +136,7 @@ const workspaceFilterSchema = z.union([nonEmptyText, z.null()])
 const exportScopeSchema: z.ZodType<ExportScope> = z.union([
   z.literal('all'),
   z.literal('global'),
+  z.object({ botKey: nonEmptyText }).strict(),
   z.object({ workspaceKey: nonEmptyText }).strict(),
 ])
 
@@ -183,7 +184,7 @@ const listSchema = z
   .object({
     clientId: nonEmptyId,
     workspaceKey: workspaceFilterSchema.optional(),
-    scopeKind: z.enum(['workspace', 'global']).optional(),
+    scopeKind: z.enum(['workspace', 'bot', 'global']).optional(),
     type: memoryTypeSchema.optional(),
     status: memoryStatusSchema.optional(),
     tags: z.array(z.string()).optional(),
@@ -203,9 +204,11 @@ const createSchema = z
     type: memoryTypeSchema,
     title: z.string(),
     body: z.string(),
-    scope: z.enum(['workspace', 'global']).optional(),
+    scope: z.enum(['workspace', 'bot', 'global']).optional(),
     workspaceKey: nonEmptyText.optional(),
     workspaceRoot: nonEmptyText.optional(),
+    botKey: nonEmptyText.optional(),
+    botName: nonEmptyText.optional(),
     tags: z.array(z.string()).optional(),
     importance: z.number().finite().min(0).max(1).optional(),
     confidence: z.number().finite().min(0).max(1).optional(),
@@ -227,9 +230,11 @@ const updateSchema = z
     confidence: z.number().finite().min(0).max(1).optional(),
     pinned: z.boolean().optional(),
     status: z.enum(['active', 'archived']).optional(),
-    scope: z.enum(['workspace', 'global']).optional(),
+    scope: z.enum(['workspace', 'bot', 'global']).optional(),
     workspaceKey: nonEmptyText.optional(),
     workspaceRoot: nonEmptyText.optional(),
+    botKey: nonEmptyText.optional(),
+    botName: nonEmptyText.optional(),
   })
   .strict()
 

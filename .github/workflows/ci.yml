@@ -38,6 +38,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
         timeout-minutes: 8
+      - run: python -B -m unittest discover -s tests/hermes
       - run: pnpm build
       - run: pnpm build:agy
       - run: pnpm build:hermes

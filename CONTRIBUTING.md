@@ -6,15 +6,15 @@ Thanks for improving memloom.
 
 - Node.js `>=24.9.0`
 - Python `>=3.11` (for Hermes Agent plugin unit tests)
-- pnpm (see `packageManager`-independent setup in README)
+- pnpm 12 (matching CI)
 - Windows, macOS and Ubuntu are supported by CI.
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm lint
 pnpm typecheck
 pnpm test
-python -m unittest discover -s tests/hermes -p "test_*.py"
+python -B -m unittest discover -s tests/hermes
 pnpm build
 pnpm build:agy
 pnpm build:hermes

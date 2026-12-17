@@ -531,6 +531,14 @@ export class FileMemoryDomain implements MemoryDomainHandle {
     return backupFile
   }
 
+  /** Commit pending changes without releasing the lock before a dependent source deletion. */
+  async flushPendingWrites(): Promise<void> {
+    if (this.lockContext.getStore() !== true) throw new Error('Write lock required')
+    if (!this.dirty) return
+    await this.flushToDisk()
+    this.dirty = false
+  }
+
   private async flushToDisk(): Promise<void> {
     const serialized: Record<string, unknown> = {
       name: MEMORY_DOMAIN_NAME,

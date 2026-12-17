@@ -88,7 +88,7 @@ afterEach(async () => {
 })
 
 describe('SplitFileMemoryDomain and Hermes host context', () => {
-  it('shares global preferences across two profiles while isolating workspace memories and episodes even for the same repo path', async () => {
+  it('shares global and workspace memories across two profiles while isolating bot memories and episodes', async () => {
     const root = await makeTempDir()
     const globalStorePath = path.join(root, 'global.json')
     const profileAStorePath = path.join(root, 'profiles', 'bot-a', 'memory.json')
@@ -110,22 +110,30 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
       title: 'Reply concisely',
       body: 'Keep replies concise and direct.',
     })
-    const lessonA = makeMemoryRecord({
-      id: MemoryId('lesson-a-1'),
+    const wsLesson = makeMemoryRecord({
+      id: MemoryId('ws-shared-1'),
       type: 'lesson',
       scope: {
         kind: 'workspace',
         key: normalizeWorkspaceKey('/work/app'),
         root: '/work/app',
       },
-      title: 'Profile A lesson',
+      title: 'Shared workspace lesson',
+      body: 'Visible to both profiles.',
+    })
+    const botLessonA = makeMemoryRecord({
+      id: MemoryId('bot-a-1'),
+      type: 'lesson',
+      scope: { kind: 'bot', key: 'bot-a', name: 'Bot A' },
+      title: 'Profile A bot lesson',
       body: 'Only visible to profile A.',
     })
     const epA = makeEpisodeRecord('ep-a-1', '/work/app')
 
     await profileA.withWriteLock(async () => {
       await profileA.table('memories').put(globalPref.id, globalPref)
-      await profileA.table('memories').put(lessonA.id, lessonA)
+      await profileA.table('memories').put(wsLesson.id, wsLesson)
+      await profileA.table('memories').put(botLessonA.id, botLessonA)
       await profileA.table('episodes').put(epA.id, epA)
     })
 
@@ -133,32 +141,29 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
     expect(changed).toBe(true)
 
     expect(profileB.table('memories').get(globalPref.id)?.title).toBe('Reply concisely')
-    expect(profileB.table('memories').get(lessonA.id)).toBeUndefined()
+    expect(profileB.table('memories').get(wsLesson.id)?.title).toBe('Shared workspace lesson')
+    expect(profileB.table('memories').get(botLessonA.id)).toBeUndefined()
     expect(profileB.table('episodes').get(epA.id)).toBeUndefined()
 
-    const lessonB = makeMemoryRecord({
-      id: MemoryId('lesson-b-1'),
+    const botLessonB = makeMemoryRecord({
+      id: MemoryId('bot-b-1'),
       type: 'lesson',
-      scope: {
-        kind: 'workspace',
-        key: normalizeWorkspaceKey('/work/app'),
-        root: '/work/app',
-      },
-      title: 'Profile B lesson',
+      scope: { kind: 'bot', key: 'bot-b', name: 'Bot B' },
+      title: 'Profile B bot lesson',
       body: 'Only visible to profile B.',
     })
-    await profileB.table('memories').put(lessonB.id, lessonB)
+    await profileB.table('memories').put(botLessonB.id, botLessonB)
 
     await profileA.syncFromDiskIfChanged()
-    expect(profileA.table('memories').get(lessonA.id)?.title).toBe('Profile A lesson')
-    expect(profileA.table('memories').get(lessonB.id)).toBeUndefined()
-    expect(profileB.table('memories').get(lessonB.id)?.title).toBe('Profile B lesson')
+    expect(profileA.table('memories').get(botLessonA.id)?.title).toBe('Profile A bot lesson')
+    expect(profileA.table('memories').get(botLessonB.id)).toBeUndefined()
+    expect(profileB.table('memories').get(botLessonB.id)?.title).toBe('Profile B bot lesson')
 
     await profileA.close()
     await profileB.close()
   })
 
-  it('serializes concurrent global+workspace writes from two SplitFileMemoryDomain instances without deadlock or lost updates', async () => {
+  it('serializes concurrent global+bot writes from two SplitFileMemoryDomain instances without deadlock or lost updates', async () => {
     const root = await makeTempDir()
     const globalStorePath = path.join(root, 'global.json')
     const profileAStorePath = path.join(root, 'profiles', 'bot-a', 'memory.json')
@@ -190,10 +195,11 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
             }),
           )
           await profileA.table('memories').put(
-            MemoryId(`ws-a-${i}`),
+            MemoryId(`bot-a-${i}`),
             makeMemoryRecord({
-              id: MemoryId(`ws-a-${i}`),
-              title: `WS A ${i}`,
+              id: MemoryId(`bot-a-${i}`),
+              scope: { kind: 'bot', key: 'bot-a' },
+              title: `Bot A ${i}`,
             }),
           )
         }),
@@ -210,10 +216,11 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
             }),
           )
           await profileB.table('memories').put(
-            MemoryId(`ws-b-${i}`),
+            MemoryId(`bot-b-${i}`),
             makeMemoryRecord({
-              id: MemoryId(`ws-b-${i}`),
-              title: `WS B ${i}`,
+              id: MemoryId(`bot-b-${i}`),
+              scope: { kind: 'bot', key: 'bot-b' },
+              title: `Bot B ${i}`,
             }),
           )
         }),
@@ -229,17 +236,17 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
       expect(profileA.table('memories').get(MemoryId(`global-b-${i}`))).toBeDefined()
       expect(profileB.table('memories').get(MemoryId(`global-a-${i}`))).toBeDefined()
       expect(profileB.table('memories').get(MemoryId(`global-b-${i}`))).toBeDefined()
-      expect(profileA.table('memories').get(MemoryId(`ws-a-${i}`))).toBeDefined()
-      expect(profileB.table('memories').get(MemoryId(`ws-b-${i}`))).toBeDefined()
-      expect(profileA.table('memories').get(MemoryId(`ws-b-${i}`))).toBeUndefined()
-      expect(profileB.table('memories').get(MemoryId(`ws-a-${i}`))).toBeUndefined()
+      expect(profileA.table('memories').get(MemoryId(`bot-a-${i}`))).toBeDefined()
+      expect(profileB.table('memories').get(MemoryId(`bot-b-${i}`))).toBeDefined()
+      expect(profileA.table('memories').get(MemoryId(`bot-b-${i}`))).toBeUndefined()
+      expect(profileB.table('memories').get(MemoryId(`bot-a-${i}`))).toBeUndefined()
     }
 
     await profileA.close()
     await profileB.close()
   })
 
-  it('moves memory across domains atomically when update changes scope.kind', async () => {
+  it('moves memory across domains atomically when update changes scope.kind between bot and global', async () => {
     const root = await makeTempDir()
     const globalStorePath = path.join(root, 'global.json')
     const profileStorePath = path.join(root, 'profile.json')
@@ -253,12 +260,8 @@ describe('SplitFileMemoryDomain and Hermes host context', () => {
     const initial = makeMemoryRecord({
       id,
       type: 'preference',
-      scope: {
-        kind: 'workspace',
-        key: normalizeWorkspaceKey('/work/app'),
-        root: '/work/app',
-      },
-      title: 'Initially workspace',
+      scope: { kind: 'bot', key: 'bot-a' },
+      title: 'Initially bot',
     })
     await domain.table('memories').put(id, initial)
 

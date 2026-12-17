@@ -43,6 +43,7 @@ function createFakeBridge(options?: {
   legacyCandidate?: string | null
   initialLocale?: 'zh' | 'en'
   failNextUpdateWithExternalChange?: boolean
+  botRecord?: boolean
   includePendingProposal?: boolean
 }) {
   const wsA = {
@@ -70,7 +71,9 @@ function createFakeBridge(options?: {
     title: 'AGY Wiki Note',
     type: 'wiki',
     body: 'AGY stores flat JSON with .memory.lock.',
-    scope: { kind: 'workspace', key: 'c:/ws/b', root: 'C:/ws/b' },
+    scope: options?.botRecord
+      ? { kind: 'bot', key: 'alpha' }
+      : { kind: 'workspace', key: 'c:/ws/b', root: 'C:/ws/b' },
     updatedAt: '2026-11-25T11:00:00.000Z',
   })
 
@@ -642,6 +645,22 @@ describe('Desktop renderer core interactions', () => {
     expect(document.documentElement.dataset.theme).toBe('dark')
   })
 
+  it('excludes global-only profiles when editing a bot memory', async () => {
+    const { bridge } = createFakeBridge({ botRecord: true })
+    render(h(DesktopApp, { bridge }))
+    await screen.findByText('AGY Wiki Note')
+    fireEvent.click(within(screen.getByRole('navigation')).getByText('AGY 默认'))
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: '编辑' }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('偏好')).toBeTruthy()
+    expect(dialog.queryByText('画像')).toBeNull()
+  })
+
   it('guards DSH in readonly mode, confirms forceUnlockDsh, and preserves draft on desktop/external-change', async () => {
     const { bridge, spies } = createFakeBridge({ failNextUpdateWithExternalChange: true })
     render(h(DesktopApp, { bridge }))
@@ -754,6 +773,41 @@ describe('Desktop renderer core interactions', () => {
     expect(screen.getAllByText('dream-commit').length).toBeGreaterThanOrEqual(2)
   })
 
+  it('distinguishes bots with the same name and excludes workspace targets', async () => {
+    const { bridge, spies } = createFakeBridge()
+    vi.spyOn(bridge.migration, 'preview').mockImplementation((req) =>
+      ok({
+        ...req,
+        targetWritable: true,
+        memoryCount: 1,
+        episodeCount: 0,
+        allowReplace: true,
+        sourceWorkspaces: [{ key: 'bot:a', root: 'Ops', count: 1 }],
+        suggestedMapping: { 'bot:a': { key: 'bot:a', root: 'Ops' } },
+        targetWorkspaces: [
+          { key: 'bot:b', root: 'Ops', memoryCount: 1, updatedAt: '2026-12-01T00:00:00Z' },
+          { key: '/repo', root: '/repo', memoryCount: 1, updatedAt: '2026-12-01T00:00:00Z' },
+        ],
+      }),
+    )
+    render(h(DesktopApp, { bridge }))
+    await screen.findByText('DSH Lesson')
+    fireEvent.click(within(screen.getByRole('navigation')).getByText('跨端迁移'))
+    fireEvent.click(screen.getByText('下一步：预览与作用域映射'))
+    fireEvent.click(await screen.findByLabelText('bot:a: 工作区与 Bot 映射'))
+    expect(screen.queryByText('选择本机目录…')).toBeNull()
+    expect(screen.queryByRole('menuitemradio', { name: '/repo' })).toBeNull()
+    expect(screen.getByRole('menuitemradio', { name: 'Ops (bot:a)' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Ops (bot:b)' }))
+    fireEvent.click(screen.getByText('下一步：预览与作用域映射'))
+    fireEvent.click(await screen.findByRole('button', { name: '执行迁移' }))
+    await waitFor(() =>
+      expect(spies.executeMigration).toHaveBeenCalledWith(
+        expect.objectContaining({ mapping: { 'bot:a': { key: 'bot:b', root: 'Ops' } } }),
+      ),
+    )
+  })
+
   it('blocks replace migration when any source workspace is skipped and executes after full mapping + confirm', async () => {
     const { bridge, spies } = createFakeBridge()
     render(h(DesktopApp, { bridge }))
@@ -762,22 +816,22 @@ describe('Desktop renderer core interactions', () => {
     const nav = screen.getByRole('navigation')
     fireEvent.click(within(nav).getByText('跨端迁移'))
 
-    fireEvent.click(screen.getByText('下一步：预览与工作区映射'))
-    await screen.findByText('工作区路径映射')
+    fireEvent.click(screen.getByText('下一步：预览与作用域映射'))
+    await screen.findByText('工作区与 Bot 映射')
 
     // Choose Replace mode
     fireEvent.click(screen.getByText('替换目标作用域（Replace）'))
 
     // Skip the source workspace -> replaceNoSkipError shown and Next disabled
-    fireEvent.click(screen.getByLabelText('c:/ws/a: 工作区路径映射'))
+    fireEvent.click(screen.getByLabelText('c:/ws/a: 工作区与 Bot 映射'))
     fireEvent.click(screen.getByRole('menuitemradio', { name: '跳过不导入' }))
     expect(screen.getByText(/Replace 模式下禁止跳过任何源工作区/)).toBeTruthy()
 
     // Re-map to C:/ws/b and acknowledge replace risk
-    fireEvent.click(screen.getByLabelText('c:/ws/a: 工作区路径映射'))
+    fireEvent.click(screen.getByLabelText('c:/ws/a: 工作区与 Bot 映射'))
     fireEvent.click(screen.getByRole('menuitemradio', { name: 'C:/ws/b' }))
     fireEvent.click(screen.getByRole('checkbox', { name: '确认' }))
-    fireEvent.click(screen.getByText('下一步：预览与工作区映射'))
+    fireEvent.click(screen.getByText('下一步：预览与作用域映射'))
 
     fireEvent.click(await screen.findByRole('button', { name: '执行迁移' }))
     await screen.findByText(/高危确认：Replace 模式将先清空/)

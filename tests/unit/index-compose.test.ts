@@ -197,14 +197,14 @@ describe('composeIndex recent work fallback', () => {
     expect(snapshot!.entries.filter((entry) => entry.type === 'worklog')).toHaveLength(1)
   })
 
-  it('keeps turn worklogs at priority 10 so budget cropping drops them first', async () => {
+  it('keeps turn worklogs at lowest priority (30) so budget cropping drops them first', async () => {
     const records = [
       preference('pref-priority'),
       worklog('turn-priority', 'turn', { title: 'T'.repeat(80) }),
     ]
     const wide = await composerFor(records).composeIndex({}, [humanMessage('anything')])
     const turnEntry = wide!.entries.find((entry) => entry.memoryId === 'turn-priority')
-    expect(turnEntry?.priority).toBe(10)
+    expect(turnEntry?.priority).toBe(30)
 
     const tight = await composerFor(records, 400).composeIndex({}, [humanMessage('anything')])
     expect(tight).toBeDefined()

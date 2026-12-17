@@ -35,11 +35,12 @@ import {
   type OperationRecord,
   type WorklogKind,
 } from '../shared/types.ts'
-import { contentDigest, type MemoryDomainHandle } from './storage-contract.ts'
+import { contentDigest, isGlobalMemoryType, type MemoryDomainHandle } from './storage-contract.ts'
 import { tokenize } from './search.ts'
 import { listAudit } from './audit.ts'
 import type { AuditListRequest, AuditListResult } from './audit.ts'
 import { OperationError, OperationRunner, type RecoveryReport } from './operations.ts'
+import { normalizeBotKey, parseBotScopeKey } from './workspace.ts'
 
 /** Largest memory title, in characters. */
 export const MAX_MEMORY_TITLE_LENGTH = 200
@@ -100,7 +101,8 @@ export interface MemoryPatch {
 /** Page/filter request for {@link MemoryStore.list}. */
 export interface ListRequest {
   workspaceKey?: string | 'all' | null
-  scopeKind?: 'workspace' | 'global'
+  botKey?: string | null
+  scopeKind?: 'workspace' | 'bot' | 'global'
   type?: MemoryType
   status?: MemoryStatus
   tags?: string[]
@@ -187,6 +189,7 @@ export interface AcceptProposalOptions {
 /** One captured episode waiting in the dream queue. */
 export interface EpisodeInput {
   sessionId: string
+  scopeKind?: 'workspace' | 'bot'
   workspaceKey: string
   workspaceRoot: string
   kind: EpisodeKind
@@ -206,6 +209,7 @@ export interface EpisodeInput {
 /** Episode queue read filter. */
 export interface EpisodeFilter {
   workspaceKey?: string
+  scopeKind?: 'workspace' | 'bot'
   statuses?: EpisodeStatus[]
   since?: string
   limit?: number
@@ -265,10 +269,11 @@ function jaccard(left: Set<string>, right: Set<string>): number {
   return shared / (left.size + right.size - shared)
 }
 
-/** Whether two stored scopes name the same global layer or the same workspace. */
+/** Whether two stored scopes name the same global, bot or workspace layer. */
 function sameScope(left: MemoryScope, right: MemoryScope): boolean {
-  if (left.kind === 'global' || right.kind === 'global') return left.kind === right.kind
-  return left.key === right.key
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'global') return true
+  return left.key === (right as Exclude<MemoryScope, { kind: 'global' }>).key
 }
 
 /** The memory CRUD and audit facade shared by later Remote, tools and commands. */
@@ -519,8 +524,14 @@ export class MemoryStore {
   }
 
   private validateScope(type: MemoryType, scope: MemoryScope): void {
-    if (scope.kind === 'global' && type !== 'preference') {
-      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+    if (scope.kind === 'global' && !isGlobalMemoryType(type)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'only profile and preference memories may be global',
+      )
+    }
+    if (scope.kind !== 'global' && type === 'profile') {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
     }
   }
 
@@ -1136,7 +1147,7 @@ export class MemoryStore {
         : []
     const items = [...this.memories.entries()]
       .map(([, record]) => record)
-      .filter((record) => this.isVisible(record, target))
+      .filter((record) => this.isVisible(record, target, request.botKey))
       .filter(
         (record) => request.scopeKind === undefined || record.scope.kind === request.scopeKind,
       )
@@ -1255,7 +1266,10 @@ export class MemoryStore {
    * @param target - Workspace key, `'all'`, or `null` for global-only.
    * @returns Per-status counts for the selected scope.
    */
-  scopedCounts(target: string | 'all' | null): {
+  scopedCounts(
+    target: string | 'all' | null,
+    botKey?: string | null,
+  ): {
     active: number
     pending: number
     archived: number
@@ -1266,7 +1280,7 @@ export class MemoryStore {
     let pending = 0
     let archived = 0
     for (const [, record] of this.memories.entries()) {
-      if (!this.isVisible(record, target)) continue
+      if (!this.isVisible(record, target, botKey)) continue
       if (record.status === 'active') active += 1
       else if (record.status === 'pending') pending += 1
       else archived += 1
@@ -1377,7 +1391,7 @@ export class MemoryStore {
    * @returns Number of purged records.
    */
   async purgeArchivedAfterExport(
-    scope: 'all' | 'global' | { workspaceKey: string } = 'all',
+    scope: 'all' | 'global' | { botKey: string } | { workspaceKey: string } = 'all',
   ): Promise<number> {
     return this.serialize(async () => {
       this.assertReady()
@@ -1397,16 +1411,31 @@ export class MemoryStore {
   /** Whether one record lies inside an exported scope selector. */
   private inExportScope(
     record: MemoryRecord,
-    scope: 'all' | 'global' | { workspaceKey: string },
+    scope: 'all' | 'global' | { botKey: string } | { workspaceKey: string },
   ): boolean {
     if (scope === 'all') return true
     if (scope === 'global') return record.scope.kind === 'global'
+    if ('botKey' in scope) {
+      return record.scope.kind === 'bot' && record.scope.key === normalizeBotKey(scope.botKey)
+    }
     return record.scope.kind === 'workspace' && record.scope.key === scope.workspaceKey
   }
 
-  private isVisible(record: MemoryRecord, target: string | 'all' | null | undefined): boolean {
+  private isVisible(
+    record: MemoryRecord,
+    target: string | 'all' | null | undefined,
+    botKey?: string | null,
+  ): boolean {
     if (target === 'all') return true
     if (record.scope.kind === 'global') return true
+    if (record.scope.kind === 'bot') {
+      if (typeof target === 'string') {
+        const parsedBot = parseBotScopeKey(target)
+        if (parsedBot !== null) return record.scope.key === parsedBot
+      }
+      if (botKey === undefined || botKey === null) return false
+      return record.scope.key === normalizeBotKey(botKey)
+    }
     if (target === null || target === undefined) return false
     return record.scope.key === target
   }
@@ -1549,6 +1578,7 @@ export class MemoryStore {
       const record: EpisodeRecord = {
         id: newEpisodeId(),
         sessionId: input.sessionId,
+        ...(input.scopeKind === undefined ? {} : { scopeKind: input.scopeKind }),
         workspaceKey: input.workspaceKey,
         workspaceRoot: input.workspaceRoot,
         kind: input.kind,
@@ -1581,6 +1611,10 @@ export class MemoryStore {
       .filter(
         (episode) =>
           filter.workspaceKey === undefined || episode.workspaceKey === filter.workspaceKey,
+      )
+      .filter(
+        (episode) =>
+          filter.scopeKind === undefined || (episode.scopeKind ?? 'workspace') === filter.scopeKind,
       )
       .filter(
         (episode) => filter.statuses === undefined || filter.statuses.includes(episode.status),

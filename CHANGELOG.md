@@ -9,6 +9,26 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+### Added
+
+- Unified 3-layer scope (`global` / `bot` / `workspace`) × 5-type (`profile` / `preference` / `lesson` / `wiki` / `worklog`) memory model across shared core (`src/shared/`, `src/core/`):
+  - Enforced the 3×5 scope-type compatibility rules (`global`: `profile`/`preference`; `bot`: all except `profile`; `workspace`: rejects `profile`, defaults `preference` to `bot` in Hermes while keeping DSH/AGY and legacy `workspace + preference` records fully readable, editable, searchable, and exportable).
+  - Added high-priority `profile` section to memory index composition (`INDEX_RULES_VERSION = 3`, up to 5 `profile` entries) plus static/workspace split index composers (`composeStaticMemoryIndex`, `composeWorkspaceMemoryIndex`) and unconditional workspace-exit invalidation (`renderReset(..., { exitedWorkspace })`).
+  - Extended exchange export/import (`botMapping`), multi-scope Dreaming (`bot` + `workspace` routing and `global` / `bot` proposal targets), and `MemoryEngine` scope visibility and authorization checks.
+- Hermes Agent 3-layer Bot & Workspace memory upgrade (`src/hermes/`, `.hermes-plugin/`):
+  - Upgraded `SplitFileMemoryDomain` to store both `global` and shared `workspace` memories in `<HERMES_ROOT>/memloom/global.json` while isolating `bot` memories, episodes, cursors and new Dream runs in `<PROFILE_HERMES_HOME>/memloom/memory.json`, with backup-first idempotent upgrade migration. Audit and operation records follow the owning domain.
+  - Implemented static/dynamic split context injection (`render-system-prompt` freezing only `global + bot` for KV prompt cache stability; `pre_llm_call` managing dynamic workspace context and unconditional invalidation on workspace switch or `/memloom workspace clear` even when `refreshIndexOnChange=false`).
+  - Enabled no-workspace session turn capture into `bot` scope and multi-scope background Dreaming (`dream-check`/`dream-prepare`/`dream-commit`) with per-`(hermes_home, scope_key)` single-flight locks and cooldown isolation.
+  - Added `/memloom import-user-md` and `hermes memloom import-user-md`. Both read the full file without changing it and write a single global `profile` memory. New records are active immediately and shared across bots.
+- DSH, AGY, and Memloom Desktop compatibility (`src/host/`, `src/client/`, `src/agy/`, `src/desktop/`):
+  - Enabled `profile` type across DSH tools/UI, AGY MCP tools, and Memloom Desktop (with `bot` scope hidden by default in DSH/AGY and viewable/filterable/migratable in Memloom Desktop).
+
+### Fixed
+
+- Reject duplicate episode IDs and conflicts with episodes outside the replace scope before deleting target data.
+- Persist shared Hermes memories before removing legacy profile copies so interrupted migrations can retry safely.
+- Map Desktop bot memories and episodes to bots in merge and replace migrations. Exclude the global-only profile type when editing bot memories.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

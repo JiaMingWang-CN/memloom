@@ -63,7 +63,7 @@ const operationIdSchema = z
  * Literal unions
  * ------------------------------------------------------------------ */
 
-export const memoryTypeSchema = z.enum(['lesson', 'worklog', 'wiki', 'preference'])
+export const memoryTypeSchema = z.enum(['lesson', 'worklog', 'wiki', 'preference', 'profile'])
 export type MemoryType = z.infer<typeof memoryTypeSchema>
 
 export const memoryStatusSchema = z.enum(['active', 'pending', 'archived'])
@@ -152,6 +152,13 @@ export const memoryScopeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('global') }).strict(),
   z
     .object({
+      kind: z.literal('bot'),
+      key: z.string().min(1),
+      name: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('workspace'),
       key: z.string().min(1),
       root: z.string().min(1),
@@ -233,6 +240,7 @@ export const episodeRecordSchema = z
   .object({
     id: episodeIdSchema,
     sessionId: z.string().min(1),
+    scopeKind: z.enum(['workspace', 'bot']).optional(),
     workspaceKey: z.string().min(1),
     workspaceRoot: z.string().min(1),
     kind: episodeKindSchema,
@@ -290,6 +298,8 @@ export const dreamRunSchema = z
     id: dreamIdSchema,
     trigger: dreamTriggerSchema,
     scopeKey: z.string().min(1),
+    botKey: z.string().min(1).optional(),
+    allowedScopes: z.array(z.enum(['global', 'bot', 'workspace'])).optional(),
     status: dreamStatusSchema,
     startedAt: z.string().min(1),
     finishedAt: z.string().min(1).optional(),

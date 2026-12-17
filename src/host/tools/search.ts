@@ -6,7 +6,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { MemoryService } from '../service.ts'
 import { workspaceIdentityOf } from '../workspace.ts'
-import { MEMORY_SCOPE_OUTPUT_SCHEMA, MEMORY_TYPES, renderJsonOutput } from './schemas.ts'
+import {
+  MEMORY_SCOPE_OUTPUT_SCHEMA,
+  MEMORY_TYPES,
+  renderJsonOutput,
+  serializeScope,
+} from './schemas.ts'
 
 /**
  * Build the `memory_search` tool.
@@ -30,7 +35,7 @@ export function memorySearchTool(ctx: Context, service: MemoryService): ToolDefi
         type: 'string',
         enum: ['auto', 'workspace', 'global'],
         description:
-          'auto: current workspace + global (default); workspace: current workspace only; global: global preferences only.',
+          'auto: current workspace + global (default); workspace: current workspace only; global: global profile/preferences only.',
       },
       limit: { type: 'integer', description: 'Maximum number of hits (1-50, default 20).' },
     },
@@ -78,7 +83,12 @@ export function memorySearchTool(ctx: Context, service: MemoryService): ToolDefi
         ...(args.limit === undefined ? {} : { limit: args.limit }),
       }
       if (query.length === 0) {
-        return service.browse(filter)
+        const browsed = service.browse(filter)
+        return {
+          results: browsed.results.map((hit) => ({ ...hit, scope: serializeScope(hit.scope) })),
+          total: browsed.total,
+          truncated: browsed.truncated,
+        }
       }
       const result = service.search({
         query,
@@ -96,7 +106,7 @@ export function memorySearchTool(ctx: Context, service: MemoryService): ToolDefi
         })
       }
       return {
-        results: result.results,
+        results: result.results.map((hit) => ({ ...hit, scope: serializeScope(hit.scope) })),
         total: result.total,
         truncated: result.truncated,
       }

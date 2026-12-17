@@ -2,13 +2,13 @@
  * Multi-profile dual-domain file storage implementing {@link SyncableMemoryDomain}.
  *
  * Composes two {@link FileMemoryDomain} instances:
- * - `globalDomain` (`<hermesRoot>/memloom/global.json`): shared across profiles
- * - `profileDomain` (`<profileHermesHome>/memloom/memory.json`): isolated per profile
+ * - `globalDomain` (`<hermesRoot>/memloom/global.json`): shared across bots (`global` + `workspace` memories)
+ * - `profileDomain` (`<profileHermesHome>/memloom/memory.json`): isolated per bot (`bot` memories, `episodes`, `session_cursors`, `dreams`)
  *
  * Table routing:
- * - `memories`: `record.scope.kind === 'global'` -> `globalDomain`, else `profileDomain`
- * - `dreams`: `dream.scopeKey === 'global'` -> `globalDomain`, else `profileDomain`
- * - `audit` / `operations`: routed by target domain and merged on read
+ * - `memories`: `global` / `workspace` -> `globalDomain` (shared), `bot` -> `profileDomain`
+ * - `dreams`: all writes/updates -> `profileDomain` (reads merge legacy shared dreams)
+ * - `audit` / `operations`: `dream.run`/`dream.undo` and `bot` scope -> `profileDomain`; shared memory ops -> `globalDomain`
  * - `episodes` / `session_cursors`: exclusively `profileDomain`
  *
  * Deadlock prevention:
@@ -16,6 +16,7 @@
  *   releasing in strict reverse order.
  * @module memloom/hermes/split-storage
  */
+import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { FileMemoryDomain, type FileMemoryDomainOptions } from '../agy/storage.ts'
 import {
@@ -53,13 +54,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function hasGlobalScopeField(value: unknown): boolean {
+function isSharedMemoryScope(scope: MemoryRecord['scope']): boolean {
+  return scope.kind === 'global' || scope.kind === 'workspace'
+}
+
+function hasBotScopeField(value: unknown): boolean {
+  if (!isPlainObject(value)) return false
+  const scope = value.scope
+  if (scope === 'bot') return true
+  if (isPlainObject(scope) && (scope.kind === 'bot' || 'botKey' in scope)) return true
+  if (typeof value.scopeKey === 'string' && value.scopeKey.startsWith('bot:')) return true
+  return false
+}
+
+function hasSharedScopeField(value: unknown): boolean {
   if (!isPlainObject(value)) return false
   const scope = value.scope
   if (scope === 'global') return true
-  if (isPlainObject(scope) && scope.kind === 'global') return true
+  if (
+    isPlainObject(scope) &&
+    (scope.kind === 'global' || scope.kind === 'workspace' || 'workspaceKey' in scope)
+  ) {
+    return true
+  }
   if (value.scopeKey === 'global') return true
   return false
+}
+
+async function backupFileForMigration(sourcePath: string, backupPath: string): Promise<void> {
+  try {
+    await fs.copyFile(sourcePath, backupPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      await fs.writeFile(backupPath, '{}\n', 'utf8')
+      return
+    }
+    throw error
+  }
 }
 
 /**
@@ -111,7 +142,85 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
       }),
     ])
 
-    return new SplitFileMemoryDomain(globalDomain, profileDomain)
+    const instance = new SplitFileMemoryDomain(globalDomain, profileDomain)
+    await instance.migrateLegacySharedMemories({
+      globalStorePath: resolvedGlobalStore,
+      profileStorePath: resolvedProfileStore,
+      backupsDir: options.backupsDir ?? path.join(path.dirname(resolvedProfileStore), 'backups'),
+      ...(options.onWarn === undefined ? {} : { onWarn: options.onWarn }),
+      now: options.now ?? (() => new Date()),
+    })
+    return instance
+  }
+
+  /**
+   * Idempotently migrate legacy `workspace`/`global` memories from `profileDomain`
+   * into `globalDomain` under the dual write lock, backing up both online store
+   * files first. If either backup fails, aborts before mutating either store.
+   */
+  private async migrateLegacySharedMemories(opts: {
+    globalStorePath: string
+    profileStorePath: string
+    backupsDir: string
+    onWarn?: (message: string) => void
+    now: () => Date
+  }): Promise<void> {
+    const hasLegacy = (): MemoryRecord[] =>
+      [...this.profileDomain.table('memories').entries()]
+        .map(([, record]) => record)
+        .filter((record) => isSharedMemoryScope(record.scope))
+
+    if (hasLegacy().length === 0) return
+
+    await this.withWriteLock(async () => {
+      await this.syncFromDiskIfChanged()
+      const legacyRecords = hasLegacy()
+      if (legacyRecords.length === 0) return
+
+      // Backup both sides before any online mutation; abort immediately on failure.
+      await fs.mkdir(opts.backupsDir, { recursive: true })
+      const stamp = opts.now().toISOString().replace(/[:.]/g, '-')
+      const profileBackup = path.join(opts.backupsDir, `migration-${stamp}-profile-memory.json`)
+      const sharedBackup = path.join(opts.backupsDir, `migration-${stamp}-shared-global.json`)
+      await backupFileForMigration(opts.profileStorePath, profileBackup)
+      await backupFileForMigration(opts.globalStorePath, sharedBackup)
+
+      const sharedMemories = this.globalDomain.table('memories')
+      const profileMemories = this.profileDomain.table('memories')
+      const migratedIds: MemoryId[] = []
+
+      for (const record of legacyRecords) {
+        const existing = sharedMemories.get(record.id)
+        if (existing === undefined) {
+          await sharedMemories.put(record.id, record)
+        } else {
+          const incomingWins =
+            record.contentRevision > existing.contentRevision ||
+            (record.contentRevision === existing.contentRevision &&
+              record.updatedAt.localeCompare(existing.updatedAt) > 0)
+          if (incomingWins) {
+            await sharedMemories.put(record.id, record)
+          }
+          if (existing.contentHash !== record.contentHash) {
+            opts.onWarn?.(
+              `[memloom] migration conflict for memory '${record.id}': kept ${
+                incomingWins
+                  ? `profile rev ${record.contentRevision}`
+                  : `shared rev ${existing.contentRevision}`
+              }`,
+            )
+          }
+        }
+        migratedIds.push(record.id)
+      }
+
+      if (migratedIds.length > 0) {
+        // The inner profile lock commits first. Make the shared copy durable
+        // while holding both locks so a failed cleanup can be retried by ID.
+        await this.globalDomain.flushPendingWrites()
+        await profileMemories.deleteMany(migratedIds)
+      }
+    })
   }
 
   /**
@@ -135,13 +244,27 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
     })
   }
 
-  private isGlobalAudit(record: AuditRecord): boolean {
-    if (record.after?.scope.kind === 'global' || record.before?.scope.kind === 'global') {
+  private isSharedAudit(record: AuditRecord): boolean {
+    if (record.after?.scope.kind === 'bot' || record.before?.scope.kind === 'bot') {
+      return false
+    }
+    if (
+      (record.after !== undefined &&
+        record.after !== null &&
+        isSharedMemoryScope(record.after.scope)) ||
+      (record.before !== undefined &&
+        record.before !== null &&
+        isSharedMemoryScope(record.before.scope))
+    ) {
       return true
     }
-    if (record.after !== undefined && record.after !== null) return false
-    if (record.before !== undefined && record.before !== null) return false
+    if (record.action === 'dream-commit' || record.action === 'dream-undo') {
+      return false
+    }
     if (record.dreamId !== undefined) {
+      if (this.profileDomain.table('dreams').get(DreamId(record.dreamId)) !== undefined) {
+        return false
+      }
       if (this.globalDomain.table('dreams').get(DreamId(record.dreamId)) !== undefined) {
         return true
       }
@@ -154,9 +277,22 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
     return false
   }
 
-  private isGlobalOperation(record: OperationRecord): boolean {
-    if (hasGlobalScopeField(record.payload)) return true
-    if (hasGlobalScopeField(record.after) || hasGlobalScopeField(record.before)) return true
+  private isSharedOperation(record: OperationRecord): boolean {
+    if (record.kind === 'dream.run' || record.kind === 'dream.undo') return false
+    if (
+      hasBotScopeField(record.payload) ||
+      hasBotScopeField(record.after) ||
+      hasBotScopeField(record.before)
+    ) {
+      return false
+    }
+    if (
+      hasSharedScopeField(record.payload) ||
+      hasSharedScopeField(record.after) ||
+      hasSharedScopeField(record.before)
+    ) {
+      return true
+    }
     return false
   }
 
@@ -255,24 +391,23 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
       return this.profileDomain.table(name)
     }
     if (name === 'memories') {
-      return this.createDualTable(
-        'memories',
-        (record: MemoryRecord) => record.scope.kind === 'global',
+      return this.createDualTable('memories', (record: MemoryRecord) =>
+        isSharedMemoryScope(record.scope),
       ) as MemoryKvTable<MemoryTableKeyMap[N], MemoryTableValueMap[N]>
     }
     if (name === 'dreams') {
-      return this.createDualTable(
-        'dreams',
-        (dream: DreamRun) => dream.scopeKey === 'global',
-      ) as MemoryKvTable<MemoryTableKeyMap[N], MemoryTableValueMap[N]>
+      return this.createDualTable('dreams', (_dream: DreamRun) => false) as MemoryKvTable<
+        MemoryTableKeyMap[N],
+        MemoryTableValueMap[N]
+      >
     }
     if (name === 'audit') {
       return this.createDualTable('audit', (record: AuditRecord) =>
-        this.isGlobalAudit(record),
+        this.isSharedAudit(record),
       ) as MemoryKvTable<MemoryTableKeyMap[N], MemoryTableValueMap[N]>
     }
     return this.createDualTable('operations', (record: OperationRecord) =>
-      this.isGlobalOperation(record),
+      this.isSharedOperation(record),
     ) as MemoryKvTable<MemoryTableKeyMap[N], MemoryTableValueMap[N]>
   }
 

@@ -19,6 +19,7 @@ import { resolveCallContext } from '../agy/workspace-resolver.ts'
 import { HERMES_EDITABLE_CONFIG_FIELDS } from '../core/config.ts'
 import { MemoryEngine } from '../core/engine.ts'
 import type { SyncableMemoryDomain } from '../core/storage-contract.ts'
+import { normalizeBotKey, type BotIdentity } from '../core/workspace.ts'
 import { resolveHermesDataPaths } from './paths.ts'
 import { SplitFileMemoryDomain } from './split-storage.ts'
 
@@ -82,10 +83,16 @@ export async function startHermesMcpServer(
         onWarn: logStderr,
       })
 
+  const bot: BotIdentity = {
+    key: normalizeBotKey(paths.profileName),
+    name: paths.profileName,
+  }
+
   const engine = new MemoryEngine({
     domain,
     config: initialConfig,
     logger: { warn: logStderr },
+    bot,
   })
   engineHolder.current = engine
 
@@ -101,6 +108,8 @@ export async function startHermesMcpServer(
     dataDir: paths.profileDataDir,
     editableConfigFields: HERMES_EDITABLE_CONFIG_FIELDS,
     hostLabel: 'Hermes',
+    enableBotScope: true,
+    defaultBot: bot,
   })
 
   const server = new StdioMcpServer({
@@ -111,6 +120,7 @@ export async function startHermesMcpServer(
         args,
         dataDir: paths.profileDataDir,
         expectedProfileDataDir: paths.profileDataDir,
+        defaultBot: bot,
         sessionStore,
         ...(listRoots === undefined ? {} : { listRoots }),
       }),

@@ -211,7 +211,8 @@ class HermesDreamRunner:
         self,
         *,
         hermes_home: str,
-        workspace_root: str,
+        workspace_root: str | None = None,
+        scope: str | None = None,
         trigger: str = "auto",
         max_episodes: int | None = None,
     ) -> dict[str, Any]:
@@ -224,9 +225,12 @@ class HermesDreamRunner:
         model_hint = cfg.get("dreamModel") if cfg.get("dreamModelMode") == "fixed" else None
 
         prepare_payload: dict[str, Any] = {
-            "workspaceRoot": workspace_root,
             "trigger": trigger if trigger in ("auto", "manual") else "auto",
         }
+        if isinstance(workspace_root, str) and workspace_root.strip():
+            prepare_payload["workspaceRoot"] = workspace_root
+        if scope in ("bot", "workspace"):
+            prepare_payload["scope"] = scope
         if isinstance(max_episodes, int) and max_episodes >= 1:
             prepare_payload["maxEpisodes"] = max_episodes
         if isinstance(model_hint, str) and model_hint.strip():
@@ -322,6 +326,7 @@ class HermesDreamRunner:
         interrupted: bool,
         subagent: bool = False,
         force: bool = False,
+        scope: str | None = None,
     ) -> bool:
         """Check eligibility and spawn a single-flight background daemon thread for Dreaming."""
         if not force:
@@ -331,20 +336,28 @@ class HermesDreamRunner:
             return False
 
         paths = resolve_hermes_paths(hermes_home)
-        if not cwd or not is_effective_workspace(cwd, paths["hermes_home"], paths["hermes_root"]):
+        has_valid_ws = bool(cwd and is_effective_workspace(cwd, paths["hermes_home"], paths["hermes_root"]))
+        if scope == "workspace" and not has_valid_ws:
             return False
 
-        abs_ws = os.path.abspath(cwd)
-        scope_key = _normalize_scope_key(abs_ws)
+        abs_ws: str | None = os.path.abspath(cwd) if (has_valid_ws and scope != "bot") else None
+        bot_key = paths["profile_name"].strip().lower()
+        scope_key = _normalize_scope_key(abs_ws) if abs_ws is not None else f"bot:{bot_key}"
         lock = self._get_scope_lock(paths["hermes_home"], scope_key)
 
         if not lock.acquire(blocking=False):
             return False
 
+        check_payload: dict[str, Any] = {"sessionId": session_id, "force": force}
+        if abs_ws is not None:
+            check_payload["cwd"] = abs_ws
+        if scope in ("bot", "workspace"):
+            check_payload["scope"] = scope
+
         try:
             check = invoke_hermes_hook(
                 "dream-check",
-                {"cwd": abs_ws, "sessionId": session_id, "force": force},
+                check_payload,
                 hermes_home=paths["hermes_home"],
             )
         except Exception as exc:
@@ -363,6 +376,7 @@ class HermesDreamRunner:
                 self.run_dream_once(
                     hermes_home=paths["hermes_home"],
                     workspace_root=abs_ws,
+                    scope=scope,
                     trigger=trigger,
                 )
             except Exception as exc:

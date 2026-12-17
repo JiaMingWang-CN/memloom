@@ -4,9 +4,10 @@
  */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import type { MemoryScope } from '../../shared/types.ts'
 
 /** Allowed memory types exposed by model tools. */
-export const MEMORY_TYPES = ['lesson', 'worklog', 'wiki', 'preference'] as const
+export const MEMORY_TYPES = ['lesson', 'worklog', 'wiki', 'preference', 'profile'] as const
 
 /** Allowed memory statuses returned by model tools. */
 export const MEMORY_STATUSES = ['active', 'pending', 'archived'] as const
@@ -18,6 +19,15 @@ export const MEMORY_SCOPE_OUTPUT_SCHEMA = {
       type: 'object',
       properties: {
         kind: { type: 'string', const: 'global', required: true },
+      },
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', const: 'bot', required: true },
+        key: { type: 'string', required: true },
+        name: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -54,4 +64,20 @@ export const DREAM_QUEUE_OUTPUT_SCHEMA = {
 /** Render any structured tool output value as a single JSON text block. */
 export function renderJsonOutput(_args: unknown, value: unknown): ContentBlock[] {
   return [{ type: 'text', text: JSON.stringify(value) }]
+}
+
+/** Normalize a `MemoryScope` for strict `exactOptionalPropertyTypes` tool output schemas. */
+export function serializeScope(
+  scope: MemoryScope,
+):
+  | { kind: 'global' }
+  | { kind: 'bot'; key: string; name?: string }
+  | { kind: 'workspace'; key: string; root: string } {
+  if (scope.kind === 'global') return { kind: 'global' }
+  if (scope.kind === 'bot') {
+    return scope.name === undefined
+      ? { kind: 'bot', key: scope.key }
+      : { kind: 'bot', key: scope.key, name: scope.name }
+  }
+  return { kind: 'workspace', key: scope.key, root: scope.root }
 }

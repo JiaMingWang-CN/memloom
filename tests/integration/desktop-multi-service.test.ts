@@ -579,6 +579,58 @@ describe('MultiClientService integration', () => {
     await service.closeAll()
   })
 
+  it.each(['merge', 'replace'] as const)(
+    'maps bot records and episodes during %s without crossing layers',
+    async (mode) => {
+      const { homeDir, service } = setupHarness({ initialRunning: true })
+      const source = join(homeDir, '.dsh', 'storages', 'memory.json')
+      const target = join(homeDir, '.gemini', 'config', 'plugin-data', 'memloom', 'memory.json')
+      const record = makeRecord({
+        id: 'bot-note',
+        scope: { kind: 'bot', key: 'alpha', name: 'Alpha' },
+      })
+      const episode = makeEpisode({
+        id: 'turn',
+        scopeKind: 'bot',
+        workspaceKey: 'bot:alpha',
+        workspaceRoot: 'bot:alpha',
+      })
+      writeDshUnitFile(source, {
+        memories: { [record.id]: record },
+        episodes: { [episode.id]: episode },
+      })
+      writeAgyFlatFile(target, { memories: { other: makeRecord({ id: 'other' }) } })
+      await service.initialize()
+      const request = {
+        sourceClientId: 'dsh-default',
+        targetClientId: 'agy-default',
+        selection: { kind: 'scope', scope: { botKey: 'alpha' }, includeEpisodes: true },
+      } as const
+      const preview = await service.previewMigration(request)
+      expect(preview.sourceWorkspaces).toEqual([{ key: 'bot:alpha', root: 'Alpha', count: 1 }])
+      const options = { ...request, mode, confirm: true, targetScope: { botKey: 'beta' } }
+      await expect(
+        service.executeMigration({
+          ...options,
+          mapping: { 'bot:alpha': { key: 'c:/ws', root: 'C:/ws' } },
+        }),
+      ).rejects.toThrow(/cannot cross/)
+      const result = await service.executeMigration({
+        ...options,
+        mapping: { 'bot:alpha': { key: 'bot:beta', root: 'Beta' } },
+      })
+      expect(result).toMatchObject({ created: 1, episodesImported: 1, unmapped: [] })
+      expect((await service.list('agy-default', { workspaceKey: 'bot:beta' })).items).toMatchObject(
+        [{ scope: { kind: 'bot', key: 'beta', name: 'Beta' } }],
+      )
+      expect((await service.list('agy-default', { workspaceKey: 'all' })).items).toHaveLength(2)
+      await service.closeAll()
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toMatchObject({
+        episodes: { turn: { workspaceKey: 'bot:beta' } },
+      })
+    },
+  )
+
   it('migrates directly between clients with read-only source export and strict replace guards', async () => {
     const { homeDir, service, setDshRunning } = setupHarness({ initialRunning: true })
     const dshPath = join(homeDir, '.dsh', 'storages', 'memory.json')

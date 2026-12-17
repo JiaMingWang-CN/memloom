@@ -18,7 +18,7 @@ function emptyHealth(): DreamHealth {
     duplicateToolFailures: 0,
     pendingProposals: 0,
     duplicatePendingTitles: [],
-    activeByType: { lesson: 0, worklog: 0, wiki: 0, preference: 0 },
+    activeByType: { lesson: 0, worklog: 0, wiki: 0, preference: 0, profile: 0 },
     missingDaily: false,
     issues: [],
   }
@@ -109,7 +109,7 @@ describe('dream prompt', () => {
     expect(DREAM_SYSTEM_PROMPT).not.toContain('wikiUpdates')
     expect(DREAM_SYSTEM_PROMPT).toContain('FS_EDIT_NOT_FOUND')
     const noWorklog = buildDreamSystemPrompt({ allowWorklog: false })
-    expect(noWorklog).toContain('"type":"lesson|wiki|preference"')
+    expect(noWorklog).toContain('"type":"lesson|wiki|preference|profile"')
     expect(noWorklog).toContain('Do NOT output type "worklog"')
     expect(noWorklog).not.toContain('wikiUpdates')
   })

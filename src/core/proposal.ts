@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { MemoryRecord, MemoryScope, MemoryType, WorklogKind } from '../shared/types.ts'
+import { botScopeKey } from './workspace.ts'
 
 /** One validated dream proposal before it becomes a memory record. */
 export interface DreamProposalOutput {
@@ -37,7 +38,9 @@ export function contentHash(body: string): string {
 
 /** Canonical scope key used inside the proposal material. */
 export function proposalScopeKey(scope: MemoryScope): string {
-  return scope.kind === 'global' ? 'global' : `workspace:${scope.key}`
+  if (scope.kind === 'global') return 'global'
+  if (scope.kind === 'bot') return botScopeKey(scope.key)
+  return `workspace:${scope.key}`
 }
 
 /**

@@ -11,6 +11,33 @@ export interface WorkspaceIdentity {
   root: string
 }
 
+/** Stable bot identity stored in a bot-scoped memory. */
+export interface BotIdentity {
+  /** Normalized lowercase bot identifier. */
+  readonly key: string
+  /** Optional human-readable display name. */
+  readonly name?: string
+}
+
+const BOT_SCOPE_PREFIX = 'bot:'
+
+/** Normalize a raw bot identifier into a stable lowercase key. */
+export function normalizeBotKey(raw: string): string {
+  return raw.trim().toLowerCase()
+}
+
+/** Encode a bot key into the canonical scopeKey namespace (`bot:<key>`). */
+export function botScopeKey(botKey: string): string {
+  return `${BOT_SCOPE_PREFIX}${normalizeBotKey(botKey)}`
+}
+
+/** Parse a `bot:<key>` scope key back to its normalized bot key, or null. */
+export function parseBotScopeKey(scopeKey: string): string | null {
+  if (!scopeKey.startsWith(BOT_SCOPE_PREFIX)) return null
+  const key = normalizeBotKey(scopeKey.slice(BOT_SCOPE_PREFIX.length))
+  return key === '' ? null : key
+}
+
 /**
  * Normalize a working-directory path into a stable workspace key.
  *

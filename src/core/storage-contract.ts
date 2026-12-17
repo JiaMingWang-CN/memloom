@@ -22,6 +22,8 @@ import {
   type EpisodeRecord,
   type MemoryId,
   type MemoryRecord,
+  type MemoryScope,
+  type MemoryType,
   type OperationId,
   type OperationRecord,
   type SessionCursor,
@@ -93,15 +95,29 @@ export const MEMORY_TABLE_SCHEMAS: {
   session_cursors: sessionCursorSchema,
 }
 
+/** Whether a scope refers to the global layer. */
+export function isGlobalScope(scope: MemoryScope): boolean {
+  return scope.kind === 'global'
+}
+
+/** Whether a memory type is permitted in the global scope. */
+export function isGlobalMemoryType(type: MemoryType): boolean {
+  return type === 'preference' || type === 'profile'
+}
+
 /**
  * Reduce a memory's scope to a stable plain shape for hashing and comparison.
  * @param scope - Stored scope.
  * @returns A canonical object with fixed keys.
  */
 function canonicalScope(scope: MemoryRecord['scope']): Record<string, string> {
-  return scope.kind === 'global'
-    ? { kind: 'global' }
-    : { kind: 'workspace', key: scope.key, root: scope.root }
+  if (scope.kind === 'global') return { kind: 'global' }
+  if (scope.kind === 'bot') {
+    return scope.name === undefined
+      ? { kind: 'bot', key: scope.key }
+      : { kind: 'bot', key: scope.key, name: scope.name }
+  }
+  return { kind: 'workspace', key: scope.key, root: scope.root }
 }
 
 /**

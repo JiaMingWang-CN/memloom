@@ -1032,6 +1032,7 @@ export function hostColorVars(kind: DesktopClientInfo['kind']): {
 }
 
 export function typeColorVar(type: MemoryType): string {
+  if (type === 'profile') return 'var(--ml-copper)'
   if (type === 'lesson') return 'var(--ml-type-lesson)'
   if (type === 'wiki') return 'var(--ml-type-wiki)'
   if (type === 'worklog') return 'var(--ml-type-worklog)'

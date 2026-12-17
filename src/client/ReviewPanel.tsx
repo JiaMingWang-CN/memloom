@@ -78,7 +78,11 @@ export function ReviewPanel(props: ReviewPanelProps): React.ReactElement {
               h(
                 Tag,
                 null,
-                record.scope.kind === 'global' ? t('scope.global') : t('scope.workspace'),
+                record.scope.kind === 'global'
+                  ? t('scope.global')
+                  : record.scope.kind === 'bot'
+                    ? `${t('scope.bot')}: ${record.scope.name ?? record.scope.key}`
+                    : t('scope.workspace'),
               ),
               h(Tag, null, `${t('detail.importance')} ${record.importance}`),
               h(Tag, null, `${t('detail.confidence')} ${record.confidence}`),

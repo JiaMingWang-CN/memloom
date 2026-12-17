@@ -25,6 +25,8 @@ const TOOL_ERROR_BYTES = 1024
 export interface DreamSystemPromptOptions {
   /** Whether `worklog` proposals are permitted (`true` by default). */
   allowWorklog?: boolean
+  /** Permitted output scopes for multi-scope dream routing. */
+  allowedScopes?: readonly ('global' | 'bot' | 'workspace')[]
 }
 
 /**
@@ -33,11 +35,22 @@ export interface DreamSystemPromptOptions {
  */
 export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): string {
   const allowWorklog = options?.allowWorklog !== false
-  const allowedTypes = allowWorklog ? 'lesson|wiki|preference|worklog' : 'lesson|wiki|preference'
+  const allowedScopes = options?.allowedScopes
+  const includeScopeField = allowedScopes !== undefined && allowedScopes.length > 1
+  const allowProfile = allowedScopes === undefined || allowedScopes.includes('global')
+  const typeList = [
+    'lesson',
+    'wiki',
+    'preference',
+    ...(allowProfile ? ['profile'] : []),
+    ...(allowWorklog ? ['worklog'] : []),
+  ]
+  const allowedTypes = typeList.join('|')
+  const scopeField = includeScopeField ? `"scope":"${allowedScopes.join('|')}",` : ''
   const rules = [
     'You consolidate captured work sessions into durable long-term memories.',
     'Return ONE JSON object and nothing else, with the shape:',
-    `{"memories":[{"type":"${allowedTypes}","title":"...","body":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}]}`,
+    `{"memories":[{${scopeField}"type":"${allowedTypes}","title":"...","body":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}]}`,
     '',
     'Rules you must follow:',
     '- Default to empty output {"memories":[]} whenever episodes contain only routine execution, one-off status updates, transient errors, or facts already covered in Related memories.',
@@ -56,8 +69,13 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
     '- Every memory must include at least one sourceEpisodeIds entry citing a supplied episode; never shorten an episode id.',
     '- Match the primary language of the user messages in the supplied episodes for title, body, and tags (for example, write Chinese titles and bodies for Chinese sessions); keep code identifiers, file paths, CLI commands, error codes, and proper nouns verbatim, and include bilingual keywords in tags when helpful for search.',
     allowWorklog
-      ? '- Keep titles short and bodies concise Markdown. Types are lesson (a reusable rule), wiki (project knowledge), preference (a stable user preference) and worklog (a daily summary).'
-      : '- Do NOT output type "worklog" memories because worklog capture is disabled. Keep titles short and bodies concise Markdown. Types are lesson (a reusable rule), wiki (project knowledge) and preference (a stable user preference).',
+      ? '- Keep titles short and bodies concise Markdown. Types are profile (user identity/background, global only), preference (stable user preference/rule), lesson (reusable pitfall/rule), wiki (domain/project knowledge) and worklog (daily summary).'
+      : '- Do NOT output type "worklog" memories because worklog capture is disabled. Keep titles short and bodies concise Markdown. Types are profile (user identity/background, global only), preference (stable user preference/rule), lesson (reusable pitfall/rule) and wiki (domain/project knowledge).',
+    ...(includeScopeField
+      ? [
+          `- Route each memory to the right scope (${allowedScopes.join(', ')}): use "global" only for profile or cross-bot preferences; use "bot" for bot-specific preferences, lessons, wiki or worklogs; use "workspace" for repository/project lessons, wiki or worklogs shared across bots. Never put profile outside "global" and never supersede a memory from a different scope.`,
+        ]
+      : []),
   ]
   return rules.join('\n')
 }
@@ -145,7 +163,13 @@ export function buildOrganizePrompt(input: OrganizePromptInput): string {
   for (const record of records) {
     lines.push(
       `### memory ${record.id}`,
-      `type: ${record.type}; scope: ${record.scope.kind === 'global' ? 'global' : 'workspace'}; importance: ${record.importance}; updated: ${record.updatedAt.slice(0, 10)}`,
+      `type: ${record.type}; scope: ${
+        record.scope.kind === 'global'
+          ? 'global'
+          : record.scope.kind === 'bot'
+            ? `bot:${record.scope.key}`
+            : 'workspace'
+      }; importance: ${record.importance}; updated: ${record.updatedAt.slice(0, 10)}`,
       `title: ${clip(record.title, 200)}`,
       `body: ${clip(record.body, ORGANIZE_BODY_BYTES)}`,
       '',

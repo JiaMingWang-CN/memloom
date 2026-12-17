@@ -4,14 +4,14 @@ memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本
 
 ## 本地优先
 
-- 数据默认仅保存在本机各自宿主目录（DSH 默认 `$DSH_HOME/storages/memory.json`；AGY 默认 `${PLUGIN_DATA}/memory.json`；Hermes 默认 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HERMES_HOME>/memloom/memory.json`），不上传任何数据。
+- 记忆库存放在本机。DSH 默认使用 `$DSH_HOME/storages/memory.json`，AGY 使用 `${PLUGIN_DATA}/memory.json`，Hermes 使用 `<HERMES_ROOT>/memloom/global.json` 和 `<PROFILE_HERMES_HOME>/memloom/memory.json`。
 - 没有云端账户，也没有默认的跨设备同步。
-- 若使用外部模型服务执行 Dreaming，发送给该模型的内容取决于所选模型服务。
+- 注入的索引、工具结果和整理材料会进入模型上下文。使用远程模型时，这些内容可能离开本机。导出文件和迁移备份也可能含个人信息，请按原库的敏感程度保管。
 - 日志不打印记忆正文，只打印 id、类型与长度。
 
 ## 捕获白名单
 
-`capture.ts` 只保存下列字段（抓取前先截断）：
+DSH 的 `capture.ts` 对文本限长并脱敏，主要保存下列字段：
 
 - 直接用户消息文本（最多 4KB）；
 - 助手最终回复文本（最多 4KB）；
@@ -21,6 +21,8 @@ memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本
 - 文件变更列表。
 
 **不捕获**：完整工具参数 JSON、完整工具输出、环境变量、附件内容、图片、完整 reasoning。
+
+AGY 的 `Stop` 读取本地 JSONL，按步骤游标筛选后提取白名单字段。Hermes 通过宿主钩子捕获轮次。`/memloom pending` 属于人工管理入口，无工作区或当前没有匹配提案时可能列出其他工作区的提案。
 
 ## 脱敏
 
@@ -37,9 +39,10 @@ memloom 的记忆应属于用户，而不是成为一个不可见的黑盒。本
 
 ## 工作区隔离与确认
 
-- 工作区过滤使用精确 `workspaceKey`；全局层只允许 `preference`。
+- 工作区按规范化 `workspaceKey` 匹配。全局仅允许 `profile` 和 `preference`。无工作区时，DSH 与 AGY 常规召回全局记忆，Hermes 还会召回当前 Bot 的记忆。
+- Hermes 同一根目录下的 Bot 共享全局记忆和同一工作区的项目记忆。`/memloom import-user-md` 直接将整份文件作为全局画像写入，成功新增后立即生效。源文件保持不变，导入前请确认内容适合共享。
 - 工作区隔离约束模型工具与召回；Settings 管理接口按用户在页面上显式选择的工作区操作，属于用户本人界面操作，不向模型开放。
 - 导出文件包含个人记忆，管理页在导出区明确提示；`Purge all` 需要输入确认文本。
-- 替换导入要求文件中的每个工作区都有映射，存在未映射条目或会删除 scope 却不写入替代记录时整次替换被拒绝；这是防止“先删后导 0 条”的数据保护。
+- `replace` 需要明确确认和目标范围。未映射的工作区或 Bot、待写入的重复 ID、目标范围外的同类 ID 冲突都会在删除前中止。目标已有记忆而没有替代记忆时也会拒绝。替换会清除目标范围内的旧片段，即使源快照不含片段，也应先备份。
 - 永久删除、`Purge all`、全量 `rebuild`、导入 `replace`、扩大作用域（尤其工作区转全局）以及关闭脱敏或工作区隔离，仍需用户明确确认（DSH 确认弹窗 / 确认参数、AGY `PreToolUse` `force_ask` 门禁、Hermes 双 `pre_tool_call` 安全门禁含 `approvals.mode: off` / `--yolo` 下对 4 类高危操作强制 `block` 并引导 `/memloom` 人工通道，以及 Memloom Desktop 的 DSH `WriteGuard` 并发写保护与确认弹窗）。
-- `memory_forget` 只做软遗忘（archive）；永久删除仅由经过明确确认的用户管理动作执行，模型不可传入确认参数或伪造用户身份。
+- `memory_forget` 只做软遗忘（归档）。DSH 模型工具不提供永久删除。AGY 与 Hermes 的 `memory_delete` 属于敏感工具，受宿主确认门禁约束。

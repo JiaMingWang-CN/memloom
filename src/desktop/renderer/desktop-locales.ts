@@ -224,8 +224,8 @@ const desktopExtraZh: LocaleDict = {
   'desktop.migrate.targetClient': '目标客户端',
   'desktop.migrate.sourceScope': '源范围',
   'desktop.migrate.scopeAll': '全部范围',
-  'desktop.migrate.scopeGlobal': '仅全局偏好',
-  'desktop.migrate.scopeWorkspace': '指定工作区',
+  'desktop.migrate.scopeGlobal': '仅全局记忆',
+  'desktop.migrate.scopeWorkspace': '指定工作区或 Bot',
   'desktop.migrate.includeArchived': '包含已归档记忆',
   'desktop.migrate.includeEpisodes': '包含会话片段（Episodes）',
   'desktop.migrate.mode': '迁移模式',
@@ -233,7 +233,7 @@ const desktopExtraZh: LocaleDict = {
   'desktop.migrate.modeReplace': '替换目标作用域（Replace）',
   'desktop.migrate.singleLockedMerge':
     '单条/多选直迁严格锁定为合并（Merge）模式，防止误清空目标库。',
-  'desktop.migrate.preview': '下一步：预览与工作区映射',
+  'desktop.migrate.preview': '下一步：预览与作用域映射',
   'desktop.migrate.back': '上一步',
   'desktop.migrate.execute': '执行迁移',
   'desktop.migrate.executing': '正在迁移…',
@@ -244,15 +244,16 @@ const desktopExtraZh: LocaleDict = {
   'desktop.migrate.targetScope': '目标库替换范围（targetScope）',
   'desktop.migrate.targetScopeAll': '整个目标库（all）',
   'desktop.migrate.targetScopeGlobal': '目标库全局层（global）',
-  'desktop.migrate.targetScopeWorkspace': '单一目标工作区',
-  'desktop.migrate.mappingTitle': '工作区路径映射',
-  'desktop.migrate.mappingHint': '为源数据中的每个工作区选择目标工作区或本机目录。',
+  'desktop.migrate.targetScopeWorkspace': '单一目标工作区或 Bot',
+  'desktop.migrate.mappingTitle': '工作区与 Bot 映射',
+  'desktop.migrate.mappingHint':
+    '工作区可映射到目标工作区或本机目录。Bot 只能映射到 Bot，请核对括号内的标识。',
   'desktop.migrate.mappingSkip': '跳过不导入',
   'desktop.migrate.pickDir': '选择本机目录…',
   'desktop.migrate.replaceNoSkipError':
-    'Replace 模式下禁止跳过任何源工作区，请为每个工作区指定明确目标。',
+    'Replace 模式下禁止跳过任何源工作区或 Bot，请逐一指定目标。',
   'desktop.migrate.replaceScopeError':
-    'Replace 模式下所有映射的目标工作区必须位于所选 targetScope 内。',
+    'Replace 模式下所有目标工作区和 Bot 必须位于所选 targetScope 内。',
   'desktop.migrate.replaceConfirmWarning':
     '高危确认：Replace 模式将先清空目标库在所选 targetScope（{scope}）内的全部现有记忆与片段，再导入源数据。确认执行？',
   'desktop.migrate.confirmExecute': '确认清空并执行迁移',
@@ -608,8 +609,8 @@ const desktopExtraEn: LocaleDict = {
   'desktop.migrate.targetClient': 'Target client',
   'desktop.migrate.sourceScope': 'Source scope',
   'desktop.migrate.scopeAll': 'All scopes',
-  'desktop.migrate.scopeGlobal': 'Global preferences only',
-  'desktop.migrate.scopeWorkspace': 'Specific workspace',
+  'desktop.migrate.scopeGlobal': 'Global memories only',
+  'desktop.migrate.scopeWorkspace': 'Specific workspace or bot',
   'desktop.migrate.includeArchived': 'Include archived memories',
   'desktop.migrate.includeEpisodes': 'Include episodes',
   'desktop.migrate.mode': 'Migration mode',
@@ -617,7 +618,7 @@ const desktopExtraEn: LocaleDict = {
   'desktop.migrate.modeReplace': 'Replace target scope',
   'desktop.migrate.singleLockedMerge':
     'Single/multi-record migration is strictly locked to Merge mode to prevent wiping the target store.',
-  'desktop.migrate.preview': 'Next: Preview & workspace mapping',
+  'desktop.migrate.preview': 'Next: Preview & scope mapping',
   'desktop.migrate.back': 'Back',
   'desktop.migrate.execute': 'Execute migration',
   'desktop.migrate.executing': 'Migrating…',
@@ -629,16 +630,16 @@ const desktopExtraEn: LocaleDict = {
   'desktop.migrate.targetScope': 'Target replace scope (targetScope)',
   'desktop.migrate.targetScopeAll': 'Entire target store (all)',
   'desktop.migrate.targetScopeGlobal': 'Target global scope (global)',
-  'desktop.migrate.targetScopeWorkspace': 'Single target workspace',
-  'desktop.migrate.mappingTitle': 'Workspace mapping',
+  'desktop.migrate.targetScopeWorkspace': 'Single target workspace or bot',
+  'desktop.migrate.mappingTitle': 'Workspace and bot mapping',
   'desktop.migrate.mappingHint':
-    'Choose a target workspace or local folder for each source workspace.',
+    'Map workspaces to workspaces or local folders. Map bots only to bots and check the ID in parentheses.',
   'desktop.migrate.mappingSkip': 'Skip (do not import)',
   'desktop.migrate.pickDir': 'Pick folder…',
   'desktop.migrate.replaceNoSkipError':
-    'Replace mode forbids skipping any source workspace; assign a target for every workspace.',
+    'Replace mode requires a target for every workspace and bot.',
   'desktop.migrate.replaceScopeError':
-    'In replace mode, every mapped workspace must fall within the chosen targetScope.',
+    'In replace mode, every mapped workspace or bot must fall within the chosen targetScope.',
   'desktop.migrate.replaceConfirmWarning':
     'Danger: Replace mode will delete all existing memories and episodes in targetScope ({scope}) before importing. Continue?',
   'desktop.migrate.confirmExecute': 'Confirm wipe & migrate',

@@ -29,14 +29,21 @@ import {
 import {
   PROTOCOL_VERSION,
   baselineIdOf,
-  composeMemoryIndex,
+  composeStaticMemoryIndex,
+  composeWorkspaceMemoryIndex,
   renderBaseline,
   renderReset,
+  type MemoryIndexSnapshot,
   type MemoryIndexSourceService,
 } from '../core/indexing.ts'
 import { OperationError } from '../core/operations.ts'
-import type { SyncableMemoryDomain } from '../core/storage-contract.ts'
-import { normalizeWorkspaceKey } from '../core/workspace.ts'
+import { isGlobalMemoryType, type SyncableMemoryDomain } from '../core/storage-contract.ts'
+import {
+  botScopeKey,
+  normalizeBotKey,
+  normalizeWorkspaceKey,
+  type BotIdentity,
+} from '../core/workspace.ts'
 import {
   DreamId,
   MEMORY_INDEX_SOURCE_KIND,
@@ -90,22 +97,34 @@ async function openHermesDomain(paths: HermesDataPaths): Promise<SyncableMemoryD
   })
 }
 
+function botIdentityOf(paths: HermesDataPaths): BotIdentity {
+  return {
+    key: normalizeBotKey(paths.profileName),
+    name: paths.profileName,
+  }
+}
+
 function buildReadOnlyIndexService(
   domain: SyncableMemoryDomain,
   engine: MemoryEngine,
+  defaultBotKey: string | null,
 ): MemoryIndexSourceService {
   return {
-    activeInScope: (targetWorkspaceKey) => engine.activeInScope(targetWorkspaceKey),
+    activeInScope: (targetWorkspaceKey, targetBotKey) =>
+      engine.activeInScope(targetWorkspaceKey, targetBotKey ?? defaultBotKey),
     search: (request) => engine.search(request),
-    read: (id, targetWorkspaceKey) => {
+    read: (id, targetWorkspaceKey, targetBotKey) => {
       const record = domain.table('memories').get(MemoryId(id))
       if (record === undefined || record.status !== 'active') {
         throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
       }
+      const effectiveBotKey = targetBotKey !== undefined ? targetBotKey : defaultBotKey
       const visible =
         record.scope.kind === 'global'
-          ? record.type === 'preference'
-          : targetWorkspaceKey !== null && record.scope.key === targetWorkspaceKey
+          ? isGlobalMemoryType(record.type)
+          : record.scope.kind === 'bot'
+            ? effectiveBotKey !== null && record.scope.key === normalizeBotKey(effectiveBotKey)
+            : targetWorkspaceKey !== null && record.scope.key === targetWorkspaceKey
       if (!visible) {
         throw new OperationError(
           'MEMORY_FORBIDDEN_SCOPE',
@@ -133,7 +152,7 @@ async function readStaticRulesText(): Promise<string> {
   return ''
 }
 
-function makeBaselineSource(snapshot: ReturnType<typeof composeMemoryIndex>): MemoryIndexSource {
+function makeBaselineSource(snapshot: MemoryIndexSnapshot): MemoryIndexSource {
   return {
     kind: MEMORY_INDEX_SOURCE_KIND,
     form: 'memory-index',
@@ -156,6 +175,7 @@ async function handleRenderSystemPrompt(
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, unknown>> {
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
 
@@ -165,24 +185,22 @@ async function handleRenderSystemPrompt(
       enabled: false,
       rulesText: '',
       indexText: '',
-      workspaceKey: null,
+      botKey: bot.key,
     }
   }
 
   const rulesText = await readStaticRulesText()
-  const { workspaceRoot, workspaceKey } = resolveEffectiveWorkspace(payload.cwd, paths)
-  const scopeKey = workspaceKey ?? ''
   const queryText = nonEmptyString(payload.queryText) ?? ''
   const sessionKey = resolveSessionKey(payload)
   const now = new Date()
 
   const domain = await openHermesDomain(paths)
   try {
-    const engine = new MemoryEngine({ domain, config, now: () => now })
-    const service = buildReadOnlyIndexService(domain, engine)
-    const snapshot = composeMemoryIndex({
+    const engine = new MemoryEngine({ domain, config, bot, now: () => now })
+    const service = buildReadOnlyIndexService(domain, engine, bot.key)
+    const snapshot = composeStaticMemoryIndex({
       service,
-      workspaceKey,
+      botKey: bot.key,
       queryText,
       indexMaxBytes: config.indexMaxBytes,
       now: () => now,
@@ -193,13 +211,20 @@ async function handleRenderSystemPrompt(
       const existing = await sessionStore.read(sessionKey)
       await sessionStore.write({
         conversationId: sessionKey,
-        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
-        scopeKey,
-        indexSources: [makeBaselineSource(snapshot)],
+        ...(existing?.workspaceRoot === undefined ? {} : { workspaceRoot: existing.workspaceRoot }),
+        ...(existing?.scopeKey === undefined ? {} : { scopeKey: existing.scopeKey }),
+        indexSources: existing?.indexSources ?? [],
+        staticIndexSources: [makeBaselineSource(snapshot)],
         captureTurn: existing?.captureTurn ?? 0,
         ...(existing?.previousAssistantText === undefined
           ? {}
           : { previousAssistantText: existing.previousAssistantText }),
+        ...(existing?.pendingAutoDreamCheck === undefined
+          ? {}
+          : { pendingAutoDreamCheck: existing.pendingAutoDreamCheck }),
+        ...(existing?.lastAutoDreamPromptAt === undefined
+          ? {}
+          : { lastAutoDreamPromptAt: existing.lastAutoDreamPromptAt }),
         updatedAt: now.toISOString(),
       })
     }
@@ -212,7 +237,7 @@ async function handleRenderSystemPrompt(
       enabled: true,
       rulesText,
       indexText,
-      workspaceKey,
+      botKey: bot.key,
     }
   } finally {
     await domain.close()
@@ -224,6 +249,7 @@ async function handlePreLlm(
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, unknown>> {
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
 
@@ -237,38 +263,52 @@ async function handlePreLlm(
   }
 
   const isFirstTurn = payload.isFirstTurn === true
-  if (!isFirstTurn && config.refreshIndexOnChange !== true) {
-    return { ok: true }
-  }
-
   const sessionKey = resolveSessionKey(payload)
   const now = new Date()
 
   const sessionStore = new AgySessionStateStore(paths.sessionsDir)
   const existingState = sessionKey !== undefined ? await sessionStore.read(sessionKey) : undefined
-  const directWorkspace = resolveEffectiveWorkspace(payload.cwd, paths)
-  const { workspaceRoot, workspaceKey } =
-    directWorkspace.workspaceRoot !== undefined
-      ? directWorkspace
-      : resolveEffectiveWorkspace(existingState?.workspaceRoot, paths)
-  const scopeKey = workspaceKey ?? ''
+  const { workspaceRoot, workspaceKey } = resolveEffectiveWorkspace(payload.cwd, paths)
+  const prevWorkspaceKey =
+    existingState?.workspaceRoot !== undefined
+      ? resolveEffectiveWorkspace(existingState.workspaceRoot, paths).workspaceKey
+      : null
+  const workspaceChanged = prevWorkspaceKey !== workspaceKey
+
+  // Unconditionally run on first turn, workspace switch/exit, or refreshIndexOnChange=true.
+  if (!isFirstTurn && !workspaceChanged && config.refreshIndexOnChange !== true) {
+    return { ok: true, workspaceKey }
+  }
+
+  const scopeKey = workspaceKey === null ? 'workspace:' : `workspace:${workspaceKey}`
   const expectedBaselineId = baselineIdOf(scopeKey, config.indexMaxBytes)
   const folded =
     existingState !== undefined
       ? foldIndexSources(existingState.indexSources, scopeKey, expectedBaselineId)
       : undefined
 
-  // Fast skip when baseline is already recorded and refresh is disabled
-  if (folded !== undefined && config.refreshIndexOnChange !== true) {
-    return { ok: true }
+  // null -> null with no prior workspace entries: no output
+  if (workspaceKey === null && prevWorkspaceKey === null) {
+    const prevVisible =
+      existingState !== undefined
+        ? foldRawIndexSources(existingState.indexSources.map((source) => ({ source })))
+        : undefined
+    if (prevVisible === undefined || prevVisible.entries.size === 0) {
+      return { ok: true, workspaceKey: null }
+    }
+  }
+
+  // Fast skip when baseline is already recorded for same workspace and refresh is disabled
+  if (!workspaceChanged && folded !== undefined && config.refreshIndexOnChange !== true) {
+    return { ok: true, workspaceKey }
   }
 
   const domain = await openHermesDomain(paths)
   try {
-    const engine = new MemoryEngine({ domain, config, now: () => now })
-    const service = buildReadOnlyIndexService(domain, engine)
+    const engine = new MemoryEngine({ domain, config, bot, now: () => now })
+    const service = buildReadOnlyIndexService(domain, engine, bot.key)
     const queryText = nonEmptyString(payload.userMessage) ?? ''
-    const snapshot = composeMemoryIndex({
+    const snapshot = composeWorkspaceMemoryIndex({
       service,
       workspaceKey,
       queryText,
@@ -276,38 +316,75 @@ async function handlePreLlm(
       now: () => now,
     })
 
-    const saveSources = async (indexSources: MemoryIndexSource[]): Promise<void> => {
+    const saveSources = async (
+      indexSources: MemoryIndexSource[],
+      nextWorkspaceRoot: string | undefined,
+    ): Promise<void> => {
       if (sessionKey === undefined) return
       await sessionStore.write({
         conversationId: sessionKey,
-        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+        ...(nextWorkspaceRoot === undefined ? {} : { workspaceRoot: nextWorkspaceRoot }),
         scopeKey,
         indexSources,
+        ...(existingState?.staticIndexSources === undefined
+          ? {}
+          : { staticIndexSources: existingState.staticIndexSources }),
         captureTurn: existingState?.captureTurn ?? 0,
         ...(existingState?.previousAssistantText === undefined
           ? {}
           : { previousAssistantText: existingState.previousAssistantText }),
+        ...(existingState?.pendingAutoDreamCheck === undefined
+          ? {}
+          : { pendingAutoDreamCheck: existingState.pendingAutoDreamCheck }),
+        ...(existingState?.lastAutoDreamPromptAt === undefined
+          ? {}
+          : { lastAutoDreamPromptAt: existingState.lastAutoDreamPromptAt }),
         updatedAt: now.toISOString(),
       })
     }
 
-    // Case 1: First baseline injection (e.g. if system prompt section did not run)
-    if (existingState === undefined || existingState.indexSources.length === 0) {
-      await saveSources([makeBaselineSource(snapshot)])
+    const prevVisible =
+      existingState !== undefined
+        ? foldRawIndexSources(existingState.indexSources.map((source) => ({ source })))
+        : undefined
+
+    // Case 1: Leaving a workspace (A -> null)
+    if (workspaceKey === null) {
+      const invalidations =
+        prevVisible !== undefined ? resetInvalidations(prevVisible, snapshot) : []
+      await saveSources([], undefined)
+      if (invalidations.length === 0) {
+        return { ok: true, workspaceKey: null }
+      }
+      const rendered = renderReset(snapshot, config.indexMaxBytes, invalidations, {
+        exitedWorkspace: true,
+      })
+      return {
+        ok: true,
+        context: rendered,
+        workspaceKey: null,
+      }
+    }
+
+    // Case 2: First baseline injection into a workspace (null -> A)
+    if (
+      existingState === undefined ||
+      existingState.indexSources.length === 0 ||
+      (prevWorkspaceKey === null && (prevVisible === undefined || prevVisible.entries.size === 0))
+    ) {
+      await saveSources([makeBaselineSource(snapshot)], workspaceRoot)
       if (snapshot.entries.length === 0) {
-        return { ok: true }
+        return { ok: true, workspaceKey }
       }
       return {
         ok: true,
         context: renderBaseline(snapshot, config.indexMaxBytes),
+        workspaceKey,
       }
     }
 
-    // Case 2: Scope or baseline identity changed -> full reset
-    if (folded === undefined) {
-      const prevVisible = foldRawIndexSources(
-        existingState.indexSources.map((source) => ({ source })),
-      )
+    // Case 3: Scope or baseline identity changed (A -> B or budget/rules reset) -> full reset
+    if (workspaceChanged || folded === undefined) {
       const invalidations =
         prevVisible !== undefined ? resetInvalidations(prevVisible, snapshot) : []
       const rendered = renderReset(snapshot, config.indexMaxBytes, invalidations)
@@ -328,14 +405,18 @@ async function handlePreLlm(
         refreshBytes: Buffer.byteLength(rendered, 'utf8'),
         refreshedAt: now.toISOString(),
       }
-      await saveSources([resetSource])
+      await saveSources([resetSource], workspaceRoot)
+      if (invalidations.length === 0 && snapshot.entries.length === 0) {
+        return { ok: true, workspaceKey }
+      }
       return {
         ok: true,
         context: rendered,
+        workspaceKey,
       }
     }
 
-    // Case 3: Incremental delta / reset refresh when refreshIndexOnChange is enabled
+    // Case 4: Incremental delta / reset refresh when refreshIndexOnChange is enabled
     const planned = planIndexRefresh({
       visible: folded,
       target: snapshot,
@@ -352,15 +433,16 @@ async function handlePreLlm(
       planned.renderedText.length === 0 ||
       planned.source === undefined
     ) {
-      return { ok: true }
+      return { ok: true, workspaceKey }
     }
 
     const nextSources =
       planned.mode === 'reset' ? [planned.source] : [...existingState.indexSources, planned.source]
-    await saveSources(nextSources)
+    await saveSources(nextSources, workspaceRoot)
     return {
       ok: true,
       context: planned.renderedText,
+      workspaceKey,
     }
   } finally {
     await domain.close()
@@ -377,9 +459,11 @@ function resolveCliExportScope(
   rawScope: unknown,
   rawWorkspaceRoot: unknown,
   workspaceKey: string | null,
+  bot: BotIdentity,
 ): ExportScope {
   if (rawScope === 'all') return 'all'
   if (rawScope === 'global') return 'global'
+  if (rawScope === 'bot') return { botKey: bot.key }
   if (typeof rawWorkspaceRoot === 'string' && rawWorkspaceRoot.trim().length > 0) {
     const key = normalizeWorkspaceKey(path.resolve(rawWorkspaceRoot.trim()))
     if (key.length > 0) return { workspaceKey: key }
@@ -388,7 +472,7 @@ function resolveCliExportScope(
     if (workspaceKey === null) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
-        'workspace scope requested but no effective workspace is bound; bind one with /memloom workspace <path> or specify global/all',
+        'workspace scope requested but no effective workspace is bound; bind one with /memloom workspace <path> or specify global/bot/all',
       )
     }
     return { workspaceKey }
@@ -425,13 +509,14 @@ async function handleCliCmd(
   const args: Record<string, unknown> = isPlainObject(payload.args) ? payload.args : {}
 
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
   const { workspaceRoot, workspaceKey } = resolveEffectiveWorkspace(payload.cwd, paths)
 
   const domain = await openHermesDomain(paths)
   try {
-    const engine = new MemoryEngine({ domain, config })
+    const engine = new MemoryEngine({ domain, config, bot })
     await domain.withWriteLock(async () => {
       await engine.recover()
     })
@@ -441,6 +526,7 @@ async function handleCliCmd(
         return {
           ok: true,
           profileName: paths.profileName,
+          botKey: bot.key,
           profileDataDir: paths.profileDataDir,
           globalStorePath: paths.globalStorePath,
           workspaceRoot: workspaceRoot ?? null,
@@ -537,7 +623,7 @@ async function handleCliCmd(
         if (confirmText === undefined) {
           throw new OperationError('MEMORY_INVALID_QUERY', 'purge requires confirmText')
         }
-        const scope = resolveCliExportScope(args.scope, args.workspaceRoot, workspaceKey)
+        const scope = resolveCliExportScope(args.scope, args.workspaceRoot, workspaceKey, bot)
         const result = await domain.withWriteLock(() =>
           engine.purgeAll({
             scope,
@@ -572,7 +658,7 @@ async function handleCliCmd(
         const mode = args.mode === 'replace' ? 'replace' : 'merge'
         const targetScope =
           mode === 'replace' || args.targetScope !== undefined || args.workspaceRoot !== undefined
-            ? resolveCliExportScope(args.targetScope, args.workspaceRoot, workspaceKey)
+            ? resolveCliExportScope(args.targetScope, args.workspaceRoot, workspaceKey, bot)
             : undefined
         const mapping =
           workspaceKey !== null && workspaceRoot !== undefined
@@ -582,6 +668,7 @@ async function handleCliCmd(
         const options: ImportOptions = {
           mode,
           ...(mapping === undefined ? {} : { mapping }),
+          defaultBot: bot,
           ...(targetScope === undefined ? {} : { targetScope }),
           ...(args.confirm === true ? { confirm: true } : {}),
         }
@@ -619,6 +706,48 @@ async function handleCliCmd(
           ok: true,
           updated: Object.keys(cleanPatch),
           config: applied,
+        }
+      }
+
+      case 'import-user-md': {
+        const rawInputPath = nonEmptyString(args.inputPath)
+        const sourcePath =
+          rawInputPath !== undefined
+            ? path.resolve(rawInputPath)
+            : path.join(paths.hermesHome, 'memories', 'USER.md')
+        let rawContent: string
+        try {
+          rawContent = (await readFileWithRetry(sourcePath)).toString('utf8')
+        } catch (err) {
+          throw new OperationError(
+            'MEMORY_INVALID_CONTENT',
+            `failed to read USER.md at ${sourcePath}: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+        const trimmed = rawContent.trim()
+        if (trimmed.length === 0) {
+          throw new OperationError('MEMORY_INVALID_CONTENT', `USER.md at ${sourcePath} is empty`)
+        }
+        const writeResult = await domain.withWriteLock(() =>
+          engine.write(
+            {
+              type: 'profile',
+              scope: 'global',
+              title: 'User Profile (USER.md)',
+              body: trimmed,
+              tags: ['user-md', 'profile'],
+              importance: 0.9,
+            },
+            null,
+          ),
+        )
+        return {
+          ok: true,
+          sourcePath,
+          imported: writeResult.duplicate ? 0 : 1,
+          duplicate: writeResult.duplicate ?? false,
+          id: writeResult.record.id,
+          redactions: writeResult.redactions,
         }
       }
 
@@ -686,8 +815,9 @@ async function handleCaptureTurn(
   const toolEvents = parseToolEvents(payload.toolEvents)
 
   const domain = await openHermesDomain(paths)
+  const bot = botIdentityOf(paths)
   try {
-    const engine = new MemoryEngine({ domain, config })
+    const engine = new MemoryEngine({ domain, config, bot })
     await domain.withWriteLock(async () => {
       await engine.recover()
     })
@@ -710,6 +840,7 @@ async function handleCaptureTurn(
         engine,
         sessionStore,
         config,
+        bot,
         hermesHome: paths.hermesHome,
         hermesRoot: paths.hermesRoot,
       },
@@ -731,18 +862,35 @@ async function handleDreamCheck(
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, unknown>> {
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
   const force = payload.force === true
+  const requestedScope = nonEmptyString(payload.scope)
 
   const { workspaceRoot, workspaceKey } = resolveEffectiveWorkspace(
     payload.cwd ?? payload.workspaceRoot,
     paths,
   )
-  const scope: MemoryScope | null =
-    workspaceKey !== null && workspaceRoot !== undefined
-      ? { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
-      : null
+  let scope: MemoryScope | null
+  if (requestedScope === 'bot') {
+    scope =
+      bot.name !== undefined
+        ? { kind: 'bot', key: bot.key, name: bot.name }
+        : { kind: 'bot', key: bot.key }
+  } else if (requestedScope === 'workspace') {
+    scope =
+      workspaceKey !== null && workspaceRoot !== undefined
+        ? { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
+        : null
+  } else if (workspaceKey !== null && workspaceRoot !== undefined) {
+    scope = { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
+  } else {
+    scope =
+      bot.name !== undefined
+        ? { kind: 'bot', key: bot.key, name: bot.name }
+        : { kind: 'bot', key: bot.key }
+  }
 
   const dreamConfig = {
     autoDream: config.autoDream,
@@ -778,7 +926,7 @@ async function handleDreamCheck(
     }
   }
 
-  if (scope === null || scope.kind !== 'workspace') {
+  if (scope === null) {
     return {
       ok: true,
       shouldRun: false,
@@ -789,12 +937,14 @@ async function handleDreamCheck(
     }
   }
 
+  const targetScopeKey = scope.kind === 'bot' ? botScopeKey(scope.key) : scope.key
+
   const domain = await openHermesDomain(paths)
   try {
     let pendingEpisodesCount = 0
     for (const [, ep] of domain.table('episodes').entries()) {
       if (
-        ep.workspaceKey === scope.key &&
+        ep.workspaceKey === targetScopeKey &&
         (ep.status === 'new' || ep.status === 'failed-retryable')
       ) {
         pendingEpisodesCount += 1
@@ -823,11 +973,11 @@ async function handleDreamCheck(
       }
     }
 
-    // Check cooldown against the latest dream run in this workspace
+    // Check cooldown against the latest dream run in this scope
     const nowMs = Date.now()
     let latestRunMs: number | undefined
     for (const [, run] of domain.table('dreams').entries()) {
-      if (run.scopeKey !== scope.key) continue
+      if (run.scopeKey !== targetScopeKey) continue
       const ts = Date.parse(run.finishedAt ?? run.startedAt)
       if (!Number.isNaN(ts) && (latestRunMs === undefined || ts > latestRunMs)) {
         latestRunMs = ts
@@ -868,18 +1018,42 @@ async function handleDreamPrepare(
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, unknown>> {
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
+  const requestedScope = nonEmptyString(payload.scope)
 
   const { workspaceRoot, workspaceKey } = resolveEffectiveWorkspace(
     payload.workspaceRoot ?? payload.cwd,
     paths,
   )
-  if (workspaceKey === null || workspaceRoot === undefined) {
-    throw new OperationError(
-      'MEMORY_FORBIDDEN_SCOPE',
-      'dream-prepare requires a valid workspaceRoot outside HERMES_HOME',
-    )
+
+  let scope: MemoryScope
+  let allowedScopes: readonly ('global' | 'bot' | 'workspace')[]
+  if (requestedScope === 'bot') {
+    scope =
+      bot.name !== undefined
+        ? { kind: 'bot', key: bot.key, name: bot.name }
+        : { kind: 'bot', key: bot.key }
+    allowedScopes = ['global', 'bot']
+  } else if (requestedScope === 'workspace') {
+    if (workspaceKey === null || workspaceRoot === undefined) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'dream-prepare requires a valid workspaceRoot outside HERMES_HOME',
+      )
+    }
+    scope = { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
+    allowedScopes = ['global', 'bot', 'workspace']
+  } else if (workspaceKey !== null && workspaceRoot !== undefined) {
+    scope = { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
+    allowedScopes = ['global', 'bot', 'workspace']
+  } else {
+    scope =
+      bot.name !== undefined
+        ? { kind: 'bot', key: bot.key, name: bot.name }
+        : { kind: 'bot', key: bot.key }
+    allowedScopes = ['global', 'bot']
   }
 
   const trigger = payload.trigger === 'auto' ? 'auto' : 'manual'
@@ -891,11 +1065,12 @@ async function handleDreamPrepare(
 
   const domain = await openHermesDomain(paths)
   try {
-    const engine = new MemoryEngine({ domain, config })
+    const engine = new MemoryEngine({ domain, config, bot })
     const prepared = await domain.withWriteLock(async () => {
       await engine.recover()
       return await engine.prepareDream({
-        scope: { kind: 'workspace', key: workspaceKey, root: workspaceRoot },
+        scope,
+        allowedScopes,
         trigger,
         provider: 'hermes',
         ...(maxEpisodes === undefined ? {} : { maxEpisodes }),
@@ -924,12 +1099,13 @@ async function handleDreamCommit(
   }
 
   const paths = resolveHermesDataPaths(env)
+  const bot = botIdentityOf(paths)
   const configStore = new AgyConfigStore(paths.configPath)
   const config = await configStore.load()
 
   const domain = await openHermesDomain(paths)
   try {
-    const engine = new MemoryEngine({ domain, config })
+    const engine = new MemoryEngine({ domain, config, bot })
     const committed = await domain.withWriteLock(async () => {
       await engine.recover()
       return await engine.commitDream({

@@ -156,7 +156,11 @@ export function MemoryList(props: MemoryListProps): React.ReactElement {
               h(
                 Tag,
                 null,
-                record.scope.kind === 'global' ? t('scope.global') : t('scope.workspace'),
+                record.scope.kind === 'global'
+                  ? t('scope.global')
+                  : record.scope.kind === 'bot'
+                    ? `${t('scope.bot')}: ${record.scope.name ?? record.scope.key}`
+                    : t('scope.workspace'),
               ),
               record.status !== 'active'
                 ? h(

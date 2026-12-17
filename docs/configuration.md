@@ -1,8 +1,8 @@
 # 配置参考
 
-memloom 的全部可调项默认定义在共享内核 `src/core/config.ts` 中，并由 DSH 侧 `src/host/config.ts` 的 `Config` schema 镜像校验、`resolveMemoryConfig()` 解析：用户显式提供的值优先，未提供的字段使用下列默认值；未知字段会被拒绝。本文与代码逐项对齐（0.3.0 开发版本）。
+memloom 的配置项及其默认值定义在共享内核 `src/core/config.ts` 中，并由 DSH 侧 `src/host/config.ts` 的 `Config` schema 镜像校验、`resolveMemoryConfig()` 解析：用户显式提供的值优先，未提供的字段使用下列默认值；未知字段会被拒绝。此表以当前开发分支的源码为准。
 
-在 DSH 中可通过插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入（普通字段保存后插件会重启）；在 AGY 中通过 `${PLUGIN_DATA}/config.json` 或 Memloom Desktop「宿主配置」页编辑 24 项 AGY 适用配置；在 Hermes 中通过 `${profileDataDir}/config.json`、`hermes memloom config`、`/memloom config` 或 MCP `memory_config` 调整 30 项 Hermes 适用配置。
+在 DSH 中可通过插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入（普通字段保存后插件会重启）；在 AGY 中通过 `${PLUGIN_DATA}/config.json` 或 Memloom Desktop「宿主配置」页编辑 24 项 AGY 适用配置；在 Hermes 中通过 `${profileDataDir}/config.json`、`/memloom config` 或 MCP `memory_config` 调整 30 项 Hermes 适用配置。`hermes memloom config set` 仅提供自动整理、模型模式、提供商、模型和思考强度选项。
 
 ## 默认值表
 
@@ -12,7 +12,7 @@ memloom 的全部可调项默认定义在共享内核 `src/core/config.ts` 中�
 | `indexMaxBytes` | `4096` | 新会话记忆索引的字节预算，范围 1024–32768。 |
 | `autoCaptureEpisodes` | `true` | 自动捕获 episode（不直接生成可检索知识）。 |
 | `autoDream` | `false` | 是否自动调用模型整理；默认关闭，手动运行不受影响。 |
-| `autoAcceptProposals` | `false` | 是否自动接受 dream / organize 生成的提案；默认关闭，自动生效条目保留 `ownership='derived'` 且可按运行批次撤销。 |
+| `autoAcceptProposals` | `false` | DSH 对 Dream 和 Organize、AGY 与 Hermes 对 Dream 尝试自动接受。成功后仍为 `derived`，AGY 与 Hermes 的 Organize 仍需人工审阅。 |
 | `dreamIdleDelayMs` | `30000` | 自动 dream 的 turn/end 防抖延迟（毫秒，设置页按秒编辑）。 |
 | `autoDreamMinIntervalMs` | `300000` | 每个工作区自动 dream 的最小间隔（毫秒，设置页按秒编辑）。 |
 | `dreamModelMode` | `follow-session` | dream 模型选择：`follow-session` 或 `fixed`。 |
@@ -23,7 +23,7 @@ memloom 的全部可调项默认定义在共享内核 `src/core/config.ts` 中�
 | `dreamMaxEpisodes` | `40` | 单次 dream 最多处理的 episode 数。 |
 | `dreamMaxSessionsPerRun` | `10` | 冷会话回填单次最多处理的会话数。 |
 | `dreamMaxTokens` | `4096` | 单次 dream 输出的 token 上限。 |
-| `dreamLookbackDays` | `7` | 冷会话回填的回看天数。 |
+| `dreamLookbackDays` | `7` | DSH 冷会话回填的回看天数，也是共享引擎准备 Dream 时未传 `since` 的默认回看窗口。 |
 | `requestDedupeTtlMs` | `86400000` | 请求级去重 TTL（毫秒，约 24 小时）。 |
 | `dreamProcessingTimeoutMs` | `600000` | 处理中 episode 的崩溃遗留超时（毫秒，10 分钟）。 |
 | `refreshIndexOnChange` | `false` | 会话中记忆变化时是否增量刷新索引；默认关闭。 |
@@ -39,17 +39,23 @@ memloom 的全部可调项默认定义在共享内核 `src/core/config.ts` 中�
 | `maxQueuedEpisodes` | `5000` | `new` / `failed-retryable` episode 的硬上限；达到后新捕获被丢弃并输出限流告警。 |
 | `maxAuditRecords` | `20000` | 审计记录上限；只裁剪 30 天以前的 `applied` 记录，保留最近的 undo 窗口。 |
 | `maxOperationRecords` | `10000` | 已完成 operation 记录上限；未完成操作永不清理。 |
-| `archivePurgePolicy` | `manual` | 归档物理删除策略：`manual` / `after-export` / `age`。`after-export` 在一次成功导出后清理由该次导出覆盖的 scope 内归档记录（pinned 除外）。 |
+| `archivePurgePolicy` | `manual` | 归档物理删除策略：`manual` / `after-export` / `age`。DSH 设置页使用 `after-export` 时，在生成导出内容后、返回给客户端前清理由该次导出覆盖的 scope 内归档记录（pinned 除外）。AGY、Hermes 和 Desktop 的引擎导出只读。 |
 | `archiveRetentionDays` | `365` | `age` 策略下归档保留天数。 |
-| `rebuildLookbackDays` | `90` | `rebuild` 重置派生数据后重放冷会话的回看天数（`since` 可覆盖）。 |
+| `rebuildLookbackDays` | `90` | DSH `rebuild` 重置派生数据后重放冷会话的回看天数（`since` 可覆盖）。 |
 | `injectForSubagents` | `false` | 是否向子代理注入固定记忆索引。 |
 | `redactSecrets` | `true` | 显式写入、dream 输出与导入在持久化前执行秘密脱敏；捕获与 worklog 文本始终脱敏。 |
 | `searchLimit` | `20` | 默认搜索结果上限。 |
 
+## 各宿主的可编辑范围
+
+AGY 的 24 项为 `enabled`、`indexMaxBytes`、`autoCaptureEpisodes`、`autoDream`、`autoAcceptProposals`、`dreamIdleDelayMs`、`autoDreamMinIntervalMs`、`dreamSubagentModel`、`dreamMaxEpisodes`、`dreamLookbackDays`、`dreamProcessingTimeoutMs`、`refreshIndexOnChange`、`refreshMinIntervalMs`、`refreshMaxBytes`、`refreshResetBytes`、`worklogCapture`、`worklogRetentionDays`、`episodeRetentionDays`、`archivePurgePolicy`、`archiveRetentionDays`、`rebuildLookbackDays`、`injectForSubagents`、`redactSecrets`、`searchLimit`。
+
+Hermes 另可编辑 `dreamModelMode`、`dreamProvider`、`dreamModel`、`dreamReasoningEffort`、`dreamMaxTokens` 与 `dreamMaxSessionsPerRun`。可编辑字段不代表各宿主的调度机制相同。DSH 执行冷会话回填，AGY 由主代理派生子代理，Hermes 后台任务使用 `auxiliary.memloom_dream`。
+
 ## 关键默认值
 
 - `autoDream` 默认 `false`：默认不自动调用模型整理。
-- `refreshIndexOnChange` 默认 `false`：新会话只注入一次索引。
+- `refreshIndexOnChange` 默认 `false`，关闭普通增量刷新。Hermes 切换或离开工作区仍会作废旧工作区索引。
 - `autoCaptureEpisodes` 默认 `true`：自动捕获 episode，但普通片段不直接成为可检索知识。
 - `indexMaxBytes` 默认 `4096`：控制首次记忆索引的大小。
 

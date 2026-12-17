@@ -77,7 +77,7 @@ import {
   type SearchRequest,
   type SearchResult,
 } from './search.ts'
-import type { MemoryDomainHandle } from './storage-contract.ts'
+import { isGlobalMemoryType, type MemoryDomainHandle } from './storage-contract.ts'
 import {
   MAX_MEMORY_BODY_BYTES,
   MAX_MEMORY_SUPERSEDES,
@@ -92,19 +92,50 @@ import {
   type MemoryPatch,
   type StoreCounts,
 } from './store.ts'
-import { normalizeWorkspaceKey, type WorkspaceIdentity } from './workspace.ts'
+import {
+  botScopeKey,
+  normalizeBotKey,
+  normalizeWorkspaceKey,
+  parseBotScopeKey,
+  type BotIdentity,
+  type WorkspaceIdentity,
+} from './workspace.ts'
 
 const STRONG_SECRET_WRITE_MESSAGE =
   'memory content looks like a secret (private key, API key or token); record where it is configured instead'
 
-const MEMORY_TYPES: ReadonlySet<MemoryType> = new Set(['lesson', 'worklog', 'wiki', 'preference'])
+const MEMORY_TYPES: ReadonlySet<MemoryType> = new Set([
+  'lesson',
+  'worklog',
+  'wiki',
+  'preference',
+  'profile',
+])
 
-const buildDreamOutputSchema = (allowWorklog: boolean): Record<string, unknown> =>
-  z.toJSONSchema(
+export const buildDreamOutputSchema = (
+  allowWorklog: boolean,
+  allowedScopes?: readonly ('global' | 'bot' | 'workspace')[],
+): Record<string, unknown> => {
+  const typeEnum = allowWorklog
+    ? (['lesson', 'wiki', 'preference', 'profile', 'worklog'] as const)
+    : (['lesson', 'wiki', 'preference', 'profile'] as const)
+  const scopeSchema =
+    allowedScopes !== undefined && allowedScopes.length > 0
+      ? z
+          .enum(
+            allowedScopes as [
+              'global' | 'bot' | 'workspace',
+              ...('global' | 'bot' | 'workspace')[],
+            ],
+          )
+          .optional()
+      : z.enum(['global', 'bot', 'workspace']).optional()
+  return z.toJSONSchema(
     z.object({
       memories: z.array(
         z.object({
-          type: allowWorklog ? memoryTypeSchema : z.enum(['lesson', 'wiki', 'preference']),
+          type: z.enum(typeEnum),
+          scope: scopeSchema,
           title: z.string().min(1),
           body: z.string().min(1),
           confidence: z.number().min(0).max(1),
@@ -116,6 +147,7 @@ const buildDreamOutputSchema = (allowWorklog: boolean): Record<string, unknown> 
       ),
     }),
   ) as Record<string, unknown>
+}
 
 const ORGANIZE_OUTPUT_SCHEMA = z.toJSONSchema(
   z.object({
@@ -138,10 +170,13 @@ export interface MemoryEngineOptions {
   config?: Partial<MemoryConfig> | null
   now?: () => Date
   logger?: { warn?: (message: string) => void }
+  /** Authoritative bot identity injected by multi-bot hosts (e.g. Hermes). */
+  bot?: BotIdentity | null
 }
 
 export interface RawDreamProposalInput {
   type: MemoryType
+  scope?: 'global' | 'bot' | 'workspace'
   title: string
   body: string
   confidence: number
@@ -178,6 +213,7 @@ export interface CommitDreamResult {
 
 export interface PrepareDreamInput {
   scope: MemoryScope
+  allowedScopes?: readonly ('global' | 'bot' | 'workspace')[]
   maxEpisodes?: number
   since?: string
   trigger?: Exclude<DreamTrigger, 'organize'>
@@ -196,7 +232,7 @@ export interface MemoryWriteInput {
   type: MemoryType
   title: string
   body: string
-  scope?: 'workspace' | 'global'
+  scope?: 'workspace' | 'bot' | 'global'
   tags?: string[]
   importance?: number
   expectedContentRevision?: number
@@ -253,6 +289,7 @@ export interface MemoryOverviewResult {
 export interface WorkspaceSummary {
   key: string
   root: string
+  scopeKind?: 'workspace' | 'bot'
   memoryCount: number
   updatedAt: string
 }
@@ -262,9 +299,11 @@ export interface ManageCreateInput {
   type: MemoryType
   title: string
   body: string
-  scope?: 'workspace' | 'global'
+  scope?: 'workspace' | 'bot' | 'global'
   workspaceKey?: string
   workspaceRoot?: string
+  botKey?: string
+  botName?: string
   tags?: string[]
   importance?: number
   confidence?: number
@@ -284,9 +323,11 @@ export interface ManageUpdateInput {
   confidence?: number
   pinned?: boolean
   status?: 'active' | 'archived'
-  scope?: 'workspace' | 'global'
+  scope?: 'workspace' | 'bot' | 'global'
   workspaceKey?: string
   workspaceRoot?: string
+  botKey?: string
+  botName?: string
 }
 
 /** Request accepted by {@link MemoryEngine.manageDelete}. */
@@ -297,33 +338,87 @@ export interface ManageDeleteInput {
   actor?: 'user' | 'model'
 }
 
-function isRecordVisible(record: MemoryRecord, workspaceKey: string | null): boolean {
+function normalizeBotIdentity(bot: BotIdentity | null | undefined): BotIdentity | null {
+  if (bot === null || bot === undefined) return null
+  const key = normalizeBotKey(bot.key)
+  if (key === '') return null
+  const name = bot.name?.trim()
+  return name !== undefined && name !== '' ? { key, name } : { key }
+}
+
+function isRecordVisible(
+  record: MemoryRecord,
+  workspaceKey: string | null,
+  botKey: string | null = null,
+): boolean {
   if (record.scope.kind === 'global') return true
+  if (record.scope.kind === 'bot') {
+    if (workspaceKey !== null) {
+      const parsedBot = parseBotScopeKey(workspaceKey)
+      if (parsedBot !== null) return record.scope.key === parsedBot
+    }
+    return botKey !== null && record.scope.key === botKey
+  }
   if (workspaceKey === null) return false
   return record.scope.key === workspaceKey
 }
 
 function sameScope(left: MemoryScope, right: MemoryScope): boolean {
-  if (left.kind === 'global' || right.kind === 'global') return left.kind === right.kind
-  return left.key === right.key
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'global') return true
+  return left.key === (right as Exclude<MemoryScope, { kind: 'global' }>).key
 }
 
 function sameExactScope(left: MemoryScope, right: MemoryScope): boolean {
-  if (left.kind === 'global' || right.kind === 'global') return left.kind === right.kind
-  return left.key === right.key && left.root === right.root
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'global') return true
+  if (left.kind === 'bot') {
+    return left.key === (right as Extract<MemoryScope, { kind: 'bot' }>).key
+  }
+  const r = right as Extract<MemoryScope, { kind: 'workspace' }>
+  return left.key === r.key && left.root === r.root
 }
 
 function resolveWriteScope(
   type: MemoryType,
-  requested: 'workspace' | 'global' | undefined,
+  requested: 'workspace' | 'bot' | 'global' | undefined,
   workspace: WorkspaceIdentity | null,
+  bot: BotIdentity | null = null,
 ): MemoryScope {
-  const desired = requested ?? (workspace === null ? 'global' : 'workspace')
-  if (desired === 'global') {
-    if (type !== 'preference') {
-      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+  if (type === 'profile') {
+    if (requested !== undefined && requested !== 'global') {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
     }
     return { kind: 'global' }
+  }
+  const desired: 'workspace' | 'bot' | 'global' =
+    requested ??
+    (bot !== null
+      ? type === 'preference' || workspace === null
+        ? 'bot'
+        : 'workspace'
+      : workspace === null
+        ? 'global'
+        : 'workspace')
+  if (desired === 'global') {
+    if (!isGlobalMemoryType(type)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'only profile and preference memories may be global',
+      )
+    }
+    return { kind: 'global' }
+  }
+  if (desired === 'bot') {
+    if (bot === null) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'bot memory requires an active bot context',
+      )
+    }
+    return bot.name === undefined
+      ? { kind: 'bot', key: bot.key }
+      : { kind: 'bot', key: bot.key, name: bot.name }
   }
   if (workspace === null) {
     throw new OperationError(
@@ -358,6 +453,7 @@ export class MemoryEngine {
   private readonly domain: MemoryDomainHandle
   private readonly now: () => Date
   private readonly logger: { warn?: (message: string) => void } | undefined
+  private readonly bot: BotIdentity | null
   private readonly runner: OperationRunner
   private readonly store: MemoryStore
   private readonly preparedScopes = new Map<string, MemoryScope>()
@@ -370,6 +466,7 @@ export class MemoryEngine {
     this.domain = options.domain
     this.now = options.now ?? (() => new Date())
     this.logger = options.logger
+    this.bot = normalizeBotIdentity(options.bot)
     this.resolvedConfig = resolveMemoryConfig(options.config)
     this.capacityPolicy = buildCapacityPolicy(this.resolvedConfig)
     this.searchIndex = new SearchIndex({ defaultLimit: this.resolvedConfig.searchLimit })
@@ -439,16 +536,42 @@ export class MemoryEngine {
 
   private resolveManageScope(input: {
     type: MemoryType
-    scope?: 'workspace' | 'global'
+    scope?: 'workspace' | 'bot' | 'global'
     workspaceKey?: string
     workspaceRoot?: string
+    botKey?: string
+    botName?: string
   }): MemoryScope {
-    const desired = input.scope ?? 'workspace'
-    if (desired === 'global') {
-      if (input.type !== 'preference') {
-        throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+    if (input.type === 'profile') {
+      if (input.scope !== undefined && input.scope !== 'global') {
+        throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
       }
       return { kind: 'global' }
+    }
+    const desired = input.scope ?? 'workspace'
+    if (desired === 'global') {
+      if (!isGlobalMemoryType(input.type)) {
+        throw new OperationError(
+          'MEMORY_FORBIDDEN_SCOPE',
+          'only profile and preference memories may be global',
+        )
+      }
+      return { kind: 'global' }
+    }
+    if (desired === 'bot') {
+      const rawKey = input.botKey ?? this.bot?.key ?? ''
+      const normalized = normalizeBotKey(rawKey)
+      if (normalized === '') {
+        throw new OperationError(
+          'MEMORY_FORBIDDEN_SCOPE',
+          'a bot memory requires a non-empty botKey',
+        )
+      }
+      const trimmedName = input.botName?.trim()
+      const name = trimmedName !== undefined && trimmedName !== '' ? trimmedName : undefined
+      return name === undefined
+        ? { kind: 'bot', key: normalized }
+        : { kind: 'bot', key: normalized, name }
     }
     const normalizedKey =
       input.workspaceKey === undefined ? '' : normalizeWorkspaceKey(input.workspaceKey)
@@ -553,6 +676,7 @@ export class MemoryEngine {
   search(request: SearchRequest): SearchResult {
     return this.searchIndex.search({
       ...request,
+      botKey: request.botKey !== undefined ? request.botKey : (this.bot?.key ?? null),
       now: request.now ?? this.now(),
     })
   }
@@ -569,26 +693,43 @@ export class MemoryEngine {
   browse(request: BrowseRequest): SearchResult {
     return this.searchIndex.browse({
       ...request,
+      botKey: request.botKey !== undefined ? request.botKey : (this.bot?.key ?? null),
       now: request.now ?? this.now(),
     })
   }
 
-  /** List every active record visible in one workspace (or global-only when null). */
-  activeInScope(workspaceKey: string | null): MemoryRecord[] {
+  /** List every active record visible in one workspace/bot scope. */
+  activeInScope(workspaceKey: string | null, botKey?: string | null): MemoryRecord[] {
+    const effectiveBotKey =
+      botKey !== undefined
+        ? botKey === null
+          ? null
+          : normalizeBotKey(botKey)
+        : (this.bot?.key ?? null)
     return this.store
       .activeRecords()
-      .filter((record) => isRecordVisible(record, workspaceKey))
-      .filter((record) => record.scope.kind !== 'global' || record.type === 'preference')
+      .filter((record) => isRecordVisible(record, workspaceKey, effectiveBotKey))
+      .filter((record) =>
+        record.scope.kind === 'global'
+          ? isGlobalMemoryType(record.type)
+          : record.type !== 'profile',
+      )
       .map((record) => structuredClone(record))
   }
 
   /** Read one visible memory in full. */
-  read(id: string, workspaceKey: string | null): MemoryRecord {
+  read(id: string, workspaceKey: string | null, botKey?: string | null): MemoryRecord {
+    const effectiveBotKey =
+      botKey !== undefined
+        ? botKey === null
+          ? null
+          : normalizeBotKey(botKey)
+        : (this.bot?.key ?? null)
     const record = this.store.get(MemoryId(id))
     if (record === undefined) {
       throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
     }
-    if (!isRecordVisible(record, workspaceKey)) {
+    if (!isRecordVisible(record, workspaceKey, effectiveBotKey)) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
         `memory '${id}' is not visible in the current scope`,
@@ -598,11 +739,12 @@ export class MemoryEngine {
   }
 
   /** Read one active, unexpired memory through the model-facing surface. */
-  readForModel(id: string, workspaceKey: string | null): MemoryRecord {
-    const record = this.read(id, workspaceKey)
+  readForModel(id: string, workspaceKey: string | null, botKey?: string | null): MemoryRecord {
+    const record = this.read(id, workspaceKey, botKey)
     if (
       record.status !== 'active' ||
-      (record.scope.kind === 'global' && record.type !== 'preference')
+      (record.scope.kind === 'global' && !isGlobalMemoryType(record.type)) ||
+      (record.scope.kind !== 'global' && record.type === 'profile')
     ) {
       throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
     }
@@ -635,8 +777,10 @@ export class MemoryEngine {
     input: MemoryWriteInput,
     workspace: WorkspaceIdentity | null,
     requestId?: string,
+    botOverride?: BotIdentity | null,
   ): Promise<MemoryWriteResult> {
     await this.ensureReady()
+    const effectiveBot = botOverride !== undefined ? normalizeBotIdentity(botOverride) : this.bot
     const normalizedTitle = normalizeEscapedNewlines(input.title)
     const normalizedBody = normalizeEscapedNewlines(input.body)
     if (
@@ -686,7 +830,7 @@ export class MemoryEngine {
       if (current === undefined) {
         throw new OperationError('MEMORY_NOT_FOUND', `memory '${input.id}' not found`)
       }
-      if (!isRecordVisible(current, workspace?.key ?? null)) {
+      if (!isRecordVisible(current, workspace?.key ?? null, effectiveBot?.key ?? null)) {
         throw new OperationError(
           'MEMORY_FORBIDDEN_SCOPE',
           `memory '${input.id}' is not visible in the current scope`,
@@ -707,7 +851,7 @@ export class MemoryEngine {
       const nextScope =
         input.scope === undefined
           ? undefined
-          : resolveWriteScope(input.type, input.scope, workspace)
+          : resolveWriteScope(input.type, input.scope, workspace, effectiveBot)
       if (nextScope !== undefined && !sameExactScope(nextScope, current.scope)) {
         throw new OperationError(
           'MEMORY_FORBIDDEN_SCOPE',
@@ -729,7 +873,7 @@ export class MemoryEngine {
       const next = await this.store.update(id, patch, requestId)
       return { record: next, redactions }
     }
-    const scope = resolveWriteScope(input.type, input.scope, workspace)
+    const scope = resolveWriteScope(input.type, input.scope, workspace, effectiveBot)
     const createInput: MemoryInput = {
       type: input.type,
       title,
@@ -766,13 +910,20 @@ export class MemoryEngine {
     workspaceKey: string | null,
     reason?: string,
     requestId?: string,
+    botKey?: string | null,
   ): Promise<MemoryRecord> {
     await this.ensureReady()
+    const effectiveBotKey =
+      botKey !== undefined
+        ? botKey === null
+          ? null
+          : normalizeBotKey(botKey)
+        : (this.bot?.key ?? null)
     const record = this.store.get(MemoryId(id))
     if (record === undefined) {
       throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
     }
-    if (!isRecordVisible(record, workspaceKey)) {
+    if (!isRecordVisible(record, workspaceKey, effectiveBotKey)) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
         `memory '${id}' is not visible in the current scope`,
@@ -796,6 +947,7 @@ export class MemoryEngine {
   list(request: ListRequest = {}): ListResult {
     return this.store.list({
       ...request,
+      ...(request.botKey === undefined && this.bot !== null ? { botKey: this.bot.key } : {}),
       ...(request.limit === undefined ? { limit: this.resolvedConfig.searchLimit } : {}),
     })
   }
@@ -814,11 +966,10 @@ export class MemoryEngine {
 
   /** Management overview counts, pending review count, latest dream and index footprint. */
   overview(workspaceKey: string | 'all' | null): MemoryOverviewResult {
-    const counts = this.store.scopedCounts(workspaceKey)
+    const counts = this.store.scopedCounts(workspaceKey, this.bot?.key ?? null)
     const visibleActive = this.store.activeRecords().filter((record) => {
       if (workspaceKey === 'all') return true
-      if (record.scope.kind === 'global') return true
-      return workspaceKey !== null && record.scope.key === workspaceKey
+      return isRecordVisible(record, workspaceKey, this.bot?.key ?? null)
     })
     const bytes = visibleActive.reduce(
       (total, record) => total + Buffer.byteLength(`${record.title}${record.body}`, 'utf8'),
@@ -893,6 +1044,8 @@ export class MemoryEngine {
             scope: input.scope,
             ...(input.workspaceKey === undefined ? {} : { workspaceKey: input.workspaceKey }),
             ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
+            ...(input.botKey === undefined ? {} : { botKey: input.botKey }),
+            ...(input.botName === undefined ? {} : { botName: input.botName }),
           })
     const tags = input.tags?.map((tag) => this.redactText(tag))
     return this.store.update(current.id, {
@@ -976,15 +1129,21 @@ export class MemoryEngine {
     )
   }
 
-  /** Aggregate unique normalized workspaces from stored memories and episodes. */
+  /** Aggregate unique normalized workspaces and bots from stored memories and episodes. */
   listWorkspaces(): WorkspaceSummary[] {
     const map = new Map<string, WorkspaceSummary>()
-    const upsert = (rawKey: string, root: string, countDelta: number, updatedAt: string): void => {
-      const key = normalizeWorkspaceKey(rawKey || root)
-      if (key === '') return
+    const upsert = (
+      rawKey: string,
+      root: string,
+      scopeKind: 'workspace' | 'bot',
+      countDelta: number,
+      updatedAt: string,
+    ): void => {
+      const key = scopeKind === 'bot' ? botScopeKey(rawKey) : normalizeWorkspaceKey(rawKey || root)
+      if (key === '' || key === 'bot:') return
       const existing = map.get(key)
       if (existing === undefined) {
-        map.set(key, { key, root: root || key, memoryCount: countDelta, updatedAt })
+        map.set(key, { key, root: root || key, scopeKind, memoryCount: countDelta, updatedAt })
         return
       }
       existing.memoryCount += countDelta
@@ -995,16 +1154,26 @@ export class MemoryEngine {
     }
 
     for (const [, record] of this.domain.table('memories').entries()) {
-      if (record.scope.kind !== 'workspace') continue
-      upsert(record.scope.key, record.scope.root, 1, record.updatedAt)
+      if (record.scope.kind === 'workspace') {
+        upsert(record.scope.key, record.scope.root, 'workspace', 1, record.updatedAt)
+      } else if (record.scope.kind === 'bot') {
+        upsert(record.scope.key, record.scope.name ?? record.scope.key, 'bot', 1, record.updatedAt)
+      }
     }
     for (const [, episode] of this.domain.table('episodes').entries()) {
-      upsert(
-        episode.workspaceKey,
-        episode.workspaceRoot,
-        0,
-        episode.processedAt ?? episode.createdAt,
-      )
+      const parsedBot = parseBotScopeKey(episode.workspaceKey)
+      if (episode.scopeKind === 'bot' || parsedBot !== null) {
+        const key = parsedBot ?? normalizeBotKey(episode.workspaceKey)
+        upsert(key, key, 'bot', 0, episode.processedAt ?? episode.createdAt)
+      } else {
+        upsert(
+          episode.workspaceKey,
+          episode.workspaceRoot,
+          'workspace',
+          0,
+          episode.processedAt ?? episode.createdAt,
+        )
+      }
     }
     return [...map.values()].sort(
       (left, right) =>
@@ -1037,14 +1206,15 @@ export class MemoryEngine {
           record.before ??
           (record.memoryId === undefined ? undefined : memories.get(MemoryId(record.memoryId)))
         if (candidate !== undefined && candidate !== null) {
-          return isRecordVisible(candidate, request.workspaceKey)
+          return isRecordVisible(candidate, request.workspaceKey, this.bot?.key ?? null)
         }
         if (record.dreamId !== undefined) {
           const dream = dreams.get(record.dreamId as DreamRun['id'])
           if (dream !== undefined) {
             return (
               dream.scopeKey === 'global' ||
-              (request.workspaceKey !== null && dream.scopeKey === request.workspaceKey)
+              (request.workspaceKey !== null && dream.scopeKey === request.workspaceKey) ||
+              (this.bot !== null && dream.scopeKey === botScopeKey(this.bot.key))
             )
           }
         }
@@ -1073,7 +1243,7 @@ export class MemoryEngine {
     if (
       request.workspaceKey !== undefined &&
       request.workspaceKey !== 'all' &&
-      !isRecordVisible(current, request.workspaceKey)
+      !isRecordVisible(current, request.workspaceKey, this.bot?.key ?? null)
     ) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
@@ -1135,7 +1305,7 @@ export class MemoryEngine {
     if (current === undefined) {
       throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
     }
-    if (workspaceKey !== 'all' && !isRecordVisible(current, workspaceKey)) {
+    if (workspaceKey !== 'all' && !isRecordVisible(current, workspaceKey, this.bot?.key ?? null)) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
         `memory '${id}' is not visible in the current scope`,
@@ -1157,7 +1327,7 @@ export class MemoryEngine {
     if (
       request.workspaceKey !== undefined &&
       request.workspaceKey !== 'all' &&
-      !isRecordVisible(current, request.workspaceKey)
+      !isRecordVisible(current, request.workspaceKey, this.bot?.key ?? null)
     ) {
       throw new OperationError(
         'MEMORY_FORBIDDEN_SCOPE',
@@ -1331,7 +1501,15 @@ export class MemoryEngine {
         this.now().getTime() - this.resolvedConfig.dreamLookbackDays * 86_400_000,
       ).toISOString()
 
-    const scopeKey = input.scope.kind === 'global' ? 'global' : input.scope.key
+    const scopeKey =
+      input.scope.kind === 'global'
+        ? 'global'
+        : input.scope.kind === 'bot'
+          ? botScopeKey(input.scope.key)
+          : input.scope.key
+    const allowedScopes = this.resolveDreamAllowedScopes(input.scope, input.allowedScopes)
+    const dreamBotKey =
+      this.bot?.key ?? (input.scope.kind === 'bot' ? normalizeBotKey(input.scope.key) : undefined)
     const candidates =
       input.scope.kind === 'global'
         ? []
@@ -1348,6 +1526,8 @@ export class MemoryEngine {
       id: dreamId,
       trigger: input.trigger ?? 'manual',
       scopeKey,
+      ...(dreamBotKey === undefined ? {} : { botKey: dreamBotKey }),
+      allowedScopes: [...allowedScopes],
       status: 'running',
       startedAt,
       provider: input.provider?.trim() || 'agy',
@@ -1382,9 +1562,9 @@ export class MemoryEngine {
       dreamId,
       scope: input.scope,
       episodeIds: claimed.map((episode) => episode.id),
-      systemPrompt: buildDreamSystemPrompt({ allowWorklog }),
+      systemPrompt: buildDreamSystemPrompt({ allowWorklog, allowedScopes }),
       userPrompt,
-      outputSchema: buildDreamOutputSchema(allowWorklog),
+      outputSchema: buildDreamOutputSchema(allowWorklog, allowedScopes),
     }
   }
 
@@ -1397,6 +1577,7 @@ export class MemoryEngine {
   async commitDream(input: CommitDreamInput): Promise<CommitDreamResult> {
     await this.ensureReady()
     const dream = this.requireRunningDream(input.dreamId, 'dream')
+    this.assertDreamBotOwnership(dream)
     if (!Array.isArray(input.memories)) {
       throw new OperationError('MEMORY_INVALID_CONTENT', 'memories must be an array')
     }
@@ -1407,9 +1588,10 @@ export class MemoryEngine {
       claimed.map((episode) => [episode.id, episode]),
     )
     const scope = this.resolveDreamScope(dream, claimed)
+    const allowedScopes = dream.allowedScopes ?? this.resolveDreamAllowedScopes(scope)
 
     const validated = input.memories.map((entry) =>
-      this.validateDreamProposal(entry, scope, claimedIds, false),
+      this.validateDreamProposal(entry, scope, claimedIds, false, allowedScopes, dream.botKey),
     )
     if (validated.length > 0) {
       this.capacityPolicy.checkCreate(this.store.counts())
@@ -1522,7 +1704,9 @@ export class MemoryEngine {
       .filter((record) =>
         input.scope.kind === 'global'
           ? record.scope.kind === 'global'
-          : record.scope.kind === 'workspace' && record.scope.key === input.scope.key,
+          : input.scope.kind === 'bot'
+            ? record.scope.kind === 'bot' && record.scope.key === normalizeBotKey(input.scope.key)
+            : record.scope.kind === 'workspace' && record.scope.key === input.scope.key,
       )
       .sort(
         (left, right) =>
@@ -1536,11 +1720,19 @@ export class MemoryEngine {
       }))
 
     const dreamId = newDreamId()
-    const scopeKey = input.scope.kind === 'global' ? 'global' : input.scope.key
+    const scopeKey =
+      input.scope.kind === 'global'
+        ? 'global'
+        : input.scope.kind === 'bot'
+          ? botScopeKey(input.scope.key)
+          : input.scope.key
+    const dreamBotKey =
+      this.bot?.key ?? (input.scope.kind === 'bot' ? normalizeBotKey(input.scope.key) : undefined)
     const initialRun: DreamRun = {
       id: dreamId,
       trigger: 'organize',
       scopeKey,
+      ...(dreamBotKey === undefined ? {} : { botKey: dreamBotKey }),
       status: 'running',
       startedAt: this.nowIso(),
       provider: 'agy',
@@ -1572,13 +1764,14 @@ export class MemoryEngine {
   async commitOrganize(input: CommitDreamInput): Promise<CommitDreamResult> {
     await this.ensureReady()
     const dream = this.requireRunningDream(input.dreamId, 'organize')
+    this.assertDreamBotOwnership(dream)
     if (!Array.isArray(input.memories)) {
       throw new OperationError('MEMORY_INVALID_CONTENT', 'memories must be an array')
     }
 
     const scope = this.resolveDreamScope(dream, [])
     const validated = input.memories.map((entry) =>
-      this.validateDreamProposal(entry, scope, new Set<string>(), true),
+      this.validateDreamProposal(entry, scope, new Set<string>(), true, [scope.kind], dream.botKey),
     )
     if (validated.length > 0) {
       this.capacityPolicy.checkCreate(this.store.counts())
@@ -1653,6 +1846,50 @@ export class MemoryEngine {
         'workspace scope requires non-empty key and root',
       )
     }
+    if (scope.kind === 'bot' && normalizeBotKey(scope.key) === '') {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'bot scope requires a non-empty key')
+    }
+  }
+
+  private assertDreamBotOwnership(dream: DreamRun): void {
+    if (dream.botKey === undefined) return
+    if (this.bot === null || this.bot.key !== normalizeBotKey(dream.botKey)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        `dream '${dream.id}' belongs to bot '${dream.botKey}' and cannot be committed by '${this.bot?.key ?? 'none'}'`,
+      )
+    }
+  }
+
+  private resolveDreamAllowedScopes(
+    baseScope: MemoryScope,
+    requested?: readonly ('global' | 'bot' | 'workspace')[],
+  ): readonly ('global' | 'bot' | 'workspace')[] {
+    if (requested !== undefined && requested.length > 0) {
+      const unique: ('global' | 'bot' | 'workspace')[] = []
+      for (const s of requested) {
+        if (s !== 'global' && s !== 'bot' && s !== 'workspace') {
+          throw new OperationError('MEMORY_FORBIDDEN_SCOPE', `invalid allowed scope '${String(s)}'`)
+        }
+        if (s === 'workspace' && baseScope.kind !== 'workspace') {
+          throw new OperationError(
+            'MEMORY_FORBIDDEN_SCOPE',
+            'workspace scope is not allowed when dream base scope is not a workspace',
+          )
+        }
+        if (s === 'bot' && this.bot === null && baseScope.kind !== 'bot') {
+          throw new OperationError(
+            'MEMORY_FORBIDDEN_SCOPE',
+            'bot scope requires an active bot context',
+          )
+        }
+        if (!unique.includes(s)) unique.push(s)
+      }
+      return unique
+    }
+    if (baseScope.kind === 'global') return ['global']
+    if (baseScope.kind === 'bot') return ['global', 'bot']
+    return this.bot !== null ? ['global', 'bot', 'workspace'] : ['global', 'workspace']
   }
 
   private requireRunningDream(dreamId: string, expected: 'dream' | 'organize'): DreamRun {
@@ -1693,6 +1930,17 @@ export class MemoryEngine {
 
   private resolveDreamScope(dream: DreamRun, claimed: readonly EpisodeRecord[]): MemoryScope {
     if (dream.scopeKey === 'global') return { kind: 'global' }
+    const parsedBotKey = parseBotScopeKey(dream.scopeKey)
+    if (parsedBotKey !== null) {
+      const cached = this.preparedScopes.get(dream.id)
+      if (cached !== undefined && cached.kind === 'bot' && cached.key === parsedBotKey) {
+        return cached
+      }
+      if (this.bot !== null && this.bot.key === parsedBotKey && this.bot.name !== undefined) {
+        return { kind: 'bot', key: parsedBotKey, name: this.bot.name }
+      }
+      return { kind: 'bot', key: parsedBotKey }
+    }
     const cached = this.preparedScopes.get(dream.id)
     if (cached !== undefined && cached.kind === 'workspace' && cached.key === dream.scopeKey) {
       return cached
@@ -1709,11 +1957,65 @@ export class MemoryEngine {
     return { kind: 'workspace', key: dream.scopeKey, root: dream.scopeKey }
   }
 
+  private resolveProposalTargetScope(
+    rawScope: unknown,
+    type: MemoryType,
+    baseScope: MemoryScope,
+    allowedScopes: readonly ('global' | 'bot' | 'workspace')[],
+    dreamBotKey?: string,
+  ): MemoryScope {
+    let targetKind: 'global' | 'bot' | 'workspace'
+    if (rawScope === undefined) {
+      if (type === 'profile' && allowedScopes.includes('global')) {
+        targetKind = 'global'
+      } else {
+        targetKind = baseScope.kind
+      }
+    } else if (rawScope === 'global' || rawScope === 'bot' || rawScope === 'workspace') {
+      targetKind = rawScope
+    } else {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        `invalid proposal scope '${String(rawScope)}'`,
+      )
+    }
+
+    if (!allowedScopes.includes(targetKind)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        `proposal scope '${targetKind}' is not permitted in this dream run (allowed: ${allowedScopes.join(', ')})`,
+      )
+    }
+
+    if (targetKind === 'global') return { kind: 'global' }
+    if (targetKind === 'bot') {
+      if (this.bot !== null) {
+        return this.bot.name === undefined
+          ? { kind: 'bot', key: this.bot.key }
+          : { kind: 'bot', key: this.bot.key, name: this.bot.name }
+      }
+      if (baseScope.kind === 'bot') return baseScope
+      if (dreamBotKey !== undefined) {
+        return { kind: 'bot', key: normalizeBotKey(dreamBotKey) }
+      }
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'bot scope requires an active bot context')
+    }
+    if (baseScope.kind !== 'workspace') {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'workspace proposal requires a workspace dream scope',
+      )
+    }
+    return baseScope
+  }
+
   private validateDreamProposal(
     raw: unknown,
-    scope: MemoryScope,
+    baseScope: MemoryScope,
     claimedEpisodeIds: ReadonlySet<string>,
     isOrganize: boolean,
+    allowedScopes: readonly ('global' | 'bot' | 'workspace')[] = [baseScope.kind],
+    dreamBotKey?: string,
   ): DreamProposalOutput {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new OperationError('MEMORY_INVALID_CONTENT', 'proposal entry must be an object')
@@ -1729,8 +2031,23 @@ export class MemoryEngine {
         'worklog proposals are disabled when worklogCapture is off',
       )
     }
-    if (scope.kind === 'global' && type !== 'preference') {
-      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+    const scope = isOrganize
+      ? baseScope
+      : this.resolveProposalTargetScope(
+          entry.scope,
+          type as MemoryType,
+          baseScope,
+          allowedScopes,
+          dreamBotKey,
+        )
+    if (scope.kind === 'global' && !isGlobalMemoryType(type as MemoryType)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'only profile and preference memories may be global',
+      )
+    }
+    if (scope.kind !== 'global' && type === 'profile') {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
     }
     if (typeof entry.title !== 'string' || typeof entry.body !== 'string') {
       throw new OperationError(
@@ -2072,23 +2389,25 @@ export class MemoryEngine {
       .trim()
 
     const workspaceKey = scope.kind === 'workspace' ? scope.key : null
+    const botKey = scope.kind === 'bot' ? normalizeBotKey(scope.key) : (this.bot?.key ?? null)
     const active: MemoryRecord[] = []
     if (query !== '') {
       const hits = this.search({
         query,
         workspaceKey,
+        botKey,
         scope: scope.kind === 'global' ? 'global' : 'auto',
         limit: RELATED_MEMORY_LIMIT,
       }).results
       for (const hit of hits) {
         const record = this.store.get(MemoryId(hit.id))
-        if (record !== undefined && isRecordVisible(record, workspaceKey)) {
+        if (record !== undefined && isRecordVisible(record, workspaceKey, botKey)) {
           active.push(record)
         }
       }
     } else {
       for (const record of this.store.activeRecords()) {
-        if (isRecordVisible(record, workspaceKey)) {
+        if (isRecordVisible(record, workspaceKey, botKey)) {
           active.push(record)
         }
       }
@@ -2096,7 +2415,7 @@ export class MemoryEngine {
 
     const pending = this.store
       .pendingRecords()
-      .filter((record) => isRecordVisible(record, workspaceKey))
+      .filter((record) => isRecordVisible(record, workspaceKey, botKey))
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     return mergeRelatedMemories(
       active,

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { isGlobalMemoryType } from '../core/storage-contract.ts'
 import { MEMORY_REMOTE } from '../remote-spec.ts'
 import { wrapRemoteBusinessErrors } from './remote-errors.ts'
 import { CapacityPolicy } from './capacity.ts'
@@ -241,20 +242,34 @@ function isRecordVisible(record: MemoryRecord, workspaceKey: string | null): boo
 
 /** Whether two scopes are the same storage location. */
 function sameScope(left: MemoryScope, right: MemoryScope): boolean {
-  if (left.kind === 'global' || right.kind === 'global') return left.kind === right.kind
-  return left.key === right.key && left.root === right.root
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'global') return true
+  if (left.kind === 'bot') {
+    return left.key === (right as Extract<MemoryScope, { kind: 'bot' }>).key
+  }
+  const r = right as Extract<MemoryScope, { kind: 'workspace' }>
+  return left.key === r.key && left.root === r.root
 }
 
-/** Resolve a write request's scope, enforcing the global-implies-preference rule. */
+/** Resolve a write request's scope, enforcing the 3x5 global/profile rule. */
 function resolveWriteScope(
   type: MemoryType,
   requested: 'workspace' | 'global' | undefined,
   workspace: WorkspaceIdentity | null,
 ): MemoryScope {
+  if (type === 'profile') {
+    if (requested !== undefined && requested !== 'global') {
+      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
+    }
+    return { kind: 'global' }
+  }
   const desired = requested ?? (workspace === null ? 'global' : 'workspace')
   if (desired === 'global') {
-    if (type !== 'preference') {
-      throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+    if (!isGlobalMemoryType(type)) {
+      throw new OperationError(
+        'MEMORY_FORBIDDEN_SCOPE',
+        'only profile and preference memories may be global',
+      )
     }
     return { kind: 'global' }
   }
@@ -831,9 +846,18 @@ export class MemoryService extends TypertRemoteService {
     workspaceRoot?: string
   }): MemoryScope {
     const desired = input.scope ?? 'workspace'
+    if (input.type === 'profile') {
+      if (input.scope !== undefined && input.scope !== 'global') {
+        throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'profile memories must be global')
+      }
+      return { kind: 'global' }
+    }
     if (desired === 'global') {
-      if (input.type !== 'preference') {
-        throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'only preference memories may be global')
+      if (!isGlobalMemoryType(input.type)) {
+        throw new OperationError(
+          'MEMORY_FORBIDDEN_SCOPE',
+          'only profile and preference memories may be global',
+        )
       }
       return { kind: 'global' }
     }
@@ -1215,7 +1239,7 @@ export class MemoryService extends TypertRemoteService {
   /** Workspace keys a rebuild of one scope should replay. */
   private rebuildWorkspaceKeys(scope: ExportScope): string[] {
     if (scope === 'global') return []
-    if (scope !== 'all') return [scope.workspaceKey]
+    if (scope !== 'all') return 'botKey' in scope ? [] : [scope.workspaceKey]
     const keys = new Set<string>()
     for (const [, record] of this.requireDomain().table('memories').entries()) {
       if (record.scope.kind === 'workspace') keys.add(record.scope.key)
@@ -1565,7 +1589,11 @@ export class MemoryService extends TypertRemoteService {
     return this.requireStore()
       .activeRecords()
       .filter((record) => isRecordVisible(record, workspaceKey))
-      .filter((record) => record.scope.kind !== 'global' || record.type === 'preference')
+      .filter((record) =>
+        record.scope.kind === 'global'
+          ? isGlobalMemoryType(record.type)
+          : record.type !== 'profile',
+      )
       .map((record) => structuredClone(record))
   }
 
@@ -1606,7 +1634,8 @@ export class MemoryService extends TypertRemoteService {
     const record = this.read(id, workspaceKey)
     if (
       record.status !== 'active' ||
-      (record.scope.kind === 'global' && record.type !== 'preference')
+      (record.scope.kind === 'global' && !isGlobalMemoryType(record.type)) ||
+      (record.scope.kind !== 'global' && record.type === 'profile')
     ) {
       throw new OperationError('MEMORY_NOT_FOUND', `memory '${id}' not found`)
     }

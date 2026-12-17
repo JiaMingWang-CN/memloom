@@ -23,7 +23,7 @@
   - 跨全部已启用客户端执行管理态 BM25 聚合检索与工作区列表聚合；单个客户端处于 `missing` / `corrupted` / `unreadable` 状态时自动隔离并记录在 `skippedClients` 中，不影响其余健康库检索。
 - **双层浮岛工作台与五大核心视图**：
   - 采用双层浮岛工作台布局：**左侧静谧导航轨**顶部展示 Memloom 官方横向 Logo（随浅/深色自动切换），包含「全部记忆」「待审阅提案」「跨端迁移」三大主工作台入口、等权呈现的 DSH / AGY「已连接宿主」列表与「整理与审计」「宿主配置」维护入口，底部提供 `Ctrl+K` 命令面板、中/英文切换与浅/深色主题分段开关；**右侧圆角悬浮主画布**承载独立可滚动的工作区内容与自定义精工组件（零原生 `<select>` / 原生 checkbox / 原生 range）。
-  - 五大典型视图覆盖：**全部记忆**（跨端聚合与单宿主主从双栏管理、Markdown 排版检视、悬浮批量操作条、草稿保护编辑弹窗）、**待审阅提案**（跨端待审阅队列、`supersedes` 双栏版本对比与 `A` / `E` / `R` 快捷键）、**跨端迁移**（DSH ⇄ AGY 经纬桥接器与 3 步安全向导，含 `Replace` 禁止跳过及风险确认门禁）、**整理与审计**（`DreamRun` 历史按批撤销与不可变 `AuditRecord` Diff 时间线）与**宿主配置**（AGY 24 项可编辑参数含 `dreamSubagentModel` 档位选择、刻度字节滑块与备份重建，DSH 并发写保护状态机、宿主插件状态徽章与只读 Profile 卡片）。
+  - 五大典型视图覆盖：**全部记忆**（跨端聚合与单宿主主从双栏管理、完整支持 `profile` / `preference` / `lesson` / `wiki` / `worklog` 五类记忆与 `global` / `bot` / `workspace` 三层作用域筛选/展示、Markdown 排版检视、悬浮批量操作条、草稿保护编辑弹窗）、**待审阅提案**（跨端待审阅队列、`supersedes` 双栏版本对比与 `A` / `E` / `R` 快捷键）、**跨端迁移**（DSH ⇄ AGY 经纬桥接器与 3 步安全向导，含 `bot` / `workspace` 作用域映射、`Replace` 禁止跳过及风险确认门禁）、**整理与审计**（`DreamRun` 历史按批撤销与只读 `AuditRecord` Diff 时间线）与**宿主配置**（AGY 24 项可编辑参数含 `dreamSubagentModel` 档位选择、刻度字节滑块与备份重建，DSH 并发写保护状态机、宿主插件状态徽章与只读 Profile 卡片）。
 - **跨宿主插件一键安装 / 同步 / 卸载**：
   - 支持在「宿主配置」页一键安装、同步到当前版本或卸载 **AGY** 与 **DSH**（支持多 profile 选择，默认 `desktop`，支持自定义 `dsh` CLI 路径）插件，操作前均弹出确认框且绝不删除或覆写 `memory.json`、运行时 `config.json` 与 `backups/`。
   - **AGY 安全替换**：按内置清单原子替换 `~/.gemini/config/plugins/memloom`，保护符号链接（仅 `unlink` 不删外部源码目录），精准清理 `plugins.json` 中 `memloom`/`dsh-memory` 条目而保留其余第三方插件，宿主 JSON 损坏时 fail-closed 拒写。
@@ -38,6 +38,15 @@
 
 ---
 
+## 跨端迁移与作用域
+
+1. 在「跨端迁移」选择来源、目标和范围。预览会统计记忆与片段，只有片段的作用域也可参与映射。单条和多选迁移只支持合并，不附带片段。
+2. 工作区映射到工作区或本机目录。Bot 只能映射到 Bot，可沿用源标识或选择目标已有 Bot。同名时核对括号中的 `bot:<key>`。`profile` 只能属于全局，编辑 Bot 记忆时不能选择画像类型。
+3. `merge` 保留目标数据，跳过未映射条目。`replace` 需要完整映射、指定替换范围并确认。目标可为整个库、全局、单个工作区或单个 Bot。确认前请核对范围，特别是默认的整个库。范围内已有片段也会被清除，即使未勾选导入片段。
+4. 重复的待导入 ID 或与替换范围外记录的同类 ID 冲突会在删除前中止替换。迁移只传递记忆及所选片段，完整备份需另外保存原库。
+
+Desktop 自动发现 DSH 与 AGY。支持映射文件中的 Bot 记录不代表能把 Hermes 的两个文件作为一个 Profile 自动管理。Hermes 跨宿主迁移可使用 `memory_export` 和 `/memloom import`。
+
 ## 本地构建与 Windows 打包
 
 ### 环境要求
@@ -48,6 +57,9 @@
 ### 构建、校验与生成 `.exe`
 
 ```bash
+# 在仓库根目录安装依赖
+pnpm install --frozen-lockfile
+
 # 1. 构建主进程、Preload、Renderer 与 256x256 .ico 图标至 dist/desktop-app/
 pnpm run build:desktop
 

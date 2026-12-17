@@ -49,11 +49,12 @@ USAGE_TEXT = (
     "  /memloom review accept <id> [--title <text>] [--body <text>]\n"
     "  /memloom review reject <id>\n"
     "  /memloom delete <id> --rev <n> --confirm\n"
-    '  /memloom purge <workspace|global|all> --confirm-text "PURGE <scopeKey>"\n'
-    "  /memloom import <path> [--replace --scope <workspace|global|all> --confirm]\n"
+    '  /memloom purge <workspace|bot|global|all> --confirm-text "PURGE <scopeKey>"\n'
+    "  /memloom import <path> [--replace --scope <workspace|bot|global|all> --confirm]\n"
+    "  /memloom import-user-md [--path <abs-path>]\n"
     "  /memloom workspace [<abs-path>|clear]\n"
     "  /memloom config [show | set <key> <value>]\n"
-    "  /memloom dream [status | run]"
+    "  /memloom dream [status | run [--scope bot|workspace]]"
 )
 
 
@@ -207,13 +208,16 @@ def _handle_workspace(
         effective = _resolve_effective_cwd(ctx, meta, paths)
         if effective:
             return f"No explicit binding; using active workspace: {effective}"
-        return "No workspace bound (global-only mode). Use `/memloom workspace <abs-path>` to bind one."
+        return "No workspace bound (global + bot mode). Use `/memloom workspace <abs-path>` to bind one."
 
     target = rest[0].strip()
     if target.lower() == "clear":
         bindings.pop(session_key, None)
         _save_bindings(ctx, bindings)
-        return f"Workspace binding cleared for session '{session_key}'."
+        return (
+            f"Workspace binding cleared for session '{session_key}'. "
+            "Previous workspace memories will be invalidated on the next turn."
+        )
 
     if not is_effective_workspace(target, paths["hermes_home"], paths["hermes_root"]):
         return (
@@ -309,8 +313,8 @@ def _handle_purge(
     cwd: str | None,
     session_key: str,
 ) -> str:
-    if not rest or rest[0] not in ("workspace", "global", "all"):
-        return 'Usage: /memloom purge <workspace|global|all> --confirm-text "PURGE <scopeKey>"'
+    if not rest or rest[0] not in ("workspace", "bot", "global", "all"):
+        return 'Usage: /memloom purge <workspace|bot|global|all> --confirm-text "PURGE <scopeKey>"'
 
     scope = rest[0]
     confirm_text: str | None = None
@@ -324,7 +328,7 @@ def _handle_purge(
             return f"Unknown or incomplete purge option: {token}"
 
     if not confirm_text:
-        return 'Missing required --confirm-text. Usage: /memloom purge <workspace|global|all> --confirm-text "PURGE <scopeKey>"'
+        return 'Missing required --confirm-text. Usage: /memloom purge <workspace|bot|global|all> --confirm-text "PURGE <scopeKey>"'
 
     res = _dispatch_cli_cmd(
         "purge",
@@ -344,7 +348,7 @@ def _handle_import(
     session_key: str,
 ) -> str:
     if not rest:
-        return "Usage: /memloom import <path> [--replace --scope <workspace|global|all> --confirm]"
+        return "Usage: /memloom import <path> [--replace --scope <workspace|bot|global|all> --confirm]"
 
     input_path = rest[0]
     mode = "merge"
@@ -369,7 +373,7 @@ def _handle_import(
     if mode == "replace" and not confirmed:
         return (
             "Import with --replace requires explicit --confirm. "
-            "Usage: /memloom import <path> --replace --scope <workspace|global|all> --confirm"
+            "Usage: /memloom import <path> --replace --scope <workspace|bot|global|all> --confirm"
         )
 
     cmd_args: dict[str, Any] = {
@@ -383,6 +387,33 @@ def _handle_import(
 
     res = _dispatch_cli_cmd("import", cmd_args, hermes_home=hermes_home, cwd=cwd, session_id=session_key)
     return f"Imported from '{input_path}' (mode={mode}): {json.dumps(res.get('result', res), ensure_ascii=False)}"
+
+
+def _handle_import_user_md(
+    rest: list[str],
+    *,
+    hermes_home: str,
+    cwd: str | None,
+    session_key: str,
+) -> str:
+    cmd_args: dict[str, Any] = {}
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token == "--path" and idx + 1 < len(rest):
+            cmd_args["inputPath"] = rest[idx + 1]
+            idx += 2
+        else:
+            return "Usage: /memloom import-user-md [--path <abs-path>]"
+    res = _dispatch_cli_cmd(
+        "import-user-md", cmd_args, hermes_home=hermes_home, cwd=cwd, session_id=session_key
+    )
+    if res.get("duplicate"):
+        return f"USER.md profile already exists (id={res.get('id', '?')}, source={res.get('sourcePath', '')}). Original file untouched."
+    return (
+        f"Imported USER.md into global profile (id={res.get('id', '?')}, "
+        f"source={res.get('sourcePath', '')}). Original file untouched."
+    )
 
 
 def _handle_config(
@@ -448,7 +479,7 @@ def handle_slash_memory(ctx: Any, args: str = "", **meta: Any) -> str:
         if sub == "status":
             res = _dispatch_cli_cmd("status", {}, hermes_home=hermes_home, cwd=cwd, session_id=session_key)
             counts = ((res.get("status") or {}).get("counts")) or {}
-            ws_label = res.get("workspaceKey") or "<global-only>"
+            ws_label = res.get("workspaceKey") or "<global + bot>"
             return (
                 f"Profile: {paths['profile_name']}\n"
                 f"Data Dir: {paths['profile_data_dir']}\n"
@@ -482,15 +513,38 @@ def handle_slash_memory(ctx: Any, args: str = "", **meta: Any) -> str:
         if sub == "import":
             return _handle_import(rest, hermes_home=hermes_home, cwd=cwd, session_key=session_key)
 
+        if sub == "import-user-md":
+            return _handle_import_user_md(
+                rest, hermes_home=hermes_home, cwd=cwd, session_key=session_key
+            )
+
         if sub == "config":
             return _handle_config(rest, hermes_home=hermes_home, cwd=cwd, session_key=session_key)
 
         if sub == "dream":
             mode = rest[0].lower() if rest else "status"
             if mode == "run":
+                dream_scope: str | None = None
+                idx = 1
+                while idx < len(rest):
+                    if rest[idx] == "--scope" and idx + 1 < len(rest):
+                        cand = rest[idx + 1].strip().lower()
+                        if cand not in ("bot", "workspace"):
+                            return "Invalid --scope for dream run. Allowed: bot, workspace."
+                        dream_scope = cand
+                        idx += 2
+                    else:
+                        return "Usage: /memloom dream run [--scope bot|workspace]"
                 trigger = getattr(ctx, "_memloom_trigger_dream", None)
                 if callable(trigger):
-                    triggered = trigger(hermes_home=hermes_home, cwd=cwd, session_key=session_key)
+                    kwargs: dict[str, Any] = {
+                        "hermes_home": hermes_home,
+                        "cwd": cwd,
+                        "session_key": session_key,
+                    }
+                    if dream_scope is not None:
+                        kwargs["scope"] = dream_scope
+                    triggered = trigger(**kwargs)
                     return f"Background dream triggered: {triggered}"
                 res = _dispatch_cli_cmd(
                     "dream-status", {}, hermes_home=hermes_home, cwd=cwd, session_id=session_key

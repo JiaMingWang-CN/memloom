@@ -12,7 +12,12 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { OperationError } from '../core/operations.ts'
-import { normalizeWorkspaceKey, type WorkspaceIdentity } from '../core/workspace.ts'
+import {
+  normalizeBotKey,
+  normalizeWorkspaceKey,
+  type BotIdentity,
+  type WorkspaceIdentity,
+} from '../core/workspace.ts'
 import type { AgySessionStateStore } from './session-state.ts'
 import { readFileWithRetry } from './storage.ts'
 
@@ -34,12 +39,14 @@ export interface HostContextPayload {
   readonly approvedScopeOverride?: boolean
   readonly profileDataDir?: string
   readonly profileName?: string
+  readonly botKey?: string
   readonly nonce: string
 }
 
-/** Resolved authority context passed to every AGY MCP tool invocation. */
+/** Resolved authority context passed to every AGY/Hermes MCP tool invocation. */
 export interface ResolvedCallContext {
   readonly workspace: WorkspaceIdentity | null
+  readonly bot?: BotIdentity | null
   readonly conversationId?: string
   readonly trustedHost: boolean
   readonly approvedScopeOverride: boolean
@@ -239,6 +246,10 @@ function parseHostContextPayload(raw: unknown): HostContextPayload | null {
     typeof raw.profileName === 'string' && raw.profileName.trim().length > 0
       ? raw.profileName.trim()
       : undefined
+  const botKey =
+    typeof raw.botKey === 'string' && raw.botKey.trim().length > 0
+      ? normalizeBotKey(raw.botKey)
+      : undefined
 
   return {
     nonce: raw.nonce,
@@ -247,6 +258,7 @@ function parseHostContextPayload(raw: unknown): HostContextPayload | null {
     ...(approvedScopeOverride ? { approvedScopeOverride: true } : {}),
     ...(profileDataDir === undefined ? {} : { profileDataDir }),
     ...(profileName === undefined ? {} : { profileName }),
+    ...(botKey === undefined || botKey === '' ? {} : { botKey }),
   }
 }
 
@@ -261,8 +273,10 @@ export async function resolveCallContext(input: {
   sessionStore: AgySessionStateStore
   listRoots?: () => Promise<readonly string[]>
   expectedProfileDataDir?: string
+  defaultBot?: BotIdentity | null
 }): Promise<ResolvedCallContext> {
   let workspace: WorkspaceIdentity | null = null
+  let bot: BotIdentity | null = input.defaultBot ?? null
   let conversationId: string | undefined
   let trustedHost = false
   let approvedScopeOverride = false
@@ -292,6 +306,24 @@ export async function resolveCallContext(input: {
     approvedScopeOverride = payload.approvedScopeOverride === true
     conversationId = payload.conversationId
     workspace = toWorkspaceIdentity(payload.workspaceRoot)
+    if (isHermesContext) {
+      const resolvedKey =
+        payload.botKey ?? (payload.profileName ? normalizeBotKey(payload.profileName) : undefined)
+      if (resolvedKey !== undefined && resolvedKey !== '') {
+        if (
+          input.defaultBot !== undefined &&
+          input.defaultBot !== null &&
+          input.defaultBot.key !== resolvedKey
+        ) {
+          throw new OperationError(
+            'MEMORY_FORBIDDEN_SCOPE',
+            `Hermes botKey mismatch: expected '${input.defaultBot.key}', got '${resolvedKey}'`,
+          )
+        }
+        const name = payload.profileName ?? input.defaultBot?.name
+        bot = name !== undefined && name !== '' ? { key: resolvedKey, name } : { key: resolvedKey }
+      }
+    }
   }
 
   // Priority 2: MCP roots/list
@@ -323,6 +355,7 @@ export async function resolveCallContext(input: {
   // Priority 4: null (strict global-only degradation)
   return {
     workspace,
+    bot,
     ...(conversationId === undefined ? {} : { conversationId }),
     trustedHost,
     approvedScopeOverride,

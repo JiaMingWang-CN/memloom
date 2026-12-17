@@ -24,7 +24,7 @@ export function memoryOrganizeTool(ctx: Context, service: MemoryService): ToolDe
         type: 'string',
         enum: ['workspace', 'global'],
         description:
-          'workspace (default) consolidates the current workspace; global consolidates global preferences.',
+          'workspace (default) consolidates the current workspace; global consolidates global profile and preferences.',
       },
     },
     output: {

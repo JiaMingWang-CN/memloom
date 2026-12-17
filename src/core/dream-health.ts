@@ -10,6 +10,7 @@
 import { normalizeTitle } from './proposal.ts'
 import { redactSecrets } from './redact.ts'
 import type { MemoryStore } from './store.ts'
+import { botScopeKey } from './workspace.ts'
 import type { MemoryRecord, MemoryScope, MemoryStatus, MemoryType } from '../shared/types.ts'
 
 /** Pre-computed health state for one dream scope. */
@@ -32,21 +33,22 @@ export interface DreamHealth {
 
 const PAGE_SIZE = 50
 
-/** Selector understood by {@link MemoryStore.list} for one dream scope. */
-function scopeTarget(scope: MemoryScope): string | null {
-  return scope.kind === 'workspace' ? scope.key : null
-}
-
 /** Read every record of one status visible in the scope, across list pages. */
 function recordsWithStatus(
   store: MemoryStore,
   scope: MemoryScope,
   status: MemoryStatus,
 ): MemoryRecord[] {
-  const target = scopeTarget(scope)
   const records: MemoryRecord[] = []
   for (let offset = 0; ; offset += PAGE_SIZE) {
-    const page = store.list({ workspaceKey: target, status, limit: PAGE_SIZE, offset })
+    const page = store.list({
+      workspaceKey: scope.kind === 'workspace' ? scope.key : null,
+      ...(scope.kind === 'bot' ? { botKey: scope.key, scopeKind: 'bot' as const } : {}),
+      ...(scope.kind === 'global' ? { scopeKind: 'global' as const } : {}),
+      status,
+      limit: PAGE_SIZE,
+      offset,
+    })
     records.push(...page.items)
     if (!page.truncated) break
   }
@@ -54,16 +56,16 @@ function recordsWithStatus(
 }
 
 /**
- * Count queued episodes and repeated tool-failure signatures in one workspace.
+ * Count queued episodes and repeated tool-failure signatures in one workspace or bot scope.
  * A global dream has no episode queue, so both counters stay zero there.
  */
 function episodeHealth(
   store: MemoryStore,
   scope: MemoryScope,
 ): { pendingEpisodes: number; duplicateToolFailures: number } {
-  if (scope.kind !== 'workspace') return { pendingEpisodes: 0, duplicateToolFailures: 0 }
+  if (scope.kind === 'global') return { pendingEpisodes: 0, duplicateToolFailures: 0 }
   const episodes = store.episodeList({
-    workspaceKey: scope.key,
+    workspaceKey: scope.kind === 'bot' ? botScopeKey(scope.key) : scope.key,
     statuses: ['new', 'failed-retryable'],
   })
   const signatures = new Map<string, number>()
@@ -113,7 +115,13 @@ export function checkDreamHealth(store: MemoryStore, scope: MemoryScope): DreamH
   const pending = recordsWithStatus(store, scope, 'pending')
   const active = recordsWithStatus(store, scope, 'active')
 
-  const activeByType: Record<MemoryType, number> = { lesson: 0, worklog: 0, wiki: 0, preference: 0 }
+  const activeByType: Record<MemoryType, number> = {
+    lesson: 0,
+    worklog: 0,
+    wiki: 0,
+    preference: 0,
+    profile: 0,
+  }
   for (const record of active) activeByType[record.type] += 1
 
   const duplicatePendingTitles = findDuplicatePendingTitles(active, pending)

@@ -7,7 +7,7 @@ description: >-
 
 # 待审记忆审阅（Memory Review）
 
-所有由 Dream 或 Organize 自动生成的记忆提案均处于 `pending` 状态，必须由用户通过确认门禁显式审阅后才能激活。
+仅对 `pending` 提案执行审阅。Dream 在用户开启 `autoAcceptProposals` 后可能已自动接受，Organize 仍需人工审阅。批准或拒绝待审提案必须取得用户明确授权并通过宿主确认门禁。
 
 ## 审阅步骤
 

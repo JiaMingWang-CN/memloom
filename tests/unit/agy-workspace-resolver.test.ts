@@ -112,6 +112,7 @@ describe('agy workspace resolver and runtime nonce', () => {
 
     expect(withBadNonce).toEqual({
       workspace: null,
+      bot: null,
       trustedHost: false,
       approvedScopeOverride: false,
     })
@@ -130,6 +131,7 @@ describe('agy workspace resolver and runtime nonce', () => {
 
     expect(withMissingNonce).toEqual({
       workspace: null,
+      bot: null,
       trustedHost: false,
       approvedScopeOverride: false,
     })

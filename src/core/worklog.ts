@@ -10,7 +10,7 @@
 import type { MemoryConfig } from './config.ts'
 import { redactSecrets } from './redact.ts'
 import type { MemoryStore } from './store.ts'
-import type { EpisodeKind, EpisodeRecord, MemoryRecord } from '../shared/types.ts'
+import type { EpisodeKind, EpisodeRecord, MemoryRecord, MemoryScope } from '../shared/types.ts'
 
 /**
  * Episode summary handed to the worklog builder and the dream queue. It carries
@@ -21,6 +21,8 @@ export interface CaptureEpisodeInput {
   sessionId: string
   workspaceKey: string
   workspaceRoot: string
+  /** Optional explicit memory scope; defaults to `{ kind: 'workspace', ... }`. */
+  scope?: MemoryScope
   turn: number
   sourceSeqs: number[]
   prompt?: string
@@ -358,7 +360,9 @@ export async function createTurnWorklog(
       worklogKind: 'turn',
       title,
       body,
-      scope: { kind: 'workspace', key: episode.workspaceKey, root: episode.workspaceRoot },
+      scope:
+        episode.scope ??
+        ({ kind: 'workspace', key: episode.workspaceKey, root: episode.workspaceRoot } as const),
       origin: 'system',
       ownership: 'derived',
       status: 'active',

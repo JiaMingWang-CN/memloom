@@ -535,6 +535,54 @@ class TestHermesDreamRunner(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(len(runner_mod._ACTIVE_DREAM_THREADS), 0)
 
+    def test_maybe_trigger_async_supports_bot_scope_without_workspace_and_explicit_scope(self) -> None:
+        runner_mod = load_plugin_module("memloom_hermes_dream_t_bot", PLUGIN_DIR / "dream_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "profiles" / "ops"
+            hermes_home.mkdir(parents=True)
+            llm = FakeLlm(lambda **kw: {"parsed": {"memories": []}})
+            ctx = FakePluginContext(llm=llm)
+            runner = runner_mod.HermesDreamRunner(ctx)
+
+            seen_payloads: list[tuple[str, dict]] = []
+
+            def fake_invoke(subcommand: str, payload: dict, hermes_home: str | None = None) -> dict:
+                seen_payloads.append((subcommand, dict(payload)))
+                if subcommand == "dream-check":
+                    return {"ok": True, "shouldRun": True, "scope": {"kind": "bot", "key": "ops"}}
+                if subcommand == "dream-prepare":
+                    return {
+                        "ok": True,
+                        "dreamId": "dream-bot-1",
+                        "episodeIds": [],
+                        "systemPrompt": "sys",
+                        "userPrompt": "usr",
+                        "outputSchema": {"type": "object"},
+                    }
+                return {"ok": True}
+
+            with mock.patch.object(runner_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                triggered = runner.maybe_trigger_async(
+                    hermes_home=str(hermes_home),
+                    cwd=None,
+                    session_id="s-chat",
+                    completed=True,
+                    failed=False,
+                    interrupted=False,
+                    scope="bot",
+                )
+                self.assertTrue(triggered)
+                deadline = time.monotonic() + 2.0
+                while runner_mod._ACTIVE_DREAM_THREADS and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+            check_calls = [p for cmd, p in seen_payloads if cmd == "dream-check"]
+            prep_calls = [p for cmd, p in seen_payloads if cmd == "dream-prepare"]
+            self.assertEqual(len(check_calls), 1)
+            self.assertEqual(check_calls[0].get("scope"), "bot")
+            self.assertEqual(len(prep_calls), 1)
+            self.assertEqual(prep_calls[0].get("scope"), "bot")
+
 
 if __name__ == "__main__":
     unittest.main()

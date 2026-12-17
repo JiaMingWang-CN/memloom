@@ -11,6 +11,7 @@
  * @module memloom/host/dreamer
  */
 import type { GenerateOptions, LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { isGlobalMemoryType } from '../core/storage-contract.ts'
 import type { MemoryConfig } from './config.ts'
 import { checkDreamHealth } from './dream-health.ts'
 import {
@@ -43,7 +44,13 @@ import {
   type WorklogKind,
 } from '../shared/types.ts'
 
-const MEMORY_TYPES: ReadonlySet<MemoryType> = new Set(['lesson', 'worklog', 'wiki', 'preference'])
+const MEMORY_TYPES: ReadonlySet<MemoryType> = new Set([
+  'lesson',
+  'worklog',
+  'wiki',
+  'preference',
+  'profile',
+])
 const MAX_TITLE_CHARS = 200
 const MAX_BODY_BYTES = 65_536
 /** Maximum characters retained in one persisted dream/episode error message. */
@@ -862,8 +869,11 @@ export class MemoryDreamer {
     if (typeof type !== 'string' || !MEMORY_TYPES.has(type as MemoryType)) {
       throw new Error('memory entry has an invalid type')
     }
-    if (scope.kind === 'global' && type !== 'preference') {
-      throw new Error('only preference memories may be global')
+    if (scope.kind === 'global' && !isGlobalMemoryType(type as MemoryType)) {
+      throw new Error('only profile and preference memories may be global')
+    }
+    if (scope.kind !== 'global' && type === 'profile') {
+      throw new Error('profile memories must be global')
     }
     const title = this.redactText(typeof record.title === 'string' ? record.title.trim() : '')
     if (title.length < 1 || [...title].length > MAX_TITLE_CHARS) {
@@ -1252,8 +1262,9 @@ export class MemoryDreamer {
   }
 
   private visibleInScope(record: MemoryRecord, scope: MemoryScope): boolean {
-    if (record.scope.kind === 'global') return record.type === 'preference'
+    if (record.scope.kind === 'global') return isGlobalMemoryType(record.type)
     if (scope.kind === 'global') return false
+    if (record.scope.kind !== scope.kind) return false
     return record.scope.key === scope.key
   }
 
@@ -1307,8 +1318,11 @@ export class MemoryDreamer {
     if (typeof type !== 'string' || !MEMORY_TYPES.has(type as MemoryType)) {
       throw new Error('memory entry has an invalid type')
     }
-    if (scope.kind === 'global' && type !== 'preference') {
-      throw new Error('only preference memories may be global')
+    if (scope.kind === 'global' && !isGlobalMemoryType(type as MemoryType)) {
+      throw new Error('only profile and preference memories may be global')
+    }
+    if (scope.kind !== 'global' && type === 'profile') {
+      throw new Error('profile memories must be global')
     }
     const title = this.redactText(typeof record.title === 'string' ? record.title.trim() : '')
     if (title.length < 1 || [...title].length > MAX_TITLE_CHARS) {

@@ -64,7 +64,6 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
     const pathsA = resolveHermesDataPaths(envA)
     const pathsB = resolveHermesDataPaths(envB)
     const repoPath = path.join(root, 'repo-alpha')
-    const repoKey = normalizeWorkspaceKey(repoPath)
 
     const domainA = await SplitFileMemoryDomain.open({
       globalStorePath: pathsA.globalStorePath,
@@ -95,8 +94,8 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
         makeMemoryRecord({
           id: MemoryId('lesson-a-1'),
           type: 'lesson',
-          scope: { kind: 'workspace', key: repoKey, root: repoPath },
-          title: 'Profile A repo lesson',
+          scope: { kind: 'bot', key: 'bot-a', name: 'bot-a' },
+          title: 'Profile A bot lesson',
           body: 'Specific to profile A.',
         }),
       )
@@ -107,7 +106,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
       makeMemoryRecord({
         id: MemoryId('lesson-b-1'),
         type: 'lesson',
-        scope: { kind: 'workspace', key: repoKey, root: repoPath },
+        scope: { kind: 'bot', key: 'bot-b', name: 'bot-b' },
         title: 'Profile B secret lesson',
         body: 'Must not leak into profile A.',
       }),
@@ -126,13 +125,13 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
 
     expect(result.ok).toBe(true)
     expect(result.enabled).toBe(true)
-    expect(result.workspaceKey).toBe(repoKey)
+    expect(result.botKey).toBe('bot-a')
     expect(String(result.indexText)).toContain('Global concise reply rule')
-    expect(String(result.indexText)).toContain('Profile A repo lesson')
+    expect(String(result.indexText)).toContain('Profile A bot lesson')
     expect(String(result.indexText)).not.toContain('Profile B secret lesson')
   })
 
-  it('degrades strictly to global preferences when cwd is HERMES_HOME or empty', async () => {
+  it('excludes workspace memories from static render-system-prompt regardless of cwd', async () => {
     const root = await makeTempDir()
     const hermesHome = path.join(root, 'profiles', 'bot-a')
     const env = { HERMES_HOME: hermesHome }
@@ -172,7 +171,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
       { sessionId: 'sess-home', cwd: hermesHome },
       env,
     )
-    expect(atHome.workspaceKey).toBeNull()
+    expect(atHome.botKey).toBe('bot-a')
     expect(String(atHome.indexText)).toContain('Global preference visible everywhere')
     expect(String(atHome.indexText)).not.toContain('Workspace-only lesson must not leak')
 
@@ -181,7 +180,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
       { sessionId: 'sess-empty', cwd: '' },
       env,
     )
-    expect(atEmpty.workspaceKey).toBeNull()
+    expect(atEmpty.botKey).toBe('bot-a')
     expect(String(atEmpty.indexText)).toContain('Global preference visible everywhere')
     expect(String(atEmpty.indexText)).not.toContain('Workspace-only lesson must not leak')
   })
@@ -228,12 +227,13 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
     )
     await domain.close()
 
-    // Baseline rendered during session start
-    await runHermesHookCommand(
-      'render-system-prompt',
-      { sessionId: 'sess-delta', cwd: repoPath },
+    // Baseline rendered during first turn in workspace
+    const firstTurn = await runHermesHookCommand(
+      'pre-llm',
+      { sessionId: 'sess-delta', cwd: repoPath, isFirstTurn: true },
       env,
     )
+    expect(String(firstTurn.context)).toContain('Initial lesson')
 
     // Add a new memory to disk
     const domain2 = await SplitFileMemoryDomain.open({
@@ -275,7 +275,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
     expect(String(refreshed.context)).toContain('Newly added lesson')
   })
 
-  it('falls back to sessionStore workspaceRoot anchor in pre-llm when payload omits cwd', async () => {
+  it('invalidates workspace entries and clears workspaceRoot when pre-llm omits cwd (exiting workspace)', async () => {
     const root = await makeTempDir()
     const env = { HERMES_HOME: path.join(root, 'hermes', 'profiles', 'bot-a') }
     const paths = resolveHermesDataPaths(env)
@@ -299,50 +299,29 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
     )
     await domain.close()
 
-    // Session start renders system prompt and writes the workspaceRoot anchor
-    await runHermesHookCommand(
-      'render-system-prompt',
-      { sessionId: 'sess-pre-llm-anchor', cwd: repoPath },
+    // First turn in workspace establishes dynamic baseline
+    const entered = await runHermesHookCommand(
+      'pre-llm',
+      { sessionId: 'sess-pre-llm-anchor', cwd: repoPath, isFirstTurn: true },
       env,
     )
+    expect(String(entered.context)).toContain('Anchor initial lesson')
 
-    // Add a new workspace memory after baseline
-    const domain2 = await SplitFileMemoryDomain.open({
-      globalStorePath: paths.globalStorePath,
-      globalLockPath: paths.globalLockPath,
-      profileStorePath: paths.profileStorePath,
-      profileLockPath: paths.profileLockPath,
-    })
-    await domain2.table('memories').put(
-      MemoryId('lesson-anchor-added'),
-      makeMemoryRecord({
-        id: MemoryId('lesson-anchor-added'),
-        type: 'lesson',
-        scope: { kind: 'workspace', key: repoKey, root: repoPath },
-        title: 'Anchor newly added lesson',
-      }),
-    )
-    await domain2.close()
-
-    const configStore = new AgyConfigStore(paths.configPath)
-    await configStore.savePatch({ refreshIndexOnChange: true, refreshMinIntervalMs: 0 })
-
-    // Simulate real Hermes pre_llm_call payload without cwd
-    const refreshed = await runHermesHookCommand(
+    // Next turn without cwd signals leaving the workspace -> invalidates old workspace entries
+    const exited = await runHermesHookCommand(
       'pre-llm',
       { sessionId: 'sess-pre-llm-anchor', isFirstTurn: false },
       env,
     )
-    expect(refreshed.ok).toBe(true)
-    expect(typeof refreshed.context).toBe('string')
-    expect(String(refreshed.context)).toContain('<system-reminder>')
-    expect(String(refreshed.context)).toContain('Anchor newly added lesson')
+    expect(exited.ok).toBe(true)
+    expect(typeof exited.context).toBe('string')
+    expect(String(exited.context)).toContain('## 已失效（请勿继续依赖）')
+    expect(String(exited.context)).toContain('lesson-anchor-initial (rev: 1)')
+    expect(String(exited.context)).toContain('已退出工作区')
 
-    // Session anchor workspaceRoot and scopeKey must remain anchored to the workspace (not degraded to '')
     const sessionStore = new AgySessionStateStore(paths.sessionsDir)
     const state = await sessionStore.read('sess-pre-llm-anchor')
-    expect(state?.workspaceRoot).toBe(path.resolve(repoPath))
-    expect(state?.scopeKey).toBe(repoKey)
+    expect(state?.workspaceRoot).toBeUndefined()
   })
 
   it('escapes embedded </system-reminder> tags in rendered memory titles', async () => {

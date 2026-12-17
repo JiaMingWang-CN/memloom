@@ -329,6 +329,7 @@ class TestHermesSecurityGate(unittest.TestCase):
                             self.assertEqual(search_res["action"], "allow")
                             host_ctx = search_res["args"]["__hermesHostContext"]
                             self.assertEqual(host_ctx["profileName"], "bot-b")
+                            self.assertEqual(host_ctx["botKey"], "bot-b")
                             self.assertEqual(host_ctx["profileDataDir"], str((bot_home / "memloom").resolve()))
                             self.assertEqual(host_ctx["workspaceRoot"], str(repo_dir.resolve()))
 

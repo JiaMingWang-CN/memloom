@@ -297,8 +297,47 @@ class TestSlashMemoryCommand(unittest.TestCase):
                 # 3) A process cwd inside HERMES_HOME is not an effective workspace.
                 with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
                     with mock.patch.object(cmd_mod.os, "getcwd", return_value=str(hermes_home)):
-                        cmd_mod.handle_slash_memory(ctx, "status", session_key="s-none")
+                        status_out = cmd_mod.handle_slash_memory(ctx, "status", session_key="s-none")
+                        ws_out = cmd_mod.handle_slash_memory(ctx, "workspace", session_key="s-none")
                 self.assertIsNone(captured[-1].get("cwd"))
+                self.assertIn("Effective Workspace: <global + bot>", status_out)
+                self.assertNotIn("global-only", status_out)
+                self.assertIn("global + bot mode", ws_out)
+                self.assertNotIn("global-only", ws_out)
+
+    def test_import_user_md_purge_bot_and_dream_run_scope_bot(self) -> None:
+        cmd_mod = load_plugin_module("memloom_hermes_cmd_t_v2", PLUGIN_DIR / "commands.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "profiles" / "ops"
+            hermes_home.mkdir(parents=True)
+            ctx = FakePluginContext()
+            dream_calls: list[dict] = []
+            ctx._memloom_trigger_dream = lambda **kw: (dream_calls.append(kw) or True)
+
+            captured: list[tuple[str, dict]] = []
+
+            def fake_invoke(subcommand: str, payload: dict, hermes_home: str | None = None) -> dict:
+                captured.append((subcommand, dict(payload)))
+                if payload.get("action") == "import-user-md":
+                    return {"ok": True, "imported": 1, "id": "prof-1", "sourcePath": "/tmp/USER.md"}
+                return {"ok": True, "result": {"deleted": 1}}
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                    out_imp = cmd_mod.handle_slash_memory(ctx, "import-user-md --path /tmp/USER.md", session_key="s-1")
+                    self.assertIn("prof-1", out_imp)
+                    self.assertEqual(captured[-1][1]["action"], "import-user-md")
+                    self.assertEqual(captured[-1][1]["args"]["inputPath"], "/tmp/USER.md")
+
+                    out_purge = cmd_mod.handle_slash_memory(
+                        ctx, 'purge bot --confirm-text "PURGE bot:ops"', session_key="s-1"
+                    )
+                    self.assertIn("bot", out_purge)
+                    self.assertEqual(captured[-1][1]["args"]["scope"], "bot")
+
+                    out_dream = cmd_mod.handle_slash_memory(ctx, "dream run --scope bot", session_key="s-1")
+                    self.assertIn("True", out_dream)
+                    self.assertEqual(dream_calls[-1].get("scope"), "bot")
 
 
 if __name__ == "__main__":

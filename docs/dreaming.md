@@ -1,26 +1,26 @@
 # Dreaming
 
-Dreaming 是 memloom 的离线记忆整理引擎，输入是 `episodes` 队列和（可选）最近的冷会话，输出是 `pending` 记忆或 wiki 更新。当前（0.3.0 开发版本）的 dreaming 仍是单次模型调用（或 AGY 两阶段协议）、无转录读取工具；本文描述已实现的触发方式、启动恢复、失败处理、prompt 规则、pending 语义、`proposalKey` 去重与撤销。
+Dreaming 从会话片段提炼记忆。DSH 在宿主内调用模型，AGY 和 Hermes 使用准备与提交两阶段协议。Hermes 后台运行时由 `ctx.llm` 完成提炼。整理输入可能发送到所选模型服务。
 
 ## 触发方式
 
-- **手动**：DSH 中通过 `/memory dream` 命令或 `memory_dream` 工具立即入队；AGY 中通过 `memory-dream` Skill 驱动 `memory_dream_prepare` / `memory_dream_commit` 两阶段工具；Hermes 中通过 `/memloom dream run` 或 MCP 两阶段工具触发。可处理当前工作区中 `status` 为 `new`、`failed-retryable` 或 `skipped` 的 episode，`since` 可选，且只按 episode 创建时间过滤（`createdAt >= since`）。
-- **自动（代码存在，默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；每个工作区额外受 `autoDreamMinIntervalMs`（默认 5 分钟）限制；队列全局并发 1。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。在 Hermes 中，正常结束的主会话（`on_session_end`）按 `(hermes_home, scope_key)` 单飞锁在后台通过 `ctx.llm`（`auxiliary.memloom_dream`）异步执行两阶段整理。
+- **手动**：DSH 中通过 `/memory dream` 命令或 `memory_dream` 工具立即入队；AGY 中通过 `memory-dream` Skill 驱动 `memory_dream_prepare` / `memory_dream_commit` 两阶段工具；Hermes 中通过 `/memloom dream run` 或 MCP 两阶段工具触发。Hermes 还可用 `/memloom dream run --scope bot` 整理当前 Bot 的片段。DSH 手动整理可处理当前工作区中 `status` 为 `new`、`failed-retryable` 或 `skipped` 的 episode，`since` 可选，且只按 episode 创建时间过滤（`createdAt >= since`）。
+- **自动（默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；每个工作区额外受 `autoDreamMinIntervalMs`（默认 5 分钟）限制；队列全局并发 1。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。在 Hermes 中，正常结束的主会话（`on_session_end`）按 `(hermes_home, scope_key)` 单飞锁在后台通过 `ctx.llm`（`auxiliary.memloom_dream`）异步执行两阶段整理。
 - **冷会话回填（随 autoDream 开启）**：`sessionCursors` 按 `sessionId` 记录 `lastProcessedSeq`，只扫描最近 `dreamLookbackDays`（默认 7 天）内、属于本工作区的会话，从游标之后读取以避免重复提炼，每次最多 `dreamMaxSessionsPerRun`（默认 10）个会话。
 
-无论手动还是自动，Dreaming 生成的提案默认先进入 `pending`，等待人工审阅（除非用户显式开启 `autoAcceptProposals`）。
+`autoDream` 只决定是否自动发起整理。`autoAcceptProposals` 默认关闭，开启后 DSH 会尝试自动接受 Dream 和 Organize 提案，AGY 与 Hermes 只对 Dream 尝试自动接受。
 
 ## 整理已有记忆（organize）
 
-`/memory organize` 或 `memory_organize` 是独立于 episode 队列的手动整理：它读取当前作用域（工作区 + 全局 `preference`）最多 60 条 active 记忆，按 importance 降序、同 importance 按更新时间升序选取，把 id、类型、作用域、importance、标题与最多 512 字节正文送进模型。
+Organize 从单一目标作用域选取最多 60 条 `active` 记忆，不消费片段队列。按重要度降序、更新时间升序选取，每条提供 ID、类型、作用域、重要度、标题和最多 512 字节正文。工作区整理不混入全局记忆。DSH 使用 `/memory organize` 或 `memory_organize`，AGY 与 Hermes 使用 `memory_organize_prepare` 和 `memory_organize_commit`。
 
 - 模型输出仍为 `{"memories":[...]}`；每条必须带非空 `supersedes`，引用本次输入中真实存在的记忆 id；`sourceEpisodeIds` 可为空。
-- 产物一律 `pending`、`origin='dream'`、`ownership='derived'`；`proposalKey` 仍按 type、scope、规范化标题、正文 hash 与排序后的来源计算（来源为空）。
+- 产物默认为 `pending`、`origin='dream'`、`ownership='derived'`；`proposalKey` 仍按 type、scope、规范化标题、正文 hash 与排序后的来源计算（来源为空）。
 - 接受一条 organize 提案时，服务端先把它 `supersedes` 中所有仍为 active 的记录逐条归档（每条走独立的 `memory.archive` 操作并留审计），再在 `memory.accept` 中激活新记录；不会出现两条 active。
 - 被归档的旧记录不属于 dream run 的撤销范围（归档以用户身份记录），需要恢复时用管理页 Restore。
 - 作用域内没有 active 记忆时，organize 直接以 `completed` 结束、不调用模型。
 
-## 启动恢复与冷会话对账
+## 启动恢复与冷会话对账（DSH）
 
 - 服务启动时先打开存储并完成 `operations.recover()`；该步骤失败会使服务不 ready。随后执行 dreamer 的 `failInterruptedRuns()` 与 `resumeQueued()`，这两个恢复步骤失败只记录警告，不阻断服务 ready；最后才构建检索索引与注册工具。
 - **`queued` dream 恢复**：持久化的 `queued` dream 会按原 dream id 重新排队，不新建 dream；排序上手动请求优先于自动请求，自动请求优先于 rebuild；已在调度队列中的 id 会跳过，因此重复调用恢复不会生成重复 dream 或重复提案。该恢复不受 `autoDream` 影响，显式排队的手动 dream 在默认关闭自动整理时也会恢复。
@@ -28,7 +28,7 @@ Dreaming 是 memloom 的离线记忆整理引擎，输入是 `episodes` 队列�
 - **冷会话启动对账**：仅当 `autoDream = true` 且冷会话数据源可用时执行。启动会列出会话并按规范化工作区分组，只处理 `createdAt` 在最近 `dreamLookbackDays`（默认 7 天）内的冷会话，逐个工作区串行回填，避免并发写同一存储域；某工作区失败只记录警告，不影响其他工作区。对账异步执行，不阻塞插件加载。`autoDream = false` 时启动既不读取冷会话，也不因冷回填调用 LLM。
 - `sessionCursors` 只在对应 dream `completed` 后推进；`failed` / `cancelled` 不推进，避免下次启动跳过未整理的内容。
 
-## 失败分类、退避与暂停
+## 失败分类、退避与暂停（DSH）
 
 Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重试与暂停策略：
 
@@ -37,7 +37,7 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 - **`other`**：模型输出不是合法 JSON、条目字段非法等无法归类的失败。episode 保持 `failed-retryable`，不会标为 `processed`；同一个 episode 连续 3 次 `other` 失败后会被标记 `skipped`，dream 错误信息包含 `skipped after 3 attempts`，后续自动 dream 不再领取该 episode；手动 dream 仍可通过 `since` 或重试策略重新纳入。
 - **暂停状态**：fatal 失败或手动 dream 失败都会暂停自动 dream；手动 dream 成功会清除暂停与退避。失败计数、退避截止时间与暂停原因只保存在当前进程内，不写入 storage；**重启后暂停与退避状态重置**，自动 dream 从正常状态重新开始。该机制没有新增配置字段，也不修改 `autoDream` 用户配置。
 
-## 模型模式
+## 模型模式（DSH）
 
 `dreamModelMode = 'follow-session' | 'fixed'`，默认 `follow-session`：
 
@@ -82,9 +82,9 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 
 ## Pending 语义
 
-- 所有 dreaming 生成的 `lesson` / `wiki` / `worklog(daily)` 一律 `status = 'pending'`、`ownership = 'derived'`、`origin = 'dream'`、`reviewedByUserAt` 为空；organize 的合并/替换提案同样如此。所有 dream 产物仍然 pending，不会自动 active。
-- `pending` 不参与检索与索引，只在 Settings → Memory 的“待审阅”中可见。
-- 用户在 Settings 审阅 Accept / Edit before accept 后才转为 `active`，同时 `ownership` 转为 `user` 并写入 `reviewedByUserAt`。
+- Dream 和 Organize 新建的提案初始为 `pending`，来源为 `dream`，所有权为 `derived`。启用自动接受且适用于本次整理时，成功接受的条目转为 `active`，保留派生所有权。
+- `pending` 不参与常规检索与索引。可在 DSH 设置页、Desktop 待审阅视图、AGY/Hermes 的 `memory-review` Skill 或 Hermes 的 `/memloom pending` 中查看。
+- 人工接受或编辑后接受时，状态转为 `active`，所有权转为 `user` 并写入 `reviewedByUserAt`。
 - 高置信度不等于事实：模型不会因为“很有把握”而绕过审阅，`confidence` 不作为自动置为 `active` 的依据。
 - 例外：`worklog(turn)` 是确定性写入，不调用 LLM，即使 `autoDream = false` 也按条件生成。
 
@@ -104,8 +104,8 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 
 ## 当前限制
 
-- 每次 dream 仍是一次模型调用，只读取脱敏后的 episode 摘要（每条不超过 2KB）与最多 20 条相关记忆标题；不读取会话转录原文，也不提供转录检索工具。
-- organize 每次最多读取 60 条 active 记忆（标题 + 512 字节正文），只产 `pending`；只整理当前作用域，不跨工作区合并。
+- DSH 每批通常请求模型一次，结构校验失败时可再尝试一次修复。整理使用片段摘要和相关记忆，不提供转录检索工具。AGY 与 Hermes 的模型调用由执行两阶段协议的代理或后台任务负责。
+- Organize 每次最多读取 60 条同作用域记录，不跨工作区合并。
 - 最近工作索引最多 3 条：优先 dream 产出的 active `worklog(daily)`，不足时用最近 7 天内 active `worklog(turn)` 补足，只取标题与日期。
 - `dreamMaxEpisodes`（默认 40）、`dreamMaxTokens`（默认 4096）以及 episode 摘要预算与相关记忆条数都是默认预算；健康检查与证据分级不会扩大这些预算。
-- 自动 dreaming 与冷会话回填默认关闭；即使开启，所有产物仍需人工审阅。
+- 自动整理默认关闭。DSH 的自动冷会话回填受 `autoDream` 控制，人工审阅策略由独立的 `autoAcceptProposals` 决定。

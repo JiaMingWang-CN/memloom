@@ -23,8 +23,13 @@ import {
   shouldCreateWorklog,
   type CaptureEpisodeInput,
 } from '../core/worklog.ts'
-import { normalizeWorkspaceKey } from '../core/workspace.ts'
-import type { EpisodeRecord } from '../shared/types.ts'
+import {
+  botScopeKey,
+  normalizeBotKey,
+  normalizeWorkspaceKey,
+  type BotIdentity,
+} from '../core/workspace.ts'
+import type { EpisodeRecord, MemoryScope } from '../shared/types.ts'
 import { isEffectiveWorkspacePath, resolveHermesDataPaths } from './paths.ts'
 
 /** Whitelisted summary of a single non-memloom tool invocation within a turn. */
@@ -65,6 +70,7 @@ export interface HermesTurnCaptureDeps {
   readonly engine: MemoryEngine
   readonly sessionStore: AgySessionStateStore
   readonly config: ResolvedMemoryConfig
+  readonly bot?: BotIdentity | null
   readonly hermesHome?: string
   readonly hermesRoot?: string
   readonly now?: () => Date
@@ -204,26 +210,45 @@ export async function captureHermesTurn(
       ? existingSession!.workspaceRoot!
       : undefined
 
-  if (resolvedRawWorkspace === undefined) {
-    return {
-      skipped: true,
-      reason: 'no_effective_workspace',
-      episodesWritten: 0,
-      worklogWritten: false,
-      pendingEpisodesCount: 0,
-    }
-  }
+  let scopeKind: 'workspace' | 'bot'
+  let workspaceRoot: string
+  let workspaceKey: string
+  let memoryScope: MemoryScope
 
-  const workspaceRoot = path.resolve(resolvedRawWorkspace)
-  const workspaceKey = normalizeWorkspaceKey(workspaceRoot)
-  if (workspaceKey.length === 0) {
-    return {
-      skipped: true,
-      reason: 'no_effective_workspace',
-      episodesWritten: 0,
-      worklogWritten: false,
-      pendingEpisodesCount: 0,
+  if (resolvedRawWorkspace !== undefined) {
+    workspaceRoot = path.resolve(resolvedRawWorkspace)
+    workspaceKey = normalizeWorkspaceKey(workspaceRoot)
+    if (workspaceKey.length === 0) {
+      return {
+        skipped: true,
+        reason: 'no_effective_workspace',
+        episodesWritten: 0,
+        worklogWritten: false,
+        pendingEpisodesCount: 0,
+      }
     }
+    scopeKind = 'workspace'
+    memoryScope = { kind: 'workspace', key: workspaceKey, root: workspaceRoot }
+  } else {
+    const normalizedBotKey =
+      deps.bot !== undefined && deps.bot !== null ? normalizeBotKey(deps.bot.key) : ''
+    if (normalizedBotKey.length === 0) {
+      return {
+        skipped: true,
+        reason: 'no_effective_workspace',
+        episodesWritten: 0,
+        worklogWritten: false,
+        pendingEpisodesCount: 0,
+      }
+    }
+    scopeKind = 'bot'
+    workspaceKey = botScopeKey(normalizedBotKey)
+    workspaceRoot = workspaceKey
+    const botName = deps.bot?.name?.trim()
+    memoryScope =
+      botName !== undefined && botName.length > 0
+        ? { kind: 'bot', key: normalizedBotKey, name: botName }
+        : { kind: 'bot', key: normalizedBotKey }
   }
 
   const shouldRedact = config.redactSecrets !== false
@@ -301,6 +326,7 @@ export async function captureHermesTurn(
       sessionId,
       workspaceKey,
       workspaceRoot,
+      scope: memoryScope,
       turn: nextTurnNumber,
       sourceSeqs: [nextTurnNumber],
       files: touchedFiles,
@@ -315,6 +341,7 @@ export async function captureHermesTurn(
 
     const persistedTurnEpisode: EpisodeRecord | undefined = await engine.appendEpisode({
       sessionId,
+      scopeKind,
       workspaceKey,
       workspaceRoot,
       kind: 'turn',
@@ -333,6 +360,7 @@ export async function captureHermesTurn(
     if (isCorrection && prompt !== undefined) {
       const corrRecord = await engine.appendEpisode({
         sessionId,
+        scopeKind,
         workspaceKey,
         workspaceRoot,
         kind: 'user-correction',
@@ -350,6 +378,7 @@ export async function captureHermesTurn(
     for (const failure of nonTransientFailures) {
       const failRecord = await engine.appendEpisode({
         sessionId,
+        scopeKind,
         workspaceKey,
         workspaceRoot,
         kind: 'tool-failure',
@@ -409,11 +438,18 @@ export async function captureHermesTurn(
     }
   }
 
+  const nextWorkspaceRoot =
+    scopeKind === 'workspace'
+      ? (existingSession?.workspaceRoot ?? workspaceRoot)
+      : existingSession?.workspaceRoot
   await sessionStore.write({
     conversationId: sessionId,
-    workspaceRoot: existingSession?.workspaceRoot ?? workspaceRoot,
+    ...(nextWorkspaceRoot === undefined ? {} : { workspaceRoot: nextWorkspaceRoot }),
     scopeKey: existingSession?.scopeKey ?? workspaceKey,
     indexSources: existingSession?.indexSources ?? [],
+    ...(existingSession?.staticIndexSources === undefined
+      ? {}
+      : { staticIndexSources: existingSession.staticIndexSources }),
     captureTurn: nextTurnNumber,
     ...(assistantFinal === undefined
       ? existingSession?.previousAssistantText === undefined

@@ -6,18 +6,24 @@
 
 memloom 的 Hermes Agent 适配采用「薄原生插件 + 复用共享内核 Stdio MCP Server」架构：
 
-- **共享内核零漂移**：存储、BM25 检索、脱敏与强密钥拒写、操作日志恢复与两阶段 Dream 状态机全部复用 `src/core/`，与 DSH / AGY 保持 100% 导出格式兼容。
+- **共享内核**。各宿主复用 `src/core/` 的存储契约、检索、脱敏、操作恢复和导入导出格式。目标宿主仍需支持对应作用域或提供映射。
 - **不抢占 `memory.provider` 槽位**：一期以通用插件形式运行，可与 Hermes 内置 `MEMORY.md` / `USER.md` 或其它外部记忆插件共存。
-- **纯标准库插件层**：`.hermes-plugin/` 仅使用 Python 3.11+ 标准库（零第三方 pip 依赖），负责注册生命周期钩子、安全门禁、`/memloom` 斜杠命令、`hermes memloom` CLI 命令、共享 Skills 与 `memloom_dream` 辅助任务槽位。
+- **Python 插件层**：`.hermes-plugin/` 基于 Python 3.11+，无必装的第三方 pip 依赖（配置流程优先使用已安装的 PyYAML，缺失时使用标准库回退），负责注册生命周期钩子、安全门禁、`/memloom` 斜杠命令、`hermes memloom` CLI 命令、共享 Skills 与 `memloom_dream` 辅助任务槽位。
 
-## 多 Profile 数据隔离
+## 多 Profile（Bot）三层作用域与双域存储
 
-Hermes 支持多 Profile（Bots）隔离运行。memloom 采用双域存储策略：
+Hermes 支持多 Profile（Bots）并行协作。memloom 在 Hermes 上提供 `global` / `bot` / `workspace` 三层作用域，并采用两库双域存储策略：
 
-- **全局偏好共享**：`<HERMES_ROOT>/memloom/global.json` 存放跨 Profile 共享的全局 `preference` 记录。
-- **工作区记忆隔离**：每个 Profile 独立拥有 `<PROFILE_HERMES_HOME>/memloom/memory.json`，存放该 Profile 的 `workspace` 记忆、`episodes`、`dreams`、`audit`、`operations` 与 `session_cursors`。
-- **双域锁序与防串写**：跨进程写锁严格按「先 `global`、后 `profile`」顺序加锁并逆序释放；MCP Server 启动时会校验每次调用注入的 `profileDataDir`，若因 `hermes profile create --clone` 导致配置指向旧 Profile，将 fail-closed 拒写并提示重新运行 `hermes -p <name> memloom setup`。
-- **无有效工作区降级**：当会话没有 `cwd` 或 `cwd` 等于/位于 `$HERMES_HOME` 内部时（如部分 Gateway 聊天会话），自动降级为仅 `global` 偏好可见，绝不污染无关工作区；用户可通过 `/memloom workspace <abs-path>` 为当前会话显式绑定工作区。
+- **共享域（`<HERMES_ROOT>/memloom/global.json`）**保存 `global` 和 `workspace` 记忆。同一根目录下的 Bot 共享画像与全局偏好。工作区记录可跨 Bot 使用，但常规召回要求工作区键匹配。
+- **Bot 独享域（`<PROFILE_HERMES_HOME>/memloom/memory.json`）**：存放当前 Bot 独享的 `bot` 作用域记忆（支持四类：`preference`、`lesson`、`wiki`、`worklog`）以及会话片段、会话游标和新建的 Dream 记录。Bot 记忆与 Dream 的审计和操作记录写入独享域，共享记忆的审计和操作记录写入共享域。
+- **备份前置幂等迁移**：从早期版本（`workspace` 存放在各 Profile 私有库）升级启动时，`SplitFileMemoryDomain` 会先为共享库与 Profile 库分别创建带时间戳的本地快照备份，再将 Profile 库中的历史 `workspace` 和 `global` 记忆幂等迁入共享库（按 ID 匹配，以内容修订号和更新时间处理冲突。共享库写入成功后才清理源记录，失败时保留备份，下次启动重试）。
+- **双域锁序与防串写**：跨进程写锁严格按「先共享库 `global`、后 Bot 库 `profile`」顺序加锁并逆序释放；MCP Server 启动时会校验每次调用注入的 `profileDataDir`，若因 `hermes profile create --clone` 导致配置指向旧 Profile，将 fail-closed 拒写并提示重新运行 `hermes -p <name> memloom setup`。
+
+缺少 `cwd`、路径为相对路径，或路径位于 Hermes 主目录或共享根目录内时，不将其作为项目工作区。无有效工作区时可召回全局和当前 Bot 记忆，片段捕获归入当前 Bot。可用 `/memloom workspace <abs-path>` 绑定项目目录。
+
+默认 Profile 以 `HERMES_HOME` 为根目录。路径形如 `<root>/profiles/<name>` 时，`<root>` 是共享根目录，`<name>` 用作 Bot 标识。未设置 `HERMES_HOME` 时，Windows 优先使用 `%LOCALAPPDATA%\hermes`，其他情况使用 `~/.hermes`。
+
+`MEMLOOM_DATA_DIR` 可覆盖 Profile 数据目录，`MEMLOOM_GLOBAL_STORE_PATH` 可覆盖共享文件。`MEMLOOM_STORE_PATH` 优先于目录设置，单独指定会切换为单文件模式，不再使用上述双域迁移。要同时自定义两个文件，需分别设置两个路径并指向不同文件。
 
 ## 安装与启用
 
@@ -54,7 +60,7 @@ hermes plugins enable memloom/.hermes-plugin
 
 ### 3. 配置当前 Profile 的 MCP Server
 
-使用非交互式配置命令写入 `<HERMES_HOME>/config.yaml` 中的 `mcp_servers.memloom`（自动保留其余配置并生成备份）：
+可先用 `hermes memloom setup --dry-run` 预览变更。使用非交互式配置命令写入 `<HERMES_HOME>/config.yaml` 中的 `mcp_servers.memloom`（自动保留其余配置并生成备份）：
 
 ```bash
 # 默认 Profile
@@ -80,13 +86,13 @@ hermes memloom status
 
 memloom 在 Hermes 中按严格顺序注册了两个 `pre_tool_call` 钩子（对非 `mcp__memloom__*` 工具零文件/进程开销直接放行）：
 
-1. **钩子 #1（权威上下文注入）**：纯 Python 原子创建/复用 `${profileDataDir}/.runtime-nonce`（`0o600`），解析当前会话权威工作区（`/memloom workspace` 绑定 > 有效 `cwd` > `global-only`），通过 `modify` 注入 `__hermesHostContext`。
+1. **钩子 #1（权威上下文注入）**：纯 Python 原子创建/复用 `${profileDataDir}/.runtime-nonce`（`0o600`），解析当前会话权威工作区（`/memloom workspace` 绑定 > 有效 `cwd` > `global + bot`），通过 `modify` 注入 `__hermesHostContext`。
 2. **钩子 #2（审批与阻断门禁）**：
    - 常规审批模式下，8 个敏感工具及 `memory_list`/`memory_export` 的越权调用（`scope="all"`、跨工作区 `workspaceRoot`、`outputPath` 本地写盘）均返回 `action: "approve"`，且每次生成唯一 `rule_key`（`memloom:<tool>:<12hex>`），防止审批弹窗的 `[a]lways` 造成永久放行。
    - **`approvals.mode: off` 或 `--yolo` 强制降级 `block`**：当宿主审批被关闭时，以下 4 类高危调用会被**强制硬阻断**（`action: "block"`），并在提示中引导用户改用纯人工触发的 `/memloom` 斜杠命令：
      - `mcp__memloom__memory_review` → 改用 `/memloom review accept|reject <id>`
      - `mcp__memloom__memory_delete` → 改用 `/memloom delete <id> --rev <n> --confirm`
-     - `mcp__memloom__memory_purge` → 改用 `/memloom purge <workspace|global|all> --confirm-text "PURGE <scopeKey>"`
+     - `mcp__memloom__memory_purge` → 改用 `/memloom purge <workspace|bot|global|all> --confirm-text "PURGE <scopeKey>"`
      - `mcp__memloom__memory_import`（`mode="replace"`）→ 改用 `/memloom import <path> --replace --scope <scope> --confirm`
    - **Fail-closed 兜底**：参数畸形（非对象）、未知 `mcp__memloom__*` 工具、nonce 读取失败或门禁内部任意异常一律返回 `block`。
 
@@ -97,28 +103,33 @@ memloom 在 Hermes 中按严格顺序注册了两个 `pre_tool_call` 钩子（�
 | 命令 | 说明 |
 | --- | --- |
 | `/memloom status` | 查看当前 Profile、数据路径、有效工作区与记录/待审统计 |
-| `/memloom pending` | 列出当前待审阅的 `pending` 提案 |
+| `/memloom pending` | 默认最多列出 50 条。先查当前可见提案，无工作区或结果为空时查询全部可访问工作区。审阅前请核对作用域。 |
 | `/memloom review accept <id> [--title ...] [--body ...]` | 人工批准提案（可先编辑标题或正文） |
 | `/memloom review reject <id>` | 人工拒绝提案 |
 | `/memloom delete <id> --rev <n> --confirm` | 人工永久物理删除指定版本记忆 |
-| `/memloom purge <workspace\|global\|all> --confirm-text "PURGE <scopeKey>"` | 人工清空指定作用域的全部记忆与片段 |
-| `/memloom import <path> [--replace --scope <scope> --confirm]` | 人工导入兼容 JSON 快照（`--replace` 必须显式附带 `--confirm`） |
+| `/memloom purge <workspace\|bot\|global\|all> --confirm-text "PURGE <scopeKey>"` | 永久清除所选范围的记忆、片段和游标。`scopeKey` 分别为规范化工作区键、`bot:<key>`、`global` 或 `all` |
+| `/memloom import <path> [--replace --scope <workspace\|bot\|global\|all> --confirm]` | 默认合并。替换需要 `--confirm`，省略范围时按工作区解析，无工作区时应明确指定范围。Bot 数据映射到当前 Bot，工作区仅自动映射当前同键工作区。未映射记录在合并时跳过，替换时中止。 |
+| `/memloom import-user-md [--path <abs-path>]` | 默认读取 `<HERMES_HOME>/memories/USER.md`，去除首尾空白后将全文作为一条全局 `profile` 写入。不会修改源文件。 |
 | `/memloom workspace [<abs-path>\|clear]` | 为当前会话绑定或清除有效工作区（按 `session_key` 隔离） |
 | `/memloom config [show \| set <key> <value>]` | 查看或更新运行配置（修改 Dream 三元组时自动同步 `auxiliary.memloom_dream`） |
-| `/memloom dream [status \| run]` | 查看最近 Dream 状态或手动触发一次后台两阶段 Dream |
+| `/memloom dream [status \| run [--scope bot\|workspace]]` | 查看最近整理状态，或在后台整理当前 Bot 或工作区的片段。 |
 
-## 会话注入、异步捕获与后台 `autoDream`
+> **导入前检查共享范围**。命令行等价用法为 `hermes memloom import-user-md [--path <abs-path>]`。两个入口均不接受 `--scope`。新记录标题固定为 `User Profile (USER.md)`，成功写入后立即生效，同一共享库中的其他 Bot 也可召回。文件不会被拆成待审提案。重复执行可能返回已有记录，不会持续同步源文件。
 
-- **会话注入**：通过 `register_system_prompt_section` 注入精简记忆使用规则与基线索引；`pre_llm_call` 默认在首轮或开启 `refreshIndexOnChange` 时按需刷新（子代理与定时任务默认跳过）。
-- **后台异步捕获**：`post_llm_call` 在守护线程中异步捕获主会话轮次并脱敏写入 `episodes` 与条件 `worklog(turn)`；严格白名单提取工具名/成败/错误码/涉及文件（绝不提取 `thinking` 或原始工具大文本），过滤 `mcp__memloom__*` 自身调用、子代理、cron、中断轮次与纯瞬态报错，并通过 `session_cursors` 按 `(sessionId, turnId)` 幂等去重。
-- **后台两阶段 Dream（`ctx.llm` + `auxiliary.memloom_dream`）**：
+## 动静分离注入、异步捕获与多作用域后台 `autoDream`
+
+- **动静分离上下文注入（保护 KV Prompt Cache）**：
+  - **静态层**。`register_system_prompt_section` 调用 `render-system-prompt`，冻结规则、全局画像与偏好（各最多 5 条）、当前 Bot 的高优规则（最多 4 条）、相关记忆（最多 4 条）和最近工作（最多 2 条）。条数受字节预算约束。
+  - **动态层**。`pre_llm_call` 仅注入当前工作区的高优 Lesson（最多 4 条）、相关 Lesson 与 Wiki（最多 5 条）及最近工作（最多 3 条）。切换或离开工作区时，即使 `refreshIndexOnChange=false` 也会作废旧索引。新工作区使用新基线。
+- **后台异步捕获（支持无工作区 `bot` 捕获）**：`post_llm_call` 在后台线程中异步捕获主会话轮次并脱敏写入 `episodes` 与条件 `worklog(turn)`；存在有效工作区时写入 `workspace` 作用域，无工作区会话自动写入当前 `bot` 作用域；严格白名单提取工具名/成败/错误码/涉及文件（绝不提取 `thinking` 或原始工具大文本），过滤 `mcp__memloom__*` 自身调用、子代理、cron、中断轮次与纯瞬态报错，并通过 `session_cursors` 按 `(sessionId, turnId)` 去重。缺少稳定轮次 ID 时使用时间戳，不能保证重复回调自动合并。
+- **后台两阶段多作用域 Dream（`ctx.llm` + `auxiliary.memloom_dream`）**：
   - 插件注册自有辅助任务槽位 `memloom_dream`，由 `on_session_end`（仅 `completed && !failed && !interrupted` 的主会话）或 `/memloom dream run` 在后台线程异步执行。
-  - 按 `(hermes_home, scope_key)` 持有非阻塞单飞锁，防止同作用域并发重入。
-  - 所有 Dream 产物一律进入 `pending` 状态待人工经 `/memloom review` 审阅；若后台 LLM 超时、抛错或返回非结构化结果，自动执行 `dream-fail` 将已认领的 `processing` episodes 立即归还为 `failed-retryable`，绝不伪造空结果跳过片段。
+  - `dream-check` / `dream-prepare` / `dream-commit` 支持同时分流 `bot` 与 `workspace` 作用域，画像只写入 `global`，偏好可写入 `global` 或 `bot`，并按 `(hermes_home, scope_key)` 持有非阻塞单飞锁与独立冷却窗口，防止同作用域并发重入或跨 Bot 互相阻塞。
+  - Dream 默认生成待审提案。开启 `autoAcceptProposals` 时会尝试自动接受，仍处于 `pending` 的记录可用 `/memloom review` 审阅。MCP Organize 仍需人工审阅。后台模型调用失败时会尝试通过 `dream-fail` 释放认领的片段。
 
 ### 配置后台 Dream 的模型、提供商与思考强度
 
-可通过 CLI、`/memloom config` 或 MCP `memory_config` 任意入口配置（后台每次调用 `ctx.llm` 前会自动检测 `config.json` 与 `config.yaml` 的差异并同步）：
+`hermes memloom config set` 接受 `--auto-dream`、`--dream-mode`、`--dream-provider`、`--dream-model` 和 `--dream-reasoning-effort`。其他可编辑项使用 `/memloom config set <key> <value>` 或 MCP `memory_config`（后台每次调用 `ctx.llm` 前会自动检测 `config.json` 与 `config.yaml` 的差异并同步）：
 
 ```bash
 # 查看当前 Dream 与 auxiliary.memloom_dream 配置
@@ -141,7 +152,8 @@ hermes memloom config set --dream-mode follow-session --dream-reasoning-effort m
 ## 故障排查与卸载
 
 - **克隆 Profile 后提示 `profileDataDir` 不匹配**：对新 Profile 执行 `hermes -p <profile-name> memloom setup` 更新 `config.yaml` 中的 `MEMLOOM_DATA_DIR`。
-- **Gateway 聊天会话看不到工作区记忆**：Gateway 无项目 `cwd` 时按安全策略降级为仅 `global` 偏好；发送 `/memloom workspace <项目绝对路径>` 即可为当前会话绑定工作区。
+- **状态显示 `<global + bot>`**：表示当前会话未绑定有效工作区，常规召回与捕获使用全局记忆与当前 Bot 记忆。
+- **Gateway 聊天会话看不到工作区记忆**：Gateway 无项目 `cwd` 时自动使用 `global + bot` 记忆（不会污染无关代码仓）；发送 `/memloom workspace <项目绝对路径>` 即可为当前会话绑定项目工作区，使用 `/memloom workspace clear` 清除绑定后会重新按有效 `cwd` 判断工作区。切换或离开工作区时作废旧索引。
 - **卸载插件（保留用户记忆数据）**：
   1. 执行 `hermes plugins disable memloom/.hermes-plugin`；
   2. 从 `<HERMES_HOME>/config.yaml` 移除 `mcp_servers.memloom` 与 `auxiliary.memloom_dream`；

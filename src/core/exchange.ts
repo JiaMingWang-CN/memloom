@@ -33,9 +33,10 @@ import {
   type MemoryStore,
   type MemoryStoreBatch,
 } from './store.ts'
+import { botScopeKey, normalizeBotKey, parseBotScopeKey, type BotIdentity } from './workspace.ts'
 
 /** Export scope selector. */
-export type ExportScope = 'all' | 'global' | { workspaceKey: string }
+export type ExportScope = 'all' | 'global' | { botKey: string } | { workspaceKey: string }
 
 export interface ExportRequest {
   scope: ExportScope
@@ -63,9 +64,14 @@ export interface MemoryExport {
 /** Source workspace key → local workspace target. */
 export type WorkspaceMapping = Record<string, { key: string; root: string }>
 
+/** Source bot key → local bot target. */
+export type BotMapping = Record<string, BotIdentity>
+
 export interface ImportOptions {
   mode?: 'merge' | 'replace'
   mapping?: WorkspaceMapping
+  botMapping?: BotMapping
+  defaultBot?: BotIdentity
   confirm?: boolean
   targetScope?: ExportScope
   redactSecrets?: boolean
@@ -123,18 +129,27 @@ const RUN_NOW: Serializer = (work) => work()
 
 /** Canonical confirmation/scope text of one scope selector. */
 function scopeKey(scope: ExportScope): string {
-  return scope === 'all' ? 'all' : scope === 'global' ? 'global' : scope.workspaceKey
+  if (scope === 'all') return 'all'
+  if (scope === 'global') return 'global'
+  if ('botKey' in scope) return botScopeKey(scope.botKey)
+  return scope.workspaceKey
 }
 
 function memoryInScope(record: MemoryRecord, scope: ExportScope): boolean {
   if (scope === 'all') return true
   if (scope === 'global') return record.scope.kind === 'global'
+  if ('botKey' in scope) {
+    return record.scope.kind === 'bot' && record.scope.key === normalizeBotKey(scope.botKey)
+  }
   return record.scope.kind === 'workspace' && record.scope.key === scope.workspaceKey
 }
 
 function episodeInScope(episode: EpisodeRecord, scope: ExportScope): boolean {
   if (scope === 'all') return true
   if (scope === 'global') return false
+  if ('botKey' in scope) {
+    return episode.workspaceKey === botScopeKey(scope.botKey)
+  }
   return episode.workspaceKey === scope.workspaceKey
 }
 
@@ -180,24 +195,54 @@ function redactSourceRefs(refs: MemorySourceRef[]): { refs: MemorySourceRef[]; c
   return { refs: next, changed }
 }
 
-function mappedScope(scope: MemoryScope, mapping: WorkspaceMapping): MemoryScope | undefined {
+function resolveBotTarget(
+  sourceBotKey: string,
+  botMapping: BotMapping | undefined,
+  defaultBot: BotIdentity | undefined,
+): BotIdentity | undefined {
+  const normalized = normalizeBotKey(sourceBotKey)
+  const mapped = botMapping?.[sourceBotKey] ?? botMapping?.[normalized] ?? defaultBot
+  if (mapped === undefined) return undefined
+  const key = normalizeBotKey(mapped.key)
+  if (key === '') return undefined
+  const name = mapped.name?.trim()
+  return name !== undefined && name !== '' ? { key, name } : { key }
+}
+
+function mappedScope(
+  scope: MemoryScope,
+  mapping: WorkspaceMapping,
+  botMapping?: BotMapping,
+  defaultBot?: BotIdentity,
+): MemoryScope | undefined {
   if (scope.kind === 'global') return { kind: 'global' }
+  if (scope.kind === 'bot') {
+    const target = resolveBotTarget(scope.key, botMapping, defaultBot)
+    if (target === undefined) return undefined
+    return target.name === undefined
+      ? { kind: 'bot', key: target.key }
+      : { kind: 'bot', key: target.key, name: target.name }
+  }
   const target = mapping[scope.key]
   return target === undefined
     ? undefined
     : { kind: 'workspace', key: target.key, root: target.root }
 }
 
-/** Whether two stored scopes name the same global layer or the same workspace. */
+/** Whether two stored scopes name the same global, bot or workspace layer. */
 function sameScope(left: MemoryScope, right: MemoryScope): boolean {
-  if (left.kind === 'global' || right.kind === 'global') return left.kind === right.kind
-  return left.key === right.key
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'global') return true
+  return left.key === (right as Exclude<MemoryScope, { kind: 'global' }>).key
 }
 
 /** Whether a resolved memory scope lies inside a selected replace/purge target. */
 function scopeWithin(scope: MemoryScope, target: ExportScope): boolean {
   if (target === 'all') return true
   if (target === 'global') return scope.kind === 'global'
+  if ('botKey' in target) {
+    return scope.kind === 'bot' && scope.key === normalizeBotKey(target.botKey)
+  }
   return scope.kind === 'workspace' && scope.key === target.workspaceKey
 }
 
@@ -205,6 +250,7 @@ function scopeWithin(scope: MemoryScope, target: ExportScope): boolean {
 function episodeInTarget(workspaceKey: string, target: ExportScope): boolean {
   if (target === 'all') return true
   if (target === 'global') return false
+  if ('botKey' in target) return workspaceKey === botScopeKey(target.botKey)
   return workspaceKey === target.workspaceKey
 }
 
@@ -301,7 +347,7 @@ function importInput(
 /** Build one normalized imported episode record, redacting secrets and resetting stuck `processing` status. */
 function buildImportedEpisode(
   episode: EpisodeRecord,
-  target: { key: string; root: string },
+  target: { key: string; root: string; scopeKind?: 'workspace' | 'bot' },
   redactSecrets: boolean,
 ): EpisodeRecord {
   const redactText = (value: string): string => (redactSecrets ? redactField(value).value : value)
@@ -310,6 +356,7 @@ function buildImportedEpisode(
   return {
     ...(resetProcessing ? rest : episode),
     ...(resetProcessing ? { status: 'new' as const } : {}),
+    ...(target.scopeKind === undefined ? {} : { scopeKind: target.scopeKind }),
     sessionId: `import:${episode.id}`,
     sourceSeqs: [],
     workspaceKey: target.key,
@@ -374,6 +421,8 @@ export async function importMemories(
   }
   const mode = options.mode ?? 'merge'
   const mapping = options.mapping ?? {}
+  const botMapping = options.botMapping
+  const defaultBot = options.defaultBot
   const redactSecrets = options.redactSecrets ?? true
   if (mode === 'replace' && (options.confirm !== true || options.targetScope === undefined)) {
     throw new OperationError(
@@ -396,7 +445,7 @@ export async function importMemories(
   // replace target boundary, and collect unmapped/skipped entries up front.
   const planned: { memory: MemoryRecord; scope: MemoryScope }[] = []
   for (const memory of importedMemories) {
-    const scope = mappedScope(memory.scope, mapping)
+    const scope = mappedScope(memory.scope, mapping, botMapping, defaultBot)
     if (scope === undefined) {
       report.unmapped.push(memory.id)
       continue
@@ -411,9 +460,24 @@ export async function importMemories(
     }
     planned.push({ memory, scope })
   }
-  const plannedEpisodes: { episode: EpisodeRecord; target: { key: string; root: string } }[] = []
+  const plannedEpisodes: {
+    episode: EpisodeRecord
+    target: { key: string; root: string; scopeKind?: 'workspace' | 'bot' }
+  }[] = []
   for (const episode of importedEpisodes) {
-    const target = mapping[episode.workspaceKey]
+    const parsedBotKey = parseBotScopeKey(episode.workspaceKey)
+    const isBotEpisode = episode.scopeKind === 'bot' || parsedBotKey !== null
+    let target: { key: string; root: string; scopeKind?: 'workspace' | 'bot' } | undefined
+    if (isBotEpisode) {
+      const sourceBotKey = parsedBotKey ?? normalizeBotKey(episode.workspaceKey)
+      const resolvedBot = resolveBotTarget(sourceBotKey, botMapping, defaultBot)
+      if (resolvedBot !== undefined) {
+        const key = botScopeKey(resolvedBot.key)
+        target = { key, root: key, scopeKind: 'bot' }
+      }
+    } else {
+      target = mapping[episode.workspaceKey]
+    }
     if (target === undefined) {
       report.unmapped.push(episode.id)
       continue
@@ -537,7 +601,10 @@ async function runReplaceImport(
   domain: MemoryDomainHandle,
   replacementTarget: ExportScope,
   planned: readonly { memory: MemoryRecord; scope: MemoryScope }[],
-  plannedEpisodes: readonly { episode: EpisodeRecord; target: { key: string; root: string } }[],
+  plannedEpisodes: readonly {
+    episode: EpisodeRecord
+    target: { key: string; root: string; scopeKind?: 'workspace' | 'bot' }
+  }[],
   preparedInput: (memory: MemoryRecord, scope: MemoryScope) => ReturnType<typeof importInput>,
   redactSecrets: boolean,
   report: ImportReport,
@@ -551,7 +618,7 @@ async function runReplaceImport(
     if (report.unmapped.length > 0) {
       throw new OperationError(
         'MEMORY_FORBIDDEN',
-        `replace import requires a mapping for every workspace entry; ${report.unmapped.length} entr${
+        `replace import requires a mapping for every workspace or bot entry; ${report.unmapped.length} entr${
           report.unmapped.length === 1 ? 'y is' : 'ies are'
         } unmapped`,
       )
@@ -579,6 +646,20 @@ async function runReplaceImport(
         throw new OperationError(
           'MEMORY_CONFLICT',
           `imported memory '${memory.id}' conflicts with a record outside the replace scope`,
+        )
+      }
+    }
+    const episodeIds = new Set<EpisodeId>()
+    for (const { episode } of plannedEpisodes) {
+      if (episodeIds.has(episode.id)) {
+        throw new OperationError('MEMORY_CONFLICT', `duplicate imported episode id '${episode.id}'`)
+      }
+      episodeIds.add(episode.id)
+      const existing = domain.table('episodes').get(episode.id)
+      if (existing !== undefined && !episodeInScope(existing, replacementTarget)) {
+        throw new OperationError(
+          'MEMORY_CONFLICT',
+          `imported episode '${episode.id}' conflicts with a record outside the replace scope`,
         )
       }
     }
@@ -797,7 +878,13 @@ function resetScopeRows<T extends { workspaceKey: string }>(
 ): Promise<number> {
   const ids = [...table.entries()]
     .filter(([, row]) =>
-      scope === 'all' ? true : scope === 'global' ? false : row.workspaceKey === scope.workspaceKey,
+      scope === 'all'
+        ? true
+        : scope === 'global'
+          ? false
+          : 'botKey' in scope
+            ? row.workspaceKey === botScopeKey(scope.botKey)
+            : row.workspaceKey === scope.workspaceKey,
     )
     .map(([id]) => id)
   return table.deleteMany(ids)

@@ -11,6 +11,7 @@ import {
   MEMORY_STATUSES,
   MEMORY_TYPES,
   renderJsonOutput,
+  serializeScope,
 } from './schemas.ts'
 
 /**
@@ -79,7 +80,7 @@ export function memoryReadTool(ctx: Context, service: MemoryService): ToolDefini
         title: record.title,
         body: record.body,
         tags: record.tags,
-        scope: record.scope,
+        scope: serializeScope(record.scope),
         sourceRefs: record.sourceRefs.map((ref) => ({
           sessionId: ref.sessionId,
           ...(ref.eventSeq === undefined ? {} : { eventSeq: ref.eventSeq }),

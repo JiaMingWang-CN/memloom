@@ -111,12 +111,14 @@ describe('create form', () => {
     })
   })
 
-  it('forces the preference type for a global memory', async () => {
+  it('limits a global memory to profile or preference types', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined)
     render(h(MemoryCreate, { onSave, onCancel: () => undefined }))
     fireEvent.click(screen.getByLabelText('create.scope'))
     fireEvent.click(screen.getByText('scope.global'))
-    expect(screen.getByText('create.globalHint')).toBeTruthy()
+    // Default type switches from lesson to profile when entering global scope
+    fireEvent.click(screen.getByLabelText('create.type'))
+    fireEvent.click(screen.getByText('type.preference'))
     fireEvent.change(screen.getByLabelText('create.titleField'), { target: { value: 'pref' } })
     fireEvent.change(screen.getByLabelText('create.bodyField'), { target: { value: 'body' } })
     fireEvent.click(screen.getByText('create.submit'))

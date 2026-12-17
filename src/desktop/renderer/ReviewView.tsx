@@ -385,7 +385,9 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
                             { style: { fontSize: '12px', color: 'var(--ml-text-muted)' } },
                             current.record.scope.kind === 'global'
                               ? t('scope.global')
-                              : current.record.scope.root,
+                              : current.record.scope.kind === 'bot'
+                                ? `bot:${current.record.scope.name ?? current.record.scope.key}`
+                                : current.record.scope.root,
                           ),
                         ),
                         h(

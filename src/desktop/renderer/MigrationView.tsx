@@ -48,9 +48,14 @@ function normalizeWorkspaceKey(rawRoot: string): string {
   return rawRoot.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 }
 
+function mappingLabel({ key, root }: { key: string; root: string }): string {
+  return key.startsWith('bot:') ? `${root} (${key})` : root
+}
+
 function scopeLabel(scope: ExportScope): string {
   if (scope === 'all') return t('desktop.migrate.targetScopeAll')
   if (scope === 'global') return t('desktop.migrate.targetScopeGlobal')
+  if ('botKey' in scope) return `bot:${scope.botKey}`
   return scope.workspaceKey
 }
 
@@ -152,12 +157,16 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
     if (isRecordsMode && props.initialSelection?.kind === 'records') {
       return props.initialSelection
     }
+    const selectedWs = sourceWorkspacesList.find((w) => w.key === sourceWorkspaceKey)
+    const isBotSource = selectedWs?.scopeKind === 'bot' || sourceWorkspaceKey.startsWith('bot:')
     const scope: ExportScope =
       scopeKind === 'all'
         ? 'all'
         : scopeKind === 'global'
           ? 'global'
-          : { workspaceKey: sourceWorkspaceKey }
+          : isBotSource
+            ? { botKey: sourceWorkspaceKey.replace(/^bot:/, '') }
+            : { workspaceKey: sourceWorkspaceKey }
     return { kind: 'scope', scope, includeArchived, includeEpisodes }
   }
 
@@ -225,7 +234,9 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
       ? 'all'
       : targetScopeKind === 'global'
         ? 'global'
-        : { workspaceKey: targetScopeWorkspaceKey }
+        : targetScopeWorkspaceKey.startsWith('bot:')
+          ? { botKey: targetScopeWorkspaceKey.slice(4) }
+          : { workspaceKey: targetScopeWorkspaceKey }
 
   const hasSkippedWorkspace =
     preview !== undefined &&
@@ -239,6 +250,9 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
       if (target === null || target === undefined) return false
       if (effectiveTargetScope === 'all') return false
       if (effectiveTargetScope === 'global') return true
+      if ('botKey' in effectiveTargetScope) {
+        return target.key !== `bot:${effectiveTargetScope.botKey}`
+      }
       return target.key !== effectiveTargetScope.workspaceKey
     })
 
@@ -560,7 +574,7 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
                             value: sourceWorkspaceKey,
                             options: sourceWorkspacesList.map((w) => ({
                               value: w.key,
-                              label: w.root,
+                              label: mappingLabel(w),
                             })),
                             fullWidth: true,
                             onChange: (v) => {
@@ -639,11 +653,17 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
                         'div',
                         { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
                         preview.sourceWorkspaces.map((ws) => {
+                          const isBot = ws.key.startsWith('bot:')
                           const cur = mapping[ws.key]
                           const curVal = cur === null || cur === undefined ? '__skip__' : cur.key
                           const opts = [
                             { value: '__skip__', label: t('desktop.migrate.mappingSkip') },
-                            ...allTargetChoices.map((c) => ({ value: c.key, label: c.root })),
+                            ...allTargetChoices
+                              .filter((c) => c.key.startsWith('bot:') === isBot)
+                              .map((c) => ({
+                                value: c.key,
+                                label: mappingLabel(c),
+                              })),
                           ]
                           return h(
                             'div',
@@ -663,7 +683,11 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
                             h(
                               'div',
                               { style: { minWidth: 0 } },
-                              h('div', { style: { fontSize: '12px', fontWeight: 500 } }, ws.root),
+                              h(
+                                'div',
+                                { style: { fontSize: '12px', fontWeight: 500 } },
+                                mappingLabel(ws),
+                              ),
                               h(
                                 'div',
                                 {
@@ -691,14 +715,15 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
                                   }
                                 },
                               }),
-                              h(
-                                Button,
-                                {
-                                  size: 'sm',
-                                  onClick: () => void pickDirectoryForWorkspace(ws.key),
-                                },
-                                t('desktop.migrate.pickDir'),
-                              ),
+                              !isBot &&
+                                h(
+                                  Button,
+                                  {
+                                    size: 'sm',
+                                    onClick: () => void pickDirectoryForWorkspace(ws.key),
+                                  },
+                                  t('desktop.migrate.pickDir'),
+                                ),
                             ),
                           )
                         }),
@@ -843,7 +868,7 @@ export function MigrationView(props: MigrationViewProps): React.ReactElement {
                                     value: targetScopeWorkspaceKey,
                                     options: allTargetChoices.map((c) => ({
                                       value: c.key,
-                                      label: c.root,
+                                      label: mappingLabel(c),
                                     })),
                                     fullWidth: true,
                                     onChange: setTargetScopeWorkspaceKey,

@@ -5,13 +5,16 @@ processes multiplex cleanly across profiles.
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
 import atexit
 import json
 import logging
 import os
+import re
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -171,8 +174,51 @@ def build_system_prompt_renderer(ctx: Any) -> Callable[[Mapping[str, Any]], str]
     return render_section
 
 
+def _normalize_workspace_key(raw_path: str) -> str:
+    normalized = os.path.abspath(raw_path).replace("\\", "/")
+    while len(normalized) > 1 and normalized.endswith("/"):
+        normalized = normalized[:-1]
+    if re.match(r"^[a-zA-Z]:$", normalized):
+        normalized = f"{normalized}/"
+    if re.match(r"^[a-zA-Z]:/", normalized) or normalized.startswith("//"):
+        normalized = normalized.lower()
+    return normalized
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session_id):
+        return session_id
+    encoded = urllib.parse.quote(session_id, safe="-_!~*'()")
+    if 0 < len(encoded) <= 128:
+        return encoded
+    return base64.urlsafe_b64encode(session_id.encode("utf-8")).decode("ascii").rstrip("=")[:128]
+
+
+def _read_session_last_workspace_key(paths: Mapping[str, str], session_key: str) -> str | None:
+    trimmed = session_key.strip()
+    if not trimmed:
+        return None
+    sessions_dir = paths.get("sessions_dir")
+    if not isinstance(sessions_dir, str) or not sessions_dir.strip():
+        return None
+    try:
+        state_path = Path(sessions_dir) / f"{_sanitize_session_id(trimmed)}.json"
+        if not state_path.is_file():
+            return None
+        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return None
+        ws_root = parsed.get("workspaceRoot")
+        if isinstance(ws_root, str) and ws_root.strip():
+            if is_effective_workspace(ws_root, paths["hermes_home"], paths["hermes_root"]):
+                return _normalize_workspace_key(ws_root)
+    except Exception:
+        return None
+    return None
+
+
 def build_pre_llm_hook(ctx: Any) -> Callable[..., dict[str, Any] | None]:
-    """Build the ``pre_llm_call`` hook callback with zero-Node fast skips."""
+    """Build the ``pre_llm_call`` hook callback with workspace-switch invalidation and zero-Node fast skips."""
 
     def on_pre_llm_call(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
         info: dict[str, Any] = {}
@@ -194,15 +240,29 @@ def build_pre_llm_hook(ctx: Any) -> Callable[..., dict[str, Any] | None]:
             if cfg.get("injectForSubagents") is not True:
                 return None
 
+        paths = resolve_hermes_paths(hermes_home)
+        session_key = str(
+            info.get("conversation_id")
+            or info.get("conversationId")
+            or info.get("session_id")
+            or info.get("sessionId")
+            or info.get("session_key")
+            or ""
+        ).strip()
+        effective_ws = _resolve_bound_or_cwd_workspace(ctx, info, paths)
+        current_ws_key = _normalize_workspace_key(effective_ws) if effective_ws is not None else None
+        last_ws_key = _read_session_last_workspace_key(paths, session_key) if session_key else None
+        workspace_changed = current_ws_key != last_ws_key
+
         is_first_turn = bool(info.get("is_first_turn", info.get("isFirstTurn", False)))
         refresh_enabled = cfg.get("refreshIndexOnChange") is True
-        if not is_first_turn and not refresh_enabled:
+        if not is_first_turn and not workspace_changed and not refresh_enabled:
             return None
 
         payload = {
             "sessionId": info.get("session_id") or info.get("sessionId") or "",
             "conversationId": info.get("conversation_id") or info.get("conversationId"),
-            "cwd": info.get("cwd"),
+            "cwd": effective_ws,
             "userMessage": info.get("user_message") or info.get("userMessage") or "",
             "isFirstTurn": is_first_turn,
             "parentSessionId": parent_session_id,

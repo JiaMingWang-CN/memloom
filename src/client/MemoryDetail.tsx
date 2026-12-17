@@ -323,7 +323,15 @@ export function MemoryDetail(props: MemoryDetailProps): React.ReactElement {
           },
           t(`status.${record.status}`),
         ),
-        h(Tag, null, record.scope.kind === 'global' ? t('scope.global') : t('scope.workspace')),
+        h(
+          Tag,
+          null,
+          record.scope.kind === 'global'
+            ? t('scope.global')
+            : record.scope.kind === 'bot'
+              ? `${t('scope.bot')}: ${record.scope.name ?? record.scope.key}`
+              : t('scope.workspace'),
+        ),
         record.pinned ? h(Tag, { tone: 'warn' }, t('detail.pinned')) : null,
       ),
     ),

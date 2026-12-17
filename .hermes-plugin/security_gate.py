@@ -5,7 +5,7 @@ Callback #1 (``build_context_inject_hook``):
   - Atomically creates or loads ``${profileDataDir}/.runtime-nonce`` in pure
     Python (``O_CREAT | O_EXCL | O_WRONLY``, mode ``0o600``).
   - Resolves authoritative ``workspaceRoot`` (``/memloom workspace`` session
-    binding > active effective ``cwd`` > global-only) and injects
+    binding > active effective ``cwd`` > global + bot) and injects
     ``__hermesHostContext`` via ``{"action": "modify", "args": ...}``.
 
 Callback #2 (``build_approval_gate_hook``):
@@ -436,12 +436,12 @@ def _hard_block_guidance(canonical: str) -> str:
         return (
             "BLOCKED: approvals.mode is 'off' (or --yolo is active), so mcp__memloom__memory_purge "
             "cannot be executed by the model. Please use the human slash command instead: "
-            '/memloom purge <workspace|global|all> --confirm-text "PURGE <scopeKey>"'
+            '/memloom purge <workspace|bot|global|all> --confirm-text "PURGE <scopeKey>"'
         )
     return (
         "BLOCKED: approvals.mode is 'off' (or --yolo is active), so mcp__memloom__memory_import "
         "(mode=replace) cannot be executed by the model. Please use the human slash command instead: "
-        "/memloom import <path> --replace --scope <workspace|global|all> --confirm"
+        "/memloom import <path> --replace --scope <workspace|bot|global|all> --confirm"
     )
 
 
@@ -475,6 +475,7 @@ def build_context_inject_hook(ctx: Any) -> Callable[..., dict[str, Any] | None]:
                 "nonce": nonce,
                 "profileDataDir": paths["profile_data_dir"],
                 "profileName": paths["profile_name"],
+                "botKey": paths["profile_name"].strip().lower(),
             }
             if workspace_root is not None:
                 host_context["workspaceRoot"] = workspace_root

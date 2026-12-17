@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: memloom, DSH/AGY and Node.js versions
+      description: memloom version or commit, host (DSH, Antigravity, Hermes or Desktop), operating system, and relevant Node.js or Python versions
     validations:
       required: true
   - type: textarea

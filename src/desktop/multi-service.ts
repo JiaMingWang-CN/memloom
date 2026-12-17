@@ -26,6 +26,7 @@ import {
   type WorkspaceSummary,
 } from '../core/engine.ts'
 import type {
+  BotMapping,
   ExportRequest,
   ExportScope,
   ImportOptions,
@@ -39,6 +40,7 @@ import type {
 } from '../core/exchange.ts'
 import { OperationError } from '../core/operations.ts'
 import type { ListRequest, ListResult } from '../core/store.ts'
+import { botScopeKey, parseBotScopeKey } from '../core/workspace.ts'
 import type {
   DreamRun,
   MemoryRecord,
@@ -226,12 +228,14 @@ function collectExportWorkspaces(
 ): readonly { readonly key: string; readonly root: string; readonly count: number }[] {
   const map = new Map<string, { key: string; root: string; count: number }>()
   for (const record of payload.memories) {
-    if (record.scope.kind !== 'workspace') continue
-    const existing = map.get(record.scope.key)
+    const scope = record.scope
+    if (scope.kind === 'global') continue
+    const key = scope.kind === 'bot' ? botScopeKey(scope.key) : scope.key
+    const existing = map.get(key)
     if (existing === undefined) {
-      map.set(record.scope.key, {
-        key: record.scope.key,
-        root: record.scope.root,
+      map.set(key, {
+        key,
+        root: scope.kind === 'bot' ? (scope.name ?? scope.key) : scope.root,
         count: 1,
       })
     } else {
@@ -239,10 +243,14 @@ function collectExportWorkspaces(
     }
   }
   for (const episode of payload.episodes) {
-    if (!map.has(episode.workspaceKey)) {
-      map.set(episode.workspaceKey, {
-        key: episode.workspaceKey,
-        root: episode.workspaceRoot,
+    const bot =
+      parseBotScopeKey(episode.workspaceKey) ??
+      (episode.scopeKind === 'bot' ? episode.workspaceKey : null)
+    const key = bot === null ? episode.workspaceKey : botScopeKey(bot)
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        root: bot ?? episode.workspaceRoot,
         count: 0,
       })
     }
@@ -253,6 +261,7 @@ function collectExportWorkspaces(
 function workspaceTargetWithinScope(targetKey: string, targetScope: ExportScope): boolean {
   if (targetScope === 'all') return true
   if (targetScope === 'global') return false
+  if ('botKey' in targetScope) return targetKey === botScopeKey(targetScope.botKey)
   return targetKey === targetScope.workspaceKey
 }
 
@@ -919,6 +928,23 @@ export class MultiClientService {
     const payload = await this.buildMigrationPayload(request.sourceClientId, request.selection)
     const sourceWorkspaces = collectExportWorkspaces(payload)
 
+    const botMapping: BotMapping = Object.create(null)
+    const mapping: WorkspaceMapping = Object.create(null)
+    for (const [source, target] of Object.entries(request.mapping)) {
+      const from = parseBotScopeKey(source)
+      const to = parseBotScopeKey(target.key)
+      if (from !== null && to !== null) {
+        botMapping[from] = { key: to, name: target.root }
+      } else if (!source.startsWith('bot:') && !target.key.startsWith('bot:')) {
+        mapping[source] = target
+      } else {
+        throw new OperationError(
+          'MEMORY_FORBIDDEN_SCOPE',
+          'Bot and workspace mappings cannot cross scopes.',
+        )
+      }
+    }
+
     if (request.mode === 'replace') {
       if (request.confirm !== true || request.targetScope === undefined) {
         throw new OperationError(
@@ -931,13 +957,13 @@ export class MultiClientService {
         if (mapped === undefined || mapped.key.trim() === '' || mapped.root.trim() === '') {
           throw new OperationError(
             'MEMORY_FORBIDDEN',
-            `Replace migration requires an explicit mapping for every source workspace; missing "${ws.key}".`,
+            `Replace migration requires an explicit mapping for every source workspace or bot; missing "${ws.key}".`,
           )
         }
         if (!workspaceTargetWithinScope(mapped.key, request.targetScope)) {
           throw new OperationError(
             'MEMORY_FORBIDDEN',
-            `Mapped workspace "${mapped.key}" for source "${ws.key}" lies outside targetScope.`,
+            `Mapped scope "${mapped.key}" for source "${ws.key}" lies outside targetScope.`,
           )
         }
       }
@@ -946,7 +972,8 @@ export class MultiClientService {
     return this.runClientWrite(request.targetClientId, (targetEntry) =>
       targetEntry.engine.import(payload, {
         mode: request.mode,
-        mapping: request.mapping,
+        mapping,
+        botMapping,
         ...(request.confirm !== undefined ? { confirm: request.confirm } : {}),
         ...(request.targetScope !== undefined ? { targetScope: request.targetScope } : {}),
       }),

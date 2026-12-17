@@ -606,4 +606,43 @@ describe('AGY MCP Server real Node child process', () => {
     const exitCode = await exited
     expect(exitCode).toBe(0)
   }, 20_000)
+
+  it('exposes profile type in AGY tools while keeping bot scope hidden', async () => {
+    const dir = makeTempDir()
+    const { server, clientToServer, serverToClient } = await createInProcessServer(dir)
+    const client = new JsonRpcTestClient(clientToServer, serverToClient)
+    try {
+      await client.request(1, 'initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+      })
+      const listRes = await client.request(2, 'tools/list')
+      const tools = (
+        listRes.result as {
+          tools: Array<{
+            name: string
+            inputSchema: { properties?: Record<string, { enum?: string[] }> }
+          }>
+        }
+      ).tools
+      const writeTool = tools.find((t) => t.name === 'memory_write')!
+      expect(writeTool.inputSchema.properties?.type?.enum).toContain('profile')
+      expect(writeTool.inputSchema.properties?.scope?.enum).toEqual(['workspace', 'global'])
+
+      const profRes = await client.request(3, 'tools/call', {
+        name: 'memory_write',
+        arguments: {
+          type: 'profile',
+          title: 'AGY User Profile',
+          body: 'Full-stack engineer',
+        },
+      })
+      const profPayload = JSON.parse(
+        (profRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as { scope: { kind: string } }
+      expect(profPayload.scope).toEqual({ kind: 'global' })
+    } finally {
+      await server.stop()
+    }
+  })
 })

@@ -1262,6 +1262,7 @@ function MemorySectionBody(props: BodyProps): React.ReactElement {
                     { value: 'worklog', label: t('type.worklog') },
                     { value: 'wiki', label: t('type.wiki') },
                     { value: 'preference', label: t('type.preference') },
+                    { value: 'profile', label: t('type.profile') },
                   ],
                   onChange: setType,
                 }),
@@ -1583,7 +1584,9 @@ function MemorySectionBody(props: BodyProps): React.ReactElement {
                         null,
                         dialog.record.scope.kind === 'global'
                           ? t('scope.global')
-                          : t('scope.workspace'),
+                          : dialog.record.scope.kind === 'bot'
+                            ? `${t('scope.bot')}: ${dialog.record.scope.name ?? dialog.record.scope.key}`
+                            : t('scope.workspace'),
                       ),
                     ),
                     dialog.record.supersedes.length === 0

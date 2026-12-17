@@ -1,6 +1,6 @@
 name: memloom
 version: '0.3.0'
-description: 'Local-first long-term experience memory for Hermes Agent: multi-profile shared global preferences, isolated workspace memory, BM25 retrieval, dreaming, and human review.'
+description: 'Local-first long-term experience memory for Hermes Agent: shared global profile/preferences and workspace memories, per-bot memory, BM25 retrieval, dreaming, and human review.'
 author: memloom
 cli_commands:
   - memloom

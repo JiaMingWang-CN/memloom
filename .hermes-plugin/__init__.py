@@ -74,6 +74,13 @@ def _setup_cli_parser(parser: Any) -> None:
     cfg_set.add_argument("--dream-model", default=None)
     cfg_set.add_argument("--dream-reasoning-effort", default=None)
 
+    import_user_md_parser = subparsers.add_parser(
+        "import-user-md",
+        help="Read-only import of Hermes USER.md into memloom global profile memory",
+    )
+    import_user_md_parser.add_argument("--path", default=None, help="Explicit absolute path to USER.md")
+    import_user_md_parser.add_argument("--hermes-home", default=None, help="Explicit HERMES_HOME directory")
+
 
 def _handle_cli_command(args: Any) -> int:
     setup_mod = _load_local_module("memloom_hermes_setup_cli", "setup.py")
@@ -148,6 +155,22 @@ def _handle_cli_command(args: Any) -> int:
         )
         return 0
 
+    if action == "import-user-md":
+        paths_mod = _load_local_module("memloom_hermes_paths_cli", "paths.py")
+        bridge_mod = _load_local_module("memloom_hermes_bridge_cli", "node_bridge.py")
+        resolved_home = paths_mod.resolve_hermes_paths(hermes_home)["hermes_home"]
+        cmd_args: dict[str, Any] = {}
+        explicit_path = getattr(args, "path", None)
+        if isinstance(explicit_path, str) and explicit_path.strip():
+            cmd_args["inputPath"] = explicit_path.strip()
+        result = bridge_mod.invoke_hermes_hook(
+            "cli-cmd",
+            {"action": "import-user-md", "args": cmd_args, "approvedByHuman": True},
+            hermes_home=resolved_home,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
     status = setup_mod.get_profile_status(hermes_home)
     print(json.dumps(status, ensure_ascii=False, indent=2))
     return 0
@@ -183,14 +206,17 @@ def register(ctx: Any) -> None:
     dream_runner = dream_mod.HermesDreamRunner(ctx)
     dream_runner.register_aux_task(ctx)
     try:
-        ctx._memloom_trigger_dream = lambda *, hermes_home, cwd, session_key: dream_runner.maybe_trigger_async(
-            hermes_home=hermes_home,
-            cwd=cwd,
-            session_id=session_key,
-            completed=True,
-            failed=False,
-            interrupted=False,
-            force=True,
+        ctx._memloom_trigger_dream = (
+            lambda *, hermes_home, cwd, session_key, scope=None: dream_runner.maybe_trigger_async(
+                hermes_home=hermes_home,
+                cwd=cwd,
+                session_id=session_key,
+                completed=True,
+                failed=False,
+                interrupted=False,
+                force=True,
+                scope=scope,
+            )
         )
     except Exception:
         pass

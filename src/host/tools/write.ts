@@ -24,7 +24,7 @@ export function memoryWriteTool(ctx: Context, service: MemoryService): ToolDefin
   return defineTool({
     name: 'memory_write',
     description:
-      'Create or update one long-term memory. Write only durable knowledge the environment cannot give back: reusable rules, verified approaches, pitfalls and stable user preferences. Do not write task progress, completed actions, code or file contents, current config values, git history or command output. Never copy, paraphrase or summarize already auto-loaded project instructions or docs (such as AGENTS.md, CLAUDE.md, README or the injected skills list). When given a broad request to perform memory operations and the current session has no new discoveries, pitfalls, decisions or user corrections, do not copy existing docs to fill the store. Keep each memory concise and focused on a single independent topic with a searchable title; never bundle unrelated modules or constraints into one long note. Search first and update an existing memory (id + expectedContentRevision) instead of duplicating it. Explicit writes are active immediately. Literal \\n sequences in title or body are normalized to real newlines when the text has no real newlines. Strong secrets (private keys, API keys, tokens) are refused; record where the credential is configured instead.',
+      'Create or update one long-term memory. Write only durable knowledge the environment cannot give back: reusable rules, verified approaches, pitfalls, user profile and stable user preferences. Do not write task progress, completed actions, code or file contents, current config values, git history or command output. Never copy, paraphrase or summarize already auto-loaded project instructions or docs (such as AGENTS.md, CLAUDE.md, README or the injected skills list). When given a broad request to perform memory operations and the current session has no new discoveries, pitfalls, decisions or user corrections, do not copy existing docs to fill the store. Keep each memory concise and focused on a single independent topic with a searchable title; never bundle unrelated modules or constraints into one long note. Search first and update an existing memory (id + expectedContentRevision) instead of duplicating it. Explicit writes are active immediately. Literal \\n sequences in title or body are normalized to real newlines when the text has no real newlines. Strong secrets (private keys, API keys, tokens) are refused; record where the credential is configured instead.',
     parameters: {
       id: { type: 'string', description: 'Existing memory id to update; omit to create.' },
       type: { type: 'string', required: true, enum: MEMORY_TYPES, description: 'Memory type.' },
@@ -33,7 +33,8 @@ export function memoryWriteTool(ctx: Context, service: MemoryService): ToolDefin
       scope: {
         type: 'string',
         enum: ['workspace', 'global'],
-        description: 'workspace (default) or global; global is allowed only for preferences.',
+        description:
+          'workspace (default) or global; global is allowed only for profile and preference memories (profile must be global).',
       },
       tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags.' },
       importance: { type: 'number', description: 'Importance in [0, 1].' },
