@@ -15,7 +15,7 @@ Recall them when needed; stay quiet when not.
 
 [Overview](#overview) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Management](#management) · [Privacy and security](#privacy-and-security) · [Install](#install) · [Configuration](#configuration) · [Architecture](#architecture) · [Release notes](#release-notes) · [FAQ](#faq)
 
-[![Status](https://img.shields.io/badge/status-0.3.0--dev-blue)](#development-progress)
+[![Status](https://img.shields.io/badge/status-0.4.0--dev-blue)](#development-progress)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#install)
 ![License](https://img.shields.io/badge/license-MIT-green)
 [![Local first](https://img.shields.io/badge/data-local--first-brightgreen)](#privacy-and-security)
@@ -23,7 +23,7 @@ Recall them when needed; stay quiet when not.
 </div>
 
 > [!NOTE]
-> **Development release (0.x).** The source package still reports `0.3.0` and includes [unreleased changes](CHANGELOG.md#unreleased). GitHub Releases provides AGY, DSH and Desktop artifacts. Build Hermes from source. There is no npm release.
+> **Development release (0.x).** The current version is `0.4.0`. GitHub Releases provides AGY, DSH and Desktop artifacts. Build Hermes from source. There is no npm release.
 >
 > This document tracks the implemented capabilities in this repository. Before a stable release, interfaces, configuration and behavior may still change. See [`CHANGELOG.md`](CHANGELOG.md) for detailed release changes.
 
@@ -173,7 +173,7 @@ Refresh is merged only before a later real model request and never wakes the age
 
 ## Management
 
-The current source provides four management surfaces. Some changes are [unreleased](CHANGELOG.md#unreleased). For the v0.3.0 packages, refer to the corresponding release notes.
+`memloom` v0.4.0 provides four management surfaces. Refer to [CHANGELOG](CHANGELOG.md) for detailed release notes.
 
 ### 1. Memloom Desktop (standalone cross-host workbench)
 
@@ -276,13 +276,13 @@ The long-term direction is to add shadow runs, limited autonomy and ordinary una
 
 ## Install
 
-> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.3.0` remains a 0.x development release.
+> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.4.0` remains a 0.x development release.
 
-**Plugins and source builds**: Node.js `>=24.9.0` (`pnpm` is only needed when building from source; Hermes Agent additionally requires Python `>=3.11`). Download prebuilt AGY, DSH, and Desktop artifacts from [GitHub Releases v0.3.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.3.0) or build each target independently from source — all four targets remain isolated and verified separately:
+**Plugins and source builds**: Node.js `>=24.9.0` (`pnpm` is only needed when building from source; Hermes Agent additionally requires Python `>=3.11`). Download prebuilt AGY, DSH, and Desktop artifacts from [GitHub Releases v0.4.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.4.0) or build each target independently from source — all four targets remain isolated and verified separately:
 
 ### Option A: Antigravity (AGY) native plugin
 
-- **From Release (recommended)**: download [`memloom-agy-plugin-0.3.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-agy-plugin-0.3.0.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
+- **From Release (recommended)**: download [`memloom-agy-plugin-0.4.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-agy-plugin-0.4.0.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
 - **From source**:
   ```bash
   git clone https://github.com/JiaMingWang-CN/memloom.git
@@ -297,21 +297,21 @@ Requires locally installed DSH `0.2.2-rc.5` (`engines.dsh` declares `^0.2.2-rc.5
 
 - **From Release (recommended)**:
   ```bash
-  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-0.3.0.tgz
+  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-0.4.0.tgz
   ```
-  You can also download `memloom-0.3.0.tgz` and install it from the DSH Plugins page, then restart DSH.
+  You can also download `memloom-0.4.0.tgz` and install it from the DSH Plugins page, then restart DSH.
 - **From source**:
   ```bash
   pnpm install
   pnpm build          # produces dist/host and dist/client.js
   dsh plugin --profile desktop add link:./
-  # or run `pnpm pack` to produce memloom-0.3.0.tgz
+  # or run `pnpm pack` to produce memloom-0.4.0.tgz
   ```
   See [`examples/cordis.patch.yml`](examples/cordis.patch.yml) for a minimal patch config, and `dsh plugin --profile desktop remove memloom` to uninstall.
 
 ### Option C: Memloom Desktop (standalone app)
 
-- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.3.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-desktop-0.3.0-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
+- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.4.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-desktop-0.4.0-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
 - **Local browser-app mode / build from source**:
   ```bash
   pnpm install
@@ -406,7 +406,7 @@ In `0.x`, memloom does not aim at:
 
 ## Development progress
 
-The repository is at **`0.3.0` development (0.x)**. Implemented and test-covered capabilities include:
+The repository is at **`0.4.0` development (0.x)**. Implemented and test-covered capabilities include:
 
 - host-agnostic shared memory core (`src/core/`): domain storage, CRUD, scope isolation, version control, operation log, audit, capacity control, import/export and crash recovery;
 - local BM25 retrieval, new-session index injection (baseline and optional delta refresh), whitelisted Episode capture, conditional `worklog(turn)`, spoken "remember" capture in DSH and AGY, and Dreaming / Organize consolidation;
@@ -426,7 +426,7 @@ The default policy keeps `autoDream=false`, `refreshIndexOnChange=false` and `au
 ## FAQ
 
 **Can I rely on memloom for long-term daily use now?**
-The repository is at `0.3.0` development (0.x) and has not reached a stable release. Features work and are covered by automated tests, but interfaces, configuration and behavior may still change.
+The repository is at `0.4.0` development (0.x) and has not reached a stable release. Features work and are covered by automated tests, but interfaces, configuration and behavior may still change.
 
 **Will it organize my memories automatically?**
 Not by default. `autoDream=false`, so you trigger organization manually (via the `memory-dream` Skill in AGY, `/memory dream` / `Dream now` in DSH, or `/memloom dream run` in Hermes). With `autoAcceptProposals=false`, automatic runs also leave proposals `pending` for review.
@@ -462,6 +462,6 @@ This project uses the [MIT license](LICENSE). Sponsor brand and marks remain the
 
 **Let experience remain, so every new session can move forward.**
 
-memloom · Local-first long-term memory · 0.3.0-dev
+memloom · Local-first long-term memory · 0.4.0-dev
 
 </div>

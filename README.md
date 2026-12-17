@@ -15,7 +15,7 @@
 
 [项目简介](#项目简介) · [使用场景](#使用场景) · [工作方式](#工作方式) · [管理体验](#管理体验) · [隐私与安全](#隐私与安全) · [安装](#安装) · [配置](#配置) · [架构说明](#架构说明) · [发布说明](#发布说明) · [FAQ](#faq)
 
-[![Status](https://img.shields.io/badge/status-0.3.0--dev-blue)](#开发进度)
+[![Status](https://img.shields.io/badge/status-0.4.0--dev-blue)](#开发进度)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#安装)
 [![License](https://img.shields.io/badge/license-MIT-green)](#许可证)
 [![Local first](https://img.shields.io/badge/data-local--first-brightgreen)](#隐私与安全)
@@ -23,7 +23,7 @@
 </div>
 
 > [!NOTE]
-> **当前为 0.x 开发版本。** 源码包版本为 `0.3.0`，包含 [尚未发布的变更](CHANGELOG.md#unreleased)。GitHub Releases 提供 AGY、DSH 和 Desktop 产物，Hermes 从源码构建。不发布 npm 包。
+> **当前为 0.x 开发版本。** 当前版本为 `0.4.0`，GitHub Releases 提供 AGY、DSH 和 Desktop 产物，Hermes 从源码构建。不发布 npm 包。
 >
 > 本文描述的能力与当前仓库实现保持同步；在达到正式稳定版前，界面、配置与行为仍可能调整。详细版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -173,7 +173,7 @@ DSH 与 AGY 的基线索引按下面五组选择候选，最终条数受字节�
 
 ## 管理体验
 
-当前源码提供四种管理方式。使用 v0.3.0 发布包时，请以 [CHANGELOG](CHANGELOG.md) 的对应版本说明为准。
+`memloom` v0.4.0 提供四种管理方式，详细版本变更见 [CHANGELOG](CHANGELOG.md)。
 
 ### 1. Memloom Desktop（跨宿主独立桌面客户端）
 
@@ -277,13 +277,13 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 ## 安装
 
-> memloom **仅通过 GitHub 仓库与 GitHub Releases 分发（不发布 npm 包）**。`0.3.0` 仍处于 0.x 开发阶段。
+> memloom **仅通过 GitHub 仓库与 GitHub Releases 分发（不发布 npm 包）**。`0.4.0` 仍处于 0.x 开发阶段。
 
-**插件与源码构建环境**：Node.js `>=24.9.0`（从源码构建需额外准备 `pnpm`；Hermes Agent 插件额外需 Python `>=3.11`）。AGY、DSH 与 Desktop 产物从 [GitHub Releases v0.3.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.3.0) 获取或本地构建，Hermes 插件随源码仓构建挂载，各端产物互不混用且隔离校验：
+**插件与源码构建环境**：Node.js `>=24.9.0`（从源码构建需额外准备 `pnpm`；Hermes Agent 插件额外需 Python `>=3.11`）。AGY、DSH 与 Desktop 产物从 [GitHub Releases v0.4.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.4.0) 获取或本地构建，Hermes 插件随源码仓构建挂载，各端产物互不混用且隔离校验：
 
 ### 方式 A：Antigravity（AGY）原生插件
 
-- **从 Release 安装（推荐）**：下载 [`memloom-agy-plugin-0.3.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-agy-plugin-0.3.0.zip)，解压至 `~/.gemini/config/plugins/memloom`，重新加载 AGY 并检查插件未被禁用。采用目录安装时无需重复登记 `plugins.json`（零外部 `node_modules` 依赖，仅需本机 Node.js）。
+- **从 Release 安装（推荐）**：下载 [`memloom-agy-plugin-0.4.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-agy-plugin-0.4.0.zip)，解压至 `~/.gemini/config/plugins/memloom`，重新加载 AGY 并检查插件未被禁用。采用目录安装时无需重复登记 `plugins.json`（零外部 `node_modules` 依赖，仅需本机 Node.js）。
 - **从源码构建**：
   ```bash
   git clone https://github.com/JiaMingWang-CN/memloom.git
@@ -298,21 +298,21 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 - **从 Release 安装（推荐）**：
   ```bash
-  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-0.3.0.tgz
+  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-0.4.0.tgz
   ```
-  也可下载 `memloom-0.3.0.tgz` 后在 DSH 的 Plugins 页面手动安装，完成后重启 DSH。
+  也可下载 `memloom-0.4.0.tgz` 后在 DSH 的 Plugins 页面手动安装，完成后重启 DSH。
 - **从源码构建与调试**：
   ```bash
   pnpm install
   pnpm build          # 产出 dist/host 与 dist/client.js
   dsh plugin --profile desktop add link:./
-  # 或执行 pnpm pack 生成 memloom-0.3.0.tgz
+  # 或执行 pnpm pack 生成 memloom-0.4.0.tgz
   ```
   最小 patch 配置示例见 [`examples/cordis.patch.yml`](examples/cordis.patch.yml)，卸载可执行 `dsh plugin --profile desktop remove memloom`。
 
 ### 方式 C：Memloom Desktop（独立桌面客户端）
 
-- **Windows `win-x64` 安装程序（无需另装 Node.js）**：下载 Release 中的 [`memloom-desktop-0.3.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.3.0/memloom-desktop-0.3.0-win-x64-setup.exe) 安装运行（支持同时发现并管理本机 AGY 与 DSH 记忆库）。
+- **Windows `win-x64` 安装程序（无需另装 Node.js）**：下载 Release 中的 [`memloom-desktop-0.4.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-desktop-0.4.0-win-x64-setup.exe) 安装运行（支持同时发现并管理本机 AGY 与 DSH 记忆库）。
 - **本地浏览器应用模式 / 源码打包**：
   ```bash
   pnpm install
@@ -407,7 +407,7 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 
 ## 开发进度
 
-仓库当前处于 **`0.3.0` 开发版本（0.x）**，已实现并完成自动化测试的范围包括：
+仓库当前处于 **`0.4.0` 开发版本（0.x）**，已实现并完成自动化测试的范围包括：
 
 - 零宿主依赖共享核心（`src/core/`）：领域存储、CRUD、作用域隔离、版本控制、操作日志、审计、容量控制、导入导出与崩溃恢复；
 - 本地 BM25 检索、新会话记忆索引注入（基线与可选增量刷新）、Episode 白名单捕获、条件 `worklog(turn)`、DSH 与 AGY 的口头“记住”捕获与 Dreaming / Organize 整理闭环；
@@ -427,7 +427,7 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 ## FAQ
 
 **memloom 现在可以用来长期使用吗？**
-仓库处于 `0.3.0` 开发版本（0.x），尚未发布稳定版。功能可用且有自动化测试覆盖，但接口、配置与界面仍可能调整。
+仓库处于 `0.4.0` 开发版本（0.x），尚未发布稳定版。功能可用且有自动化测试覆盖，但接口、配置与界面仍可能调整。
 
 **会自动整理我的记忆吗？**
 默认不会。`autoDream=false`，由你手动触发（AGY 可通过 `memory-dream` Skill，DSH 可运行 `/memory dream` 或点击 `Dream now`，Hermes 可运行 `/memloom dream run`）。保持 `autoAcceptProposals=false` 时，自动整理生成的提案也会保留在 `pending` 待审。
@@ -463,6 +463,6 @@ DSH 与 AGY 在满足捕获条件、识别到明确请求且本轮没有成功�
 
 **让经验留下来，让每个新会话接着前进。**
 
-memloom · Local-first long-term memory · 0.3.0-dev
+memloom · Local-first long-term memory · 0.4.0-dev
 
 </div>

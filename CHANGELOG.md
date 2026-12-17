@@ -9,6 +9,8 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 
 - Unified 3-layer scope (`global` / `bot` / `workspace`) × 5-type (`profile` / `preference` / `lesson` / `wiki` / `worklog`) memory model across shared core (`src/shared/`, `src/core/`):
@@ -251,7 +253,8 @@ The project is in 0.x development and has not published a stable release.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.2...v0.2.3

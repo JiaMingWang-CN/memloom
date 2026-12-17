@@ -1,6 +1,6 @@
 {
   "name": "memloom-desktop-packager",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Isolated Electron & electron-builder packaging workspace for Memloom Desktop (0.x development preview).",
   "scripts": {
