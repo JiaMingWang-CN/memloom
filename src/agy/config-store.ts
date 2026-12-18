@@ -106,7 +106,10 @@ export class AgyConfigStore {
    * Validate a partial config patch, merge with existing persisted overrides,
    * write atomically to disk, and return the resolved configuration.
    */
-  async savePatch(patch: Partial<MemoryConfig>): Promise<ResolvedMemoryConfig> {
+  async savePatch(
+    patch: Partial<MemoryConfig>,
+    options?: { readonly unsetKeys?: readonly (keyof MemoryConfig)[] },
+  ): Promise<ResolvedMemoryConfig> {
     const cleanPatch = validateMemoryConfigPatch(patch)
 
     let release!: () => void
@@ -131,6 +134,7 @@ export class AgyConfigStore {
         ...existingPatch,
         ...cleanPatch,
       }
+      for (const key of options?.unsetKeys ?? []) delete merged[key]
       const resolved = resolveMemoryConfig(merged)
       const buffer = Buffer.from(JSON.stringify(merged, null, 2), 'utf8')
       await writeFileAtomic(this.configPath, buffer)
