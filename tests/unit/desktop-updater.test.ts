@@ -92,6 +92,30 @@ async function createFakeBundled(
   return { rootDir: bundledRoot, manifest, agyDir, dshTgzPath: tgzPath, hermesDir }
 }
 
+async function seedInstalledHermes(
+  sourceDir: string,
+  installDir: string,
+  profileHomes: readonly string[],
+): Promise<void> {
+  await Promise.all([
+    fs.cp(sourceDir, installDir, { recursive: true }),
+    ...profileHomes.map(async (home) => {
+      await fs.mkdir(home, { recursive: true })
+      const dataDir = JSON.stringify(path.join(home, 'memloom'))
+      const yaml = [
+        'mcp_servers:',
+        '  memloom:',
+        '    command: node',
+        '    env:',
+        `      HERMES_HOME: ${JSON.stringify(home)}`,
+        `      MEMLOOM_DATA_DIR: ${dataDir}`,
+        '',
+      ].join('\n')
+      await fs.writeFile(path.join(home, 'config.yaml'), yaml)
+    }),
+  ])
+}
+
 async function setupHarness(options?: {
   currentVersion?: string
   runtimeMode?: 'electron' | 'local-bridge'
@@ -233,16 +257,7 @@ describe('DesktopUpdater', () => {
     const workHome = path.join(defaultHome, 'profiles', 'work')
     const pausedHome = path.join(defaultHome, 'profiles', 'paused')
     const targetDir = path.join(defaultHome, 'plugins', 'memloom')
-    // Seed the state left by a previous installation without repeating the install workflow.
-    await Promise.all([
-      fs.cp(h.bundledV2.hermesDir, targetDir, { recursive: true }),
-      ...[defaultHome, workHome, pausedHome].map(async (home) => {
-        await fs.mkdir(home, { recursive: true })
-        const dataDir = JSON.stringify(path.join(home, 'memloom'))
-        const yaml = `mcp_servers:\n  memloom:\n    command: node\n    env:\n      MEMLOOM_DATA_DIR: ${dataDir}\n`
-        await fs.writeFile(path.join(home, 'config.yaml'), yaml)
-      }),
-    ])
+    await seedInstalledHermes(h.bundledV2.hermesDir, targetDir, [defaultHome, workHome, pausedHome])
     const targets = await h.pluginManager.collectEnabledInstalledSyncTargets()
     expect(targets.filter((target) => target.kind === 'hermes')).toHaveLength(3)
     const next = await createFakeBundled(h.root, '0.2.4')
@@ -363,10 +378,14 @@ describe('DesktopUpdater', () => {
       const version = '0.2.4'
       const hermesRoot = h.env.HERMES_HOME!
       const work = path.join(hermesRoot, 'profiles', 'work')
-      await fs.mkdir(work, { recursive: true })
-      await h.pluginManager.installBundled({ kind: 'hermes' })
-      await h.pluginManager.installBundled({ kind: 'hermes', profileName: 'work' })
-      await h.pluginManager.installBundled({ kind: 'agy' })
+      const installPath = path.join(hermesRoot, 'plugins', 'memloom')
+      const agyPath = path.join(h.homeDir, '.gemini', 'config', 'plugins', 'memloom')
+      await Promise.all([
+        seedInstalledHermes(h.bundledV2.hermesDir, installPath, [hermesRoot, work]),
+        fs.cp(h.bundledV2.agyDir, agyPath, { recursive: true }),
+      ])
+      const workConfig = path.join(work, 'config.yaml')
+      const previousYaml = await fs.readFile(workConfig, 'utf8')
       const agyZip = createDeterministicZip([
         {
           relativePath: 'plugin.json',
@@ -407,7 +426,6 @@ describe('DesktopUpdater', () => {
           }),
         ),
       ])
-      const installPath = path.join(hermesRoot, 'plugins', 'memloom')
       expect(h.renameImpl.mock.calls.filter(([, to]) => to === installPath)).toHaveLength(
         includeHermes ? 1 : 0,
       )
@@ -419,8 +437,12 @@ describe('DesktopUpdater', () => {
         'utf8',
       )
       expect(versionText).toContain(includeHermes ? version : '0.2.3')
-      const yaml = await fs.readFile(path.join(work, 'config.yaml'), 'utf8')
+      const agyManifest = await fs.readFile(path.join(agyPath, 'plugin.json'), 'utf8')
+      expect(JSON.parse(agyManifest)).toMatchObject({ name: 'memloom', version })
+      const yaml = await fs.readFile(workConfig, 'utf8')
       expect(yaml).toContain(JSON.stringify(work))
+      if (includeHermes) expect(yaml).toContain('mcp-server.mjs')
+      else expect(yaml).toBe(previousYaml)
     },
   )
 
