@@ -77,6 +77,96 @@ function isEmptyValue(value: string): boolean {
   return value === '' || value === '~' || /^(\{\s*\}|null)$/i.test(value)
 }
 
+/** Track quoted/flow values and block scalar bodies without parsing unrelated YAML. */
+function yamlValueContinuations(lines: string[], filePath: string): Set<number> {
+  const continuation = new Set<number>()
+  const closers: string[] = []
+  let quote = ''
+  let flowTokenStart = true
+  let valueStart = 0
+  let block: { headerIndent: number; contentIndent?: number } | undefined
+
+  const fail = () => {
+    throw yamlError(filePath, 'unterminated or malformed YAML value on line ' + (valueStart + 1))
+  }
+
+  for (const [index, line] of lines.entries()) {
+    const text = line.trim()
+    const indent = /^ */.exec(line)![0].length
+    if (block !== undefined) {
+      if (text === '' || indent >= (block.contentIndent ?? block.headerIndent + 1)) {
+        if (text !== '') block.contentIndent ??= indent
+        continuation.add(index)
+        continue
+      }
+      block = undefined
+    }
+
+    let value: string
+    if (quote !== '' || closers.length > 0) {
+      continuation.add(index)
+      value = text
+    } else {
+      if (isTrivia(line)) continue
+      const item = text.replace(/^(?:-\s+)+/, '')
+      const mapping = KEY.exec(item)
+      value = (mapping?.[2] ?? (item !== text ? item : '')).trimStart()
+      // An anchored or tagged scalar still uses indentation and quoting rules.
+      value = value.replace(/^(?:[&!]\S+\s+)+/, '')
+      valueStart = index
+      const indicator = /^[|>]([+-]?[1-9]|[1-9]?[+-])?(?:\s+#.*)?$/.exec(value)
+      if (indicator !== null) {
+        const valueIndent = indent + (mapping === null ? 0 : text.length - item.length)
+        const width = /\d/.exec(indicator[1] ?? '')?.[0]
+        block = {
+          headerIndent: valueIndent,
+          ...(width !== undefined ? { contentIndent: valueIndent + Number(width) } : {}),
+        }
+        continue
+      }
+      if (!/^["'[{]/.test(value)) continue
+      flowTokenStart = true
+    }
+
+    for (let offset = 0; offset < value.length; offset++) {
+      const char = value[offset]!
+      const following = value[offset + 1]
+      if (quote !== '') {
+        if (quote === '"' && char === '\\') {
+          offset++
+        } else if (quote === "'" && char === "'" && following === "'") {
+          offset++
+        } else if (char === quote) {
+          quote = ''
+          if (closers.length === 0) {
+            if (!/^(?:\s+#.*)?\s*$/.test(value.slice(offset + 1))) fail()
+            break
+          }
+        }
+      } else if (char === '#' && (offset === 0 || /\s/.test(value[offset - 1]!))) {
+        break
+      } else if (char === '[' || char === '{') {
+        closers.push(char === '[' ? ']' : '}')
+        flowTokenStart = true
+      } else if (char === ']' || char === '}') {
+        if (closers.pop() !== char) fail()
+        if (closers.length === 0) {
+          if (!/^(?:\s+#.*)?\s*$/.test(value.slice(offset + 1))) fail()
+          break
+        }
+        flowTokenStart = false
+      } else if (char === ',' || char === ':') {
+        flowTokenStart = true
+      } else if (!/\s/.test(char)) {
+        if (flowTokenStart && (char === '"' || char === "'")) quote = char
+        flowTokenStart = false
+      }
+    }
+  }
+  if (quote !== '' || closers.length > 0) fail()
+  return continuation
+}
+
 /** Index only the block mappings Memloom needs, retaining all original lines. */
 class HermesYaml {
   private readonly lines: string[]
@@ -85,6 +175,7 @@ class HermesYaml {
   private readonly rootEnd: number
   private readonly root: MappingEntry[]
   private readonly emptyRoot: number | undefined
+  private readonly continuation: Set<number>
 
   constructor(
     text: string,
@@ -93,11 +184,13 @@ class HermesYaml {
     this.bom = text.startsWith('\uFEFF') ? '\uFEFF' : ''
     this.lines = text.slice(this.bom.length).match(/[^\r\n]+(?:\r\n|[\r\n])?|\r\n|[\r\n]/g) ?? []
     this.eol = /\r\n|[\r\n]/.exec(text)?.[0] ?? '\n'
+    this.continuation = yamlValueContinuations(this.lines, filePath)
     this.rootEnd = this.lines.length
     const first = this.lines.findIndex((line) => !isTrivia(line))
     const start = first >= 0 && /^---(?:\s+#.*)?\s*$/.test(this.lines[first]!) ? first + 1 : 0
     const footer = this.lines.findIndex(
-      (line, index) => index >= start && /^\.\.\.(?:\s+#.*)?\s*$/.test(line),
+      (line, index) =>
+        index >= start && !this.continuation.has(index) && /^\.\.\.(?:\s+#.*)?\s*$/.test(line),
     )
     if (footer >= 0) {
       if (this.lines.slice(footer + 1).some((line) => !isTrivia(line))) {
@@ -125,6 +218,10 @@ class HermesYaml {
     let lastContent = start - 1
     for (let index = start; index < end; index++) {
       const line = this.lines[index]!
+      if (this.continuation.has(index)) {
+        lastContent = index
+        continue
+      }
       if (isTrivia(line)) continue
       const spaces = /^ */.exec(line)![0].length
       // PyYAML emits indentless sequences under a mapping key.
@@ -140,6 +237,7 @@ class HermesYaml {
       if (spaces !== indent || match === null || /^[-?:](?:\s|$)/.test(line.slice(indent))) {
         this.fail('expected a YAML mapping key on line ' + (index + 1))
       }
+      if (match[1] === '<<') this.fail('unsupported YAML merge key on line ' + (index + 1))
       if (entry !== undefined) entries.push({ ...entry, end: lastContent + 1 })
       let key: string
       try {
@@ -234,8 +332,9 @@ class HermesYaml {
 
   private comments(entry: MappingEntry): string[] {
     const comments: string[] = []
-    for (const line of this.lines.slice(entry.start, entry.end)) {
-      const text = line.trimEnd()
+    for (let index = entry.start; index < entry.end; index++) {
+      if (this.continuation.has(index)) continue
+      const text = this.lines[index]!.trimEnd()
       const match = KEY.exec(text)
       const value = match?.[2] ?? text.trimStart().replace(/^-\s*/, '')
       const { comment } = splitComment(value.trimStart())
@@ -337,16 +436,30 @@ export function prepareSyncHermesDreamAuxBlock(
 export async function writeHermesConfigYamlAtomic(
   configYamlPath: string,
   nextText: string,
+  expectedText?: string | null,
 ): Promise<{ readonly backupPath?: string }> {
-  let original: Buffer | undefined
-  try {
-    original = await readFileWithRetry(configYamlPath)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  const readOriginal = async (): Promise<Buffer | undefined> => {
+    try {
+      return await readFileWithRetry(configYamlPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return undefined
+    }
   }
+  const expectedBytes = typeof expectedText === 'string' ? Buffer.from(expectedText) : undefined
+  const assertExpected = (original: Buffer | undefined): void => {
+    if (expectedText === undefined) return
+    const matches =
+      expectedBytes === undefined ? original === undefined : original?.equals(expectedBytes)
+    if (!matches) throw yamlError(configYamlPath, 'file changed while preparing the update')
+  }
+  const original = await readOriginal()
+  assertExpected(original)
   const backupPath = original === undefined ? undefined : configYamlPath + '.memloom.bak'
-  if (original !== undefined && backupPath !== undefined)
+  if (original !== undefined && backupPath !== undefined) {
     await writeFileAtomic(backupPath, original)
+    if (expectedText !== undefined) assertExpected(await readOriginal())
+  }
   await writeFileAtomic(configYamlPath, nextText)
   return backupPath === undefined ? {} : { backupPath }
 }
@@ -362,14 +475,15 @@ export async function probeHermesConfigYaml(
     const server = yaml
       .children(yaml.section('mcp_servers'))
       .find((entry) => entry.key === 'memloom')
-    const env = yaml.children(server).find((entry) => entry.key === 'env')
+    const fields = yaml.children(server)
+    const env = fields.find((entry) => entry.key === 'env')
     const dataDir = yaml.readScalar(
       yaml.children(env).find((entry) => entry.key === 'MEMLOOM_DATA_DIR'),
     )
     return {
       exists: true,
       malformed: false,
-      mcpConfigured: server !== undefined,
+      mcpConfigured: fields.length > 0,
       ...(dataDir ? { memloomDataDir: dataDir } : {}),
     }
   } catch (error) {

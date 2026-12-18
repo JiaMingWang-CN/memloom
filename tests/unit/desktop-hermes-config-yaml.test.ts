@@ -132,6 +132,60 @@ describe('hermes-config-yaml & AgyConfigStore unsetKeys', () => {
     ).toThrow()
   })
 
+  it.each([
+    'auxiliary:\n  other: [unterminated\n',
+    'auxiliary:\n  memloom_dream:\n    model: [unterminated\n',
+    'auxiliary:\n  memloom_dream:\n    model: "unterminated\n',
+    'auxiliary:\n  memloom_dream:\n    model: "quoted" trailing\n',
+    'auxiliary:\n  other: [{mismatched: true]\n',
+    'other: &shared {}\n<<: *shared\n',
+    'other: &shared {}\nauxiliary:\n  <<: *shared\n',
+  ])('refuses unsupported merges and malformed values before changing YAML (%j)', (input) => {
+    expect(() =>
+      prepareSyncHermesDreamAuxBlock(input, { mode: 'follow-session' }, 'config.yaml'),
+    ).toThrow(expect.objectContaining({ code: 'MEMORY_INVALID_CONFIG' }))
+  })
+
+  it('preserves block scalar content, chomping, and valid flow siblings', () => {
+    const base = [
+      'existing_flow: [',
+      'unindented,',
+      'items',
+      ']',
+      'auxiliary:',
+      '  other:',
+      '    prompt: |+',
+      '      first line',
+      '      # scalar content',
+      '',
+      '    flags: [true,',
+      '      "quoted # value", { nested: yes }',
+      '    ]',
+      '  final:',
+      '    prompt: >-',
+      '      last line',
+      '      # last content',
+      '',
+      '  # user comment outside the scalar',
+      'model: default',
+      '',
+    ].join('\n')
+    const result = prepareSyncHermesDreamAuxBlock(base, { mode: 'follow-session' }, 'config.yaml')
+    expect(result.text).toContain('    prompt: |+\n      first line\n      # scalar content\n\n')
+    expect(result.text).toContain('existing_flow: [\nunindented,\nitems\n]\n')
+    expect(result.text).toContain(
+      '    flags: [true,\n      "quoted # value", { nested: yes }\n    ]\n',
+    )
+    expect(result.text).toContain(
+      '    prompt: >-\n      last line\n      # last content\n\n  memloom_dream:',
+    )
+    expect(result.text).toContain('  # user comment outside the scalar\nmodel: default\n')
+    expect(
+      prepareSyncHermesDreamAuxBlock(result.text, { mode: 'follow-session' }, 'config.yaml')
+        .changed,
+    ).toBe(false)
+  })
+
   it('writes .memloom.bak before atomic replace, probes MEMLOOM_DATA_DIR, and removes only memloom blocks', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'memloom-yaml-'))
     try {
@@ -158,6 +212,27 @@ describe('hermes-config-yaml & AgyConfigStore unsetKeys', () => {
       expect(removed.changed).toBe(true)
       expect(removed.text).toContain('  keep_me:')
       expect(removed.text).not.toContain('  memloom:')
+      await fs.writeFile(yamlPath, 'mcp_servers:\n  memloom: # no configuration yet\n')
+      expect(await probeHermesConfigYaml(yamlPath)).toEqual({
+        exists: true,
+        malformed: false,
+        mcpConfigured: false,
+      })
+      await expect(writeHermesConfigYamlAtomic(yamlPath, up.text, null)).rejects.toThrow(
+        expect.objectContaining({ code: 'MEMORY_INVALID_CONFIG' }),
+      )
+      await expect(writeHermesConfigYamlAtomic(yamlPath, up.text, 'previous text')).rejects.toThrow(
+        expect.objectContaining({ code: 'MEMORY_INVALID_CONFIG' }),
+      )
+      expect(await fs.readFile(yamlPath, 'utf8')).toBe(
+        'mcp_servers:\n  memloom: # no configuration yet\n',
+      )
+      expect(await fs.readFile(res.backupPath!, 'utf8')).toBe(
+        'mcp_servers:\n  keep_me:\n    command: "echo"\n',
+      )
+      const newPath = path.join(tmp, 'new.yaml')
+      expect(await writeHermesConfigYamlAtomic(newPath, up.text, null)).toEqual({})
+      expect(await fs.readFile(newPath, 'utf8')).toBe(up.text)
     } finally {
       await fs.rm(tmp, { recursive: true, force: true })
     }
