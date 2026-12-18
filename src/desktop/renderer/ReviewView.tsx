@@ -4,6 +4,7 @@
  * @module memloom/desktop/renderer/ReviewView
  */
 import * as React from 'react'
+import { normalizeWorkspaceKey } from '../../core/workspace.ts'
 import { formatMessage, t } from '../../client/locales.ts'
 import type { MemoryRecord } from '../../shared/types.ts'
 import type { DesktopBridgeApi } from '../ipc-contract.ts'
@@ -32,7 +33,6 @@ export interface ReviewViewProps {
   readonly banners?: React.ReactNode
   readonly onDataChanged: () => Promise<void>
   readonly onExternalChange: () => void
-  readonly onPendingCountChange: (count: number) => void
   readonly onOpenMemories: () => void
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'warn' | 'danger') => void
 }
@@ -46,8 +46,8 @@ interface PendingProposalItem {
 }
 
 export function ReviewView(props: ReviewViewProps): React.ReactElement {
-  const { bridge, clients, refreshToken, onPendingCountChange } = props
-  const [hostFilter, setHostFilter] = React.useState<'all' | 'agy' | 'dsh'>('all')
+  const { bridge, clients, refreshToken } = props
+  const [hostFilter, setHostFilter] = React.useState<'all' | 'agy' | 'dsh' | 'hermes'>('all')
   const [proposals, setProposals] = React.useState<PendingProposalItem[]>([])
   const [loading, setLoading] = React.useState(true)
   const [selectedKey, setSelectedKey] = React.useState<string | undefined>(undefined)
@@ -64,8 +64,6 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
   React.useEffect(() => {
     let cancelled = false
     setLoading(true)
-    let allSucceeded = true
-    let totalPending = 0
     Promise.all(
       healthyClients.map(async (client) => {
         try {
@@ -78,8 +76,8 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
               management: true,
             }),
           )
-          totalPending += res.total
           return res.items.map((record) => ({
+            globalStorePath: client.globalStorePath,
             clientId: client.id,
             clientName: client.name,
             clientKind: client.kind,
@@ -87,20 +85,32 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
             record,
           }))
         } catch {
-          allSucceeded = false
           return []
         }
       }),
     )
       .then((groups) => {
         if (cancelled) return
-        const flat = groups
-          .flat()
-          .sort((a, b) => b.record.updatedAt.localeCompare(a.record.updatedAt))
-        setProposals(flat)
-        if (allSucceeded) {
-          onPendingCountChange(totalPending)
-        }
+        const shared = new Set<string>()
+        const ordered = groups.flat().sort((a, b) => {
+          if (a.clientId === b.clientId) return 0
+          if (a.clientId === 'hermes-default') return -1
+          if (b.clientId === 'hermes-default') return 1
+          return a.clientId.localeCompare(b.clientId)
+        })
+        const unique = ordered.filter((item) => {
+          if (
+            item.clientKind !== 'hermes' ||
+            item.record.scope.kind === 'bot' ||
+            item.globalStorePath === undefined
+          )
+            return true
+          const key = normalizeWorkspaceKey(item.globalStorePath) + '\0' + item.record.id
+          if (shared.has(key)) return false
+          shared.add(key)
+          return true
+        })
+        setProposals(unique.sort((a, b) => b.record.updatedAt.localeCompare(a.record.updatedAt)))
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -108,7 +118,7 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
     return () => {
       cancelled = true
     }
-  }, [bridge, healthyClients, refreshToken, localReload, onPendingCountChange])
+  }, [bridge, healthyClients, refreshToken, localReload])
 
   const filtered = React.useMemo(() => {
     if (hostFilter === 'all') return proposals
@@ -231,30 +241,21 @@ export function ReviewView(props: ReviewViewProps): React.ReactElement {
           formatMessage('desktop.review.pendingCount', { count: filtered.length }),
         ),
       ),
-      h(SegmentedControl<'all' | 'agy' | 'dsh'>, {
+      h(SegmentedControl<'all' | 'agy' | 'dsh' | 'hermes'>, {
         label: t('desktop.filter.hostPrefix'),
         value: hostFilter,
         onChange: setHostFilter,
         items: [
           { id: 'all', label: t('desktop.allHosts') },
-          {
-            id: 'agy',
+          ...(['agy', 'dsh', 'hermes'] as const).map((kind) => ({
+            id: kind,
             label: h(
               'span',
               { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-              h(HostLogo, { kind: 'agy', size: 13 }),
-              h('span', null, t('desktop.kind.agy')),
+              h(HostLogo, { kind, size: 13 }),
+              h('span', null, t('desktop.kind.' + kind)),
             ),
-          },
-          {
-            id: 'dsh',
-            label: h(
-              'span',
-              { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-              h(HostLogo, { kind: 'dsh', size: 13 }),
-              h('span', null, t('desktop.kind.dsh')),
-            ),
-          },
+          })),
         ],
       }),
     ),

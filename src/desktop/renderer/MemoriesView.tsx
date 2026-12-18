@@ -93,6 +93,8 @@ function formatHostCompact(client: DesktopClientInfo): string {
     if (client.id === 'agy-legacy-config') return 'AGY/Legacy'
     return 'AGY'
   }
+  if (client.kind === 'hermes')
+    return client.profileName ? 'Hermes/' + client.profileName : 'Hermes'
   if (client.kind === 'dsh') {
     return client.profileName !== undefined && client.profileName !== ''
       ? `DSH/${client.profileName}`

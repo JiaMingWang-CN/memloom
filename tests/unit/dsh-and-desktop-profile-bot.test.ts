@@ -226,7 +226,6 @@ describe('DSH profile tools & Desktop profile/bot multi-service and UI', () => {
         onExternalChange: () => undefined,
         onOpenMemories: () => undefined,
         onNotify: () => undefined,
-        onPendingCountChange: () => undefined,
       }),
     )
 

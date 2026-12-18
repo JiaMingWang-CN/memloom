@@ -1027,6 +1027,7 @@ export function hostColorVars(kind: DesktopClientInfo['kind']): {
   soft: string
 } {
   if (kind === 'dsh') return { color: 'var(--ml-dsh)', soft: 'var(--ml-dsh-soft)' }
+  if (kind === 'hermes') return { color: 'var(--ml-hermes)', soft: 'var(--ml-hermes-soft)' }
   if (kind === 'agy') return { color: 'var(--ml-agy)', soft: 'var(--ml-agy-soft)' }
   return { color: 'var(--ml-copper)', soft: 'var(--ml-copper-soft)' }
 }
@@ -1172,6 +1173,25 @@ export function HostLogo(props: {
           }),
         ),
       ),
+    )
+  }
+  if (props.kind === 'hermes') {
+    return h(
+      'span',
+      {
+        className: 'ml-host-logo',
+        'data-host-logo': 'hermes',
+        'aria-hidden': true,
+        style: {
+          width: size,
+          height: size,
+          fontSize: size,
+          lineHeight: 1,
+          color: 'var(--ml-hermes)',
+          fontWeight: 700,
+        },
+      },
+      'H',
     )
   }
   return h('span', {

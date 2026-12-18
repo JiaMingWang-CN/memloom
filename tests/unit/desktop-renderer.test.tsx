@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as React from 'react'
-import { AGY_EDITABLE_CONFIG_FIELDS, MEMORY_CONFIG_DEFAULTS } from '../../src/core/config.ts'
+import {
+  AGY_EDITABLE_CONFIG_FIELDS,
+  HERMES_EDITABLE_CONFIG_FIELDS,
+  MEMORY_CONFIG_DEFAULTS,
+} from '../../src/core/config.ts'
 import type { ImportReport } from '../../src/core/exchange.ts'
 import type { DesktopBridgeApi, IpcErrorCode, IpcResult } from '../../src/desktop/ipc-contract.ts'
 import type { DesktopClientInfo } from '../../src/desktop/multi-service.ts'
@@ -13,6 +17,7 @@ import type { WriteGuardSnapshot } from '../../src/desktop/write-guard.ts'
 import { DesktopApp } from '../../src/desktop/renderer/DesktopApp.tsx'
 import { DesktopConfigPanel } from '../../src/desktop/renderer/DesktopConfigPanel.tsx'
 import { ReviewView } from '../../src/desktop/renderer/ReviewView.tsx'
+import { UpdateModal } from '../../src/desktop/renderer/UpdateModal.tsx'
 import { applyDesktopLocale, desktopErrorText } from '../../src/desktop/renderer/desktop-locales.ts'
 import {
   AuditId,
@@ -45,6 +50,7 @@ function createFakeBridge(options?: {
   failNextUpdateWithExternalChange?: boolean
   botRecord?: boolean
   includePendingProposal?: boolean
+  includeHermes?: boolean
 }) {
   const wsA = {
     key: 'c:/ws/a',
@@ -214,6 +220,48 @@ function createFakeBridge(options?: {
     'dsh-default': [dshRecord],
     'agy-default':
       options?.includePendingProposal === true ? [agyRecord, agyPendingProposal] : [agyRecord],
+  }
+
+  if (options?.includeHermes === true) {
+    const sharedProposal = makeMemoryRecord({
+      id: MemoryId('shared-hermes'),
+      title: 'Shared Hermes proposal',
+      status: 'pending',
+      scope: { kind: 'global' },
+    })
+    for (const name of ['work', 'default']) {
+      const id = name === 'default' ? 'hermes-default' : 'hermes-profile-work'
+      const home = name === 'default' ? 'C:/Hermes' : 'C:/Hermes/profiles/work'
+      baseClients.push({
+        id,
+        name: 'Hermes (' + name + ')',
+        kind: 'hermes',
+        builtin: true,
+        profileName: name,
+        hermesHome: home,
+        storePath: home + '/memloom/memory.json',
+        globalStorePath:
+          name === 'default' ? 'C:/Hermes/memloom/global.json' : 'c:\\hermes\\memloom\\global.json',
+        enabled: true,
+        dshProtected: false,
+        allowInitializeWhenMissing: true,
+        format: 'hermes-split',
+        health: 'ready',
+        lastCheckedAt: '2026-11-25T12:00:00.000Z',
+        writable: true,
+        configEditable: true,
+        pluginStatus: { state: 'enabled', installed: true, enabled: true, version: '0.2.1' },
+      })
+      recordsByClient[id] = [
+        sharedProposal,
+        makeMemoryRecord({
+          id: MemoryId('private-hermes'),
+          title: 'Private proposal ' + name,
+          status: 'pending',
+          scope: { kind: 'bot', key: name },
+        }),
+      ]
+    }
   }
 
   const currentClients = (): DesktopClientInfo[] =>
@@ -413,26 +461,40 @@ function createFakeBridge(options?: {
         return ok({
           editable: true,
           config: agyConfig,
-          editableFields: AGY_EDITABLE_CONFIG_FIELDS,
+          editableFields:
+            c.kind === 'hermes' ? HERMES_EDITABLE_CONFIG_FIELDS : AGY_EDITABLE_CONFIG_FIELDS,
         })
       },
-      updateConfig: ({ patch }) => {
+      updateConfig: ({ clientId, patch }) => {
         spies.updateConfig(patch)
         agyConfig = { ...agyConfig, ...patch }
         return ok({
           editable: true,
           config: agyConfig,
-          editableFields: AGY_EDITABLE_CONFIG_FIELDS,
+          editableFields:
+            baseClients.find((client) => client.id === clientId)?.kind === 'hermes'
+              ? HERMES_EDITABLE_CONFIG_FIELDS
+              : AGY_EDITABLE_CONFIG_FIELDS,
         })
       },
     },
     aggregate: {
-      overview: () =>
-        ok({
-          counts: { active: 0, pending: 0, archived: 0, stored: 0 },
-          byClient: {},
+      overview: () => {
+        const records = Object.values(recordsByClient).flat()
+        const counts = (items: readonly MemoryRecord[]) => ({
+          active: items.filter((record) => record.status === 'active').length,
+          pending: items.filter((record) => record.status === 'pending').length,
+          archived: items.filter((record) => record.status === 'archived').length,
+          stored: items.length,
+        })
+        return ok({
+          counts: counts(records),
+          byClient: Object.fromEntries(
+            Object.entries(recordsByClient).map(([id, items]) => [id, counts(items)]),
+          ),
           skippedClients: [],
-        }),
+        })
+      },
       search: (req) => {
         const q = req?.query?.toLowerCase() ?? ''
         const allowedIds = req?.clientIds ? new Set(req.clientIds) : null
@@ -602,6 +664,318 @@ function createFakeBridge(options?: {
 
   return { bridge, spies }
 }
+
+describe('Hermes Desktop profiles', () => {
+  it('uses deduplicated sidebar totals and reviews each shared proposal once', async () => {
+    const { bridge } = createFakeBridge({ initialLocale: 'zh', includeHermes: true })
+    const totals = { active: 3, pending: 2, archived: 0, stored: 5 }
+    vi.spyOn(bridge.aggregate, 'overview').mockImplementation(() =>
+      ok({
+        counts: totals,
+        byClient: {
+          'agy-default': { ...totals, stored: 1 },
+          'dsh-default': { ...totals, stored: 1 },
+          'hermes-default': { ...totals, stored: 2 },
+          'hermes-profile-work': { ...totals, stored: 2 },
+        },
+        skippedClients: [],
+      }),
+    )
+    render(h(DesktopApp, { bridge }))
+    const nav = within(await screen.findByRole('navigation'))
+    const memories = await nav.findByRole('button', { name: /全部记忆.*5/ })
+    expect(memories.textContent).toContain('5')
+    expect(nav.getByText('Hermes (default)')).toBeTruthy()
+    expect(nav.getByText('Hermes (work)')).toBeTruthy()
+    expect(nav.getByText(/AGY/)).toBeTruthy()
+    expect(nav.getByText(/DSH/)).toBeTruthy()
+
+    fireEvent.click(nav.getByRole('button', { name: /待审阅提案.*2/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Hermes' }))
+    const queue = within(await screen.findByRole('list'))
+    await queue.findByText('Private proposal default')
+    expect(queue.getByText('Private proposal work')).toBeTruthy()
+    const sharedProposals = queue.getAllByText('Shared Hermes proposal')
+    expect(sharedProposals).toHaveLength(1)
+    expect(sharedProposals[0]?.closest('[role="listitem"]')?.textContent).toContain(
+      'Hermes (default)',
+    )
+    expect(queue.getAllByRole('listitem')).toHaveLength(3)
+    expect(nav.getByRole('button', { name: /待审阅提案.*2/ })).toBeTruthy()
+  })
+
+  it('edits the selected Hermes profile and requires the right maintenance confirmation', async () => {
+    const { bridge, spies } = createFakeBridge({ initialLocale: 'zh', includeHermes: true })
+    const config = vi.spyOn(bridge.memory, 'updateConfig')
+    const purge = vi.spyOn(bridge.memory, 'purgeAll')
+    const rebuild = vi.spyOn(bridge.memory, 'rebuild')
+    const install = vi.spyOn(bridge.plugins, 'install')
+    const uninstall = vi.spyOn(bridge.plugins, 'uninstall')
+    vi.spyOn(bridge.dialog, 'pickHermesCli').mockImplementation(() => ok('C:/Tools/hermes.exe'))
+    render(h(DesktopApp, { bridge }))
+    fireEvent.click(await screen.findByRole('button', { name: '宿主配置' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Hermes (work)' }))
+    await screen.findByText('C:/Hermes/profiles/work/memloom/memory.json')
+    expect(screen.getByText('c:\\hermes\\memloom\\global.json')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /选择 Hermes CLI/ }))
+    await waitFor(() =>
+      expect(spies.updatePreferences).toHaveBeenCalledWith({
+        hermesCliPath: 'C:/Tools/hermes.exe',
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: /同步到 v0.2.2/ }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认安装' }))
+    await waitFor(() =>
+      expect(install).toHaveBeenCalledWith({
+        kind: 'hermes',
+        profileName: 'work',
+        source: 'bundled',
+      }),
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /卸载插件/ }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认卸载' }))
+    await waitFor(() =>
+      expect(uninstall).toHaveBeenCalledWith({ kind: 'hermes', profileName: 'work' }),
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: '推理强度' }))
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(9)
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'ultra' }))
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    await waitFor(() =>
+      expect(config).toHaveBeenCalledWith({
+        clientId: 'hermes-profile-work',
+        patch: expect.objectContaining({ dreamReasoningEffort: 'ultra' }),
+      }),
+    )
+    expect(screen.getByRole('button', { name: 'Dream 模型模式' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Dream 模型提供方' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Dream 模型' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Dream 最大 Token 数' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: '每次 Dream 最多处理会话数' })).toBeTruthy()
+    expect(config.mock.calls[0]![0].patch).toEqual({ dreamReasoningEffort: 'ultra' })
+
+    fireEvent.click(screen.getByRole('button', { name: '推理强度' }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: '清空并使用默认值' }))
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    await waitFor(() => {
+      expect(config).toHaveBeenLastCalledWith({
+        clientId: 'hermes-profile-work',
+        patch: { dreamReasoningEffort: '' },
+      })
+    })
+
+    const openPurge = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: '清空当前库' }))
+      return within(screen.getByRole('dialog'))
+    }
+    let modal = await openPurge()
+    const confirm = modal.getByRole('button', { name: '确认' }) as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    fireEvent.change(modal.getByPlaceholderText('PURGE bot:work'), {
+      target: { value: 'PURGE bot:work' },
+    })
+    fireEvent.click(confirm)
+    await waitFor(() =>
+      expect(purge).toHaveBeenCalledWith({
+        clientId: 'hermes-profile-work',
+        scope: { botKey: 'work' },
+        confirmText: 'PURGE bot:work',
+      }),
+    )
+    modal = await openPurge()
+    fireEvent.click(modal.getByRole('switch', { name: '包含共享域' }))
+    fireEvent.change(modal.getByPlaceholderText('PURGE all'), { target: { value: 'PURGE all' } })
+    fireEvent.click(modal.getByRole('button', { name: '确认' }))
+    await waitFor(() =>
+      expect(purge).toHaveBeenCalledWith({
+        clientId: 'hermes-profile-work',
+        scope: 'all',
+        confirmText: 'PURGE all',
+      }),
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '重建派生缓存' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认' }))
+    await waitFor(() =>
+      expect(rebuild).toHaveBeenCalledWith({
+        clientId: 'hermes-profile-work',
+        scope: { botKey: 'work' },
+        confirm: true,
+      }),
+    )
+  })
+
+  it.each(['清空当前库', '重建派生缓存', '卸载插件', '秘密脱敏'])(
+    'dismisses the confirmation for %s when its Hermes Profile disappears',
+    async (action) => {
+      applyDesktopLocale('zh')
+      const { bridge } = createFakeBridge({ includeHermes: true })
+      const clientsResult = await bridge.clients.list()
+      const clients = clientsResult.ok ? clientsResult.value : []
+      const purge = vi.spyOn(bridge.memory, 'purgeAll')
+      const rebuild = vi.spyOn(bridge.memory, 'rebuild')
+      const uninstall = vi.spyOn(bridge.plugins, 'uninstall')
+      const updateConfig = vi.spyOn(bridge.memory, 'updateConfig')
+      const props = {
+        bridge,
+        clients,
+        refreshToken: 0,
+        onRecheckGuard: async () => undefined,
+        onRequestUnlockDsh: vi.fn(),
+        onRelockDsh: async () => undefined,
+        onDataChanged: async () => undefined,
+        onExternalChange: vi.fn(),
+        onNotify: vi.fn(),
+      }
+      const view = render(h(DesktopConfigPanel, props))
+      fireEvent.click(await screen.findByRole('tab', { name: 'Hermes (work)' }))
+      await screen.findByText('C:/Hermes/profiles/work/memloom/memory.json')
+      if (action === '秘密脱敏') {
+        fireEvent.click(screen.getByRole('switch', { name: action }))
+        fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: action }))
+      }
+      const modal = within(await screen.findByRole('dialog'))
+      if (action === '清空当前库') {
+        fireEvent.click(modal.getByRole('switch', { name: '包含共享域' }))
+        fireEvent.change(modal.getByPlaceholderText('PURGE all'), {
+          target: { value: 'PURGE all' },
+        })
+      }
+      const confirm = modal.getByRole('button', { name: /^确认/ })
+      view.rerender(
+        h(DesktopConfigPanel, {
+          ...props,
+          clients: clients.filter((client) => client.id !== 'hermes-profile-work'),
+          refreshToken: 1,
+        }),
+      )
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      fireEvent.click(confirm)
+      expect(purge).not.toHaveBeenCalled()
+      expect(rebuild).not.toHaveBeenCalled()
+      expect(uninstall).not.toHaveBeenCalled()
+      expect(updateConfig).not.toHaveBeenCalled()
+    },
+  )
+
+  it('rebases Hermes draft changes onto the refreshed Profile configuration', async () => {
+    applyDesktopLocale('zh')
+    const { bridge } = createFakeBridge({ includeHermes: true })
+    const clientsResult = await bridge.clients.list()
+    const clients = clientsResult.ok ? clientsResult.value : []
+    let provider = 'provider-a'
+    vi.spyOn(bridge.memory, 'getConfig').mockImplementation(() =>
+      ok({
+        editable: true,
+        config: { ...MEMORY_CONFIG_DEFAULTS, dreamProvider: provider },
+        editableFields: HERMES_EDITABLE_CONFIG_FIELDS,
+      }),
+    )
+    const update = vi.spyOn(bridge.memory, 'updateConfig')
+    const props = {
+      bridge,
+      clients: clients.filter((client) => client.id === 'hermes-profile-work'),
+      refreshToken: 0,
+      onRecheckGuard: async () => undefined,
+      onRequestUnlockDsh: vi.fn(),
+      onRelockDsh: async () => undefined,
+      onDataChanged: async () => undefined,
+      onExternalChange: vi.fn(),
+      onNotify: vi.fn(),
+    }
+    const view = render(h(DesktopConfigPanel, props))
+    const providerInput = () =>
+      screen.getByRole<HTMLInputElement>('textbox', { name: 'Dream 模型提供方' })
+    expect(
+      (await screen.findByRole<HTMLInputElement>('textbox', { name: 'Dream 模型提供方' })).value,
+    ).toBe('provider-a')
+    fireEvent.click(screen.getByRole('button', { name: '默认检索返回上限 +' }))
+    provider = 'provider-b'
+    view.rerender(h(DesktopConfigPanel, { ...props, refreshToken: 1 }))
+    await waitFor(() => expect(providerInput().value).toBe('provider-b'))
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith({
+        clientId: 'hermes-profile-work',
+        patch: { searchLimit: MEMORY_CONFIG_DEFAULTS.searchLimit + 5 },
+      }),
+    )
+  })
+
+  it('hides a Hermes draft while the next host configuration is loading', async () => {
+    const { bridge } = createFakeBridge({ initialLocale: 'zh', includeHermes: true })
+    const getConfig = bridge.memory.getConfig
+    let delayAgy = false
+    let finishLoadingAgy: (() => void) | undefined
+    vi.spyOn(bridge.memory, 'getConfig').mockImplementation(async (request) => {
+      if (delayAgy && request.clientId === 'agy-default') {
+        await new Promise<void>((resolve) => {
+          finishLoadingAgy = resolve
+        })
+      }
+      return getConfig(request)
+    })
+    const update = vi.spyOn(bridge.memory, 'updateConfig')
+    render(h(DesktopApp, { bridge }))
+    fireEvent.click(await screen.findByRole('button', { name: '宿主配置' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Hermes (work)' }))
+    const provider = await screen.findByRole('textbox', { name: 'Dream 模型提供方' })
+    fireEvent.change(provider, { target: { value: 'draft-provider' } })
+    const oldSave = screen.getByRole('button', { name: '保存' })
+
+    delayAgy = true
+    fireEvent.click(screen.getByRole('tab', { name: 'AGY 默认' }))
+    await waitFor(() => expect(finishLoadingAgy).toBeDefined())
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull()
+    fireEvent.click(oldSave)
+    expect(update).not.toHaveBeenCalled()
+
+    await act(async () => finishLoadingAgy?.())
+    expect(await screen.findByRole('switch', { name: '启用记忆插件' })).toBeTruthy()
+    expect(screen.queryByRole('textbox', { name: 'Dream 模型提供方' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull()
+  })
+
+  it('identifies Hermes profiles and missing release assets in the update results', () => {
+    applyDesktopLocale('zh')
+    const { bridge } = createFakeBridge()
+    render(
+      h(UpdateModal, {
+        bridge,
+        open: true,
+        onClose: vi.fn(),
+        onChecked: vi.fn(),
+        onStateChange: vi.fn(),
+        onNotify: vi.fn(),
+        checkResult: {
+          currentVersion: '0.2.2',
+          latestVersion: '0.2.3',
+          hasUpdate: true,
+          releaseUrl: 'https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.2.3',
+          releaseNotes: '',
+          runtimeMode: 'local-bridge',
+          canSelfUpdateApp: false,
+          assets: {},
+          installedTargets: [{ kind: 'hermes', profileName: 'default', status: 'pending' }],
+        },
+        taskState: {
+          phase: 'completed',
+          pendingSync: null,
+          lastSyncResults: [
+            { kind: 'hermes', profileName: 'work', status: 'skipped-missing-asset' },
+          ],
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      }),
+    )
+    expect(screen.getByText('Hermes (default)')).toBeTruthy()
+    expect(screen.getByText('Hermes (work)')).toBeTruthy()
+    expect(screen.getByText('已跳过：此版本缺少插件包')).toBeTruthy()
+  })
+})
 
 describe('Desktop renderer core interactions', () => {
   it('renders floating island shell, horizontal logo, equal DSH/AGY hosts, zero native controls, theme/locale controls, and legacy quick-add', async () => {
@@ -984,22 +1358,23 @@ describe('theme.css & desktopErrorText contracts', () => {
         refreshToken: 0,
         onDataChanged: async () => undefined,
         onExternalChange: () => undefined,
-        onPendingCountChange: () => undefined,
         onOpenMemories: () => undefined,
         onNotify: () => undefined,
       }),
     )
 
-    await waitFor(() => {
-      expect(screen.getByText('批准并转为永久记忆')).toBeTruthy()
+    const approve = await screen.findByRole<HTMLButtonElement>('button', {
+      name: /批准并转为永久记忆/,
     })
+    expect(approve.disabled).toBe(false)
+    approve.focus()
 
-    fireEvent.keyDown(window, { key: 'a', ctrlKey: true })
-    fireEvent.keyDown(window, { key: 'r', metaKey: true })
-    fireEvent.keyDown(window, { key: 'e', altKey: true })
+    fireEvent.keyDown(approve, { key: 'a', ctrlKey: true })
+    fireEvent.keyDown(approve, { key: 'r', metaKey: true })
+    fireEvent.keyDown(approve, { key: 'e', altKey: true })
     expect(spies.review).not.toHaveBeenCalled()
 
-    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(approve, { key: 'a' })
     await waitFor(() => {
       expect(spies.review).toHaveBeenCalledTimes(1)
     })
@@ -1051,7 +1426,6 @@ describe('theme.css & desktopErrorText contracts', () => {
     applyDesktopLocale('zh')
     const { bridge } = createFakeBridge({ includePendingProposal: true })
     const listSpy = vi.spyOn(bridge.memory, 'list')
-    const onPendingCountChange = vi.fn()
 
     const { container } = render(h(DesktopApp, { bridge }))
     await screen.findByText('AGY Pending Proposal')
@@ -1077,13 +1451,12 @@ describe('theme.css & desktopErrorText contracts', () => {
         refreshToken: 0,
         onDataChanged: async () => undefined,
         onExternalChange: () => undefined,
-        onPendingCountChange,
         onOpenMemories: () => undefined,
         onNotify: () => undefined,
       }),
     )
 
-    await waitFor(() => expect(onPendingCountChange).toHaveBeenCalledWith(1))
+    await within(await screen.findByRole('list')).findByText('AGY Pending Proposal')
     expect(listSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         workspaceKey: 'all',

@@ -5,9 +5,10 @@
 import * as React from 'react'
 import { formatMessage, t } from '../../client/locales.ts'
 import type { DesktopAppInfo, DesktopBridgeApi } from '../ipc-contract.ts'
+import type { PendingPluginSyncTarget } from '../registry.ts'
 import type { UpdateCheckResult, UpdaterTaskSnapshot } from '../updater.ts'
 import { desktopErrorText, unwrapIpc } from './desktop-locales.ts'
-import { Button, Icons, Modal, type ToastEntry } from './ui.tsx'
+import { Button, HostTag, Icons, Modal, type ToastEntry } from './ui.tsx'
 
 const h = React.createElement
 
@@ -21,6 +22,13 @@ export interface UpdateModalProps {
   readonly onChecked: (result: UpdateCheckResult) => void
   readonly onStateChange: (state: UpdaterTaskSnapshot) => void
   readonly onNotify: (message: string, tone?: ToastEntry['tone']) => void
+}
+
+function targetLabel(target: PendingPluginSyncTarget): string {
+  const host = t('desktop.kind.' + target.kind)
+  if (target.kind === 'agy') return host
+  const profile = target.profileName ?? (target.kind === 'hermes' ? 'default' : 'desktop')
+  return host + ' (' + profile + ')'
 }
 
 function isActivePhase(phase: UpdaterTaskSnapshot['phase'] | undefined): boolean {
@@ -273,22 +281,48 @@ export function UpdateModal(props: UpdateModalProps): React.ReactElement | null 
                   'div',
                   { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } },
                   ...checkResult.installedTargets.map((target, idx) =>
-                    h(
-                      'span',
-                      {
-                        key: `${target.kind}-${target.profileName ?? idx}`,
-                        className: 'ml-host-tag',
-                        style: {
-                          background: 'var(--ml-recessed)',
-                          color: 'var(--ml-text-primary)',
-                        },
-                      },
-                      target.kind === 'agy'
-                        ? `AGY${target.previousVersion !== undefined ? ` (v${target.previousVersion})` : ''}`
-                        : `DSH (${target.profileName ?? 'desktop'})${target.previousVersion !== undefined ? ` v${target.previousVersion}` : ''}`,
-                    ),
+                    h(HostTag, {
+                      key: target.kind + '-' + (target.profileName ?? idx),
+                      kind: target.kind,
+                      label:
+                        targetLabel(target) +
+                        (target.previousVersion === undefined ? '' : ' v' + target.previousVersion),
+                    }),
                   ),
                 ),
+          )
+        : null,
+
+      taskState?.lastSyncResults?.length
+        ? h(
+            'section',
+            {
+              'aria-label': t('desktop.updater.syncResultsTitle'),
+              style: { display: 'grid', gap: '6px' },
+            },
+            h('strong', { style: { fontSize: '12px' } }, t('desktop.updater.syncResultsTitle')),
+            ...taskState.lastSyncResults.map((target, idx) =>
+              h(
+                'div',
+                {
+                  key: target.kind + '-' + (target.profileName ?? idx),
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '6px',
+                    fontSize: '12px',
+                  },
+                },
+                h(HostTag, { kind: target.kind, label: targetLabel(target) }),
+                h(
+                  'span',
+                  { className: 'ml-host-tag', style: { background: 'var(--ml-recessed)' } },
+                  t('desktop.updater.syncStatus.' + target.status),
+                ),
+                target.errorMessage ? h('span', null, target.errorMessage) : null,
+              ),
+            ),
           )
         : null,
 

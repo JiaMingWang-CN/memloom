@@ -88,6 +88,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
     return 'zh'
   })
   const [themePref, setThemePref] = React.useState<DesktopPreferences['theme']>('system')
+  const [hermesCliPath, setHermesCliPath] = React.useState<string | undefined>(undefined)
   const [dshCliPath, setDshCliPath] = React.useState<string | undefined>(undefined)
   const [appInfo, setAppInfo] = React.useState<DesktopAppInfo | undefined>(undefined)
   const [updateModalOpen, setUpdateModalOpen] = React.useState(false)
@@ -106,6 +107,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
   const [route, setRoute] = React.useState<AppRoute>('memories')
   const [activeHostId, setActiveHostId] = React.useState<string | 'all'>('all')
   const [hostCounts, setHostCounts] = React.useState<Record<string, number>>({})
+  const [totalStored, setTotalStored] = React.useState(0)
   const [pendingTotal, setPendingTotal] = React.useState(0)
 
   const [loading, setLoading] = React.useState(true)
@@ -154,33 +156,24 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
     }
   }, [resolvedTheme])
 
-  const loadHostStats = React.useCallback(
-    async (list: readonly DesktopClientInfo[]): Promise<void> => {
-      if (bridge === undefined) return
-      const counts: Record<string, number> = {}
-      let pendingSum = 0
-      let allSucceeded = true
-      await Promise.all(
-        list.map(async (c) => {
-          if (!c.enabled || c.health !== 'ready') return
-          try {
-            const ov = unwrapIpc(
-              await bridge.memory.overview({ clientId: c.id, workspaceKey: 'all' }),
-            )
-            counts[c.id] = ov.counts.stored
-            pendingSum += ov.counts.pending
-          } catch {
-            allSucceeded = false
-          }
-        }),
+  const hostStatsRequest = React.useRef(0)
+  const loadHostStats = React.useCallback(async (): Promise<void> => {
+    if (bridge === undefined) return
+    const request = ++hostStatsRequest.current
+    try {
+      const overview = unwrapIpc(await bridge.aggregate.overview())
+      if (request !== hostStatsRequest.current) return
+      setHostCounts(
+        Object.fromEntries(
+          Object.entries(overview.byClient).map(([id, counts]) => [id, counts.stored]),
+        ),
       )
-      setHostCounts(counts)
-      if (allSucceeded) {
-        setPendingTotal(pendingSum)
-      }
-    },
-    [bridge],
-  )
+      setTotalStored(overview.counts.stored)
+      setPendingTotal(overview.counts.pending)
+    } catch {
+      // Keep the most recently loaded totals when the aggregate request fails.
+    }
+  }, [bridge])
 
   const loadAll = React.useCallback(async (): Promise<void> => {
     if (bridge === undefined) return
@@ -207,11 +200,12 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
       setLocale(nextPrefs.locale)
       setThemePref(nextPrefs.theme)
       setDshCliPath(nextPrefs.dshCliPath)
+      setHermesCliPath(nextPrefs.hermesCliPath)
       setAppInfo(nextInfo)
       setClients(nextClients)
       setGuardSnapshot(nextGuard)
       setLegacyCandidate(nextLegacy)
-      await loadHostStats(nextClients)
+      await loadHostStats()
     } catch (reason) {
       setLoadError(desktopErrorText(reason))
     } finally {
@@ -241,7 +235,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
           const next = unwrapIpc(res)
           setClients(next)
           setGuardSnapshot(unwrapIpc(await bridge.clients.getGuardSnapshot()))
-          await loadHostStats(next)
+          await loadHostStats()
           setRefreshToken((v) => v + 1)
         })
         .catch(() => undefined)
@@ -278,7 +272,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
             const refreshed = await bridge.clients.refreshAll()
             if (refreshed.ok) {
               setClients(refreshed.value)
-              await loadHostStats(refreshed.value)
+              await loadHostStats()
               setRefreshToken((v) => v + 1)
             }
           }
@@ -293,7 +287,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
     try {
       const nextClients = unwrapIpc(await bridge.clients.list())
       setClients(nextClients)
-      await loadHostStats(nextClients)
+      await loadHostStats()
     } catch {
       // Ignore secondary count sync failures
     }
@@ -309,7 +303,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
       setClients(nextClients)
       setGuardSnapshot(nextGuard)
       setExternalChanged(false)
-      await loadHostStats(nextClients)
+      await loadHostStats()
       setRefreshToken((v) => v + 1)
     } catch (reason) {
       setBannerError(desktopErrorText(reason))
@@ -412,7 +406,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
       setLegacyDismissed(true)
       const nextClients = unwrapIpc(await bridge.clients.list())
       setClients(nextClients)
-      await loadHostStats(nextClients)
+      await loadHostStats()
       setRoute('memories')
       setActiveHostId(added.id)
     } catch (reason) {
@@ -513,7 +507,12 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
                 formatMessage('desktop.updater.syncBannerFailed', {
                   details: pendingSyncTargets
                     .map((item) =>
-                      item.kind === 'agy' ? 'AGY' : `DSH(${item.profileName ?? 'desktop'})`,
+                      item.kind === 'agy'
+                        ? 'AGY'
+                        : t('desktop.kind.' + item.kind) +
+                          ' (' +
+                          (item.profileName ?? (item.kind === 'hermes' ? 'default' : 'desktop')) +
+                          ')',
                     )
                     .join(', '),
                 }),
@@ -644,8 +643,6 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
           : null,
       )
 
-  const totalActiveCount = Object.values(hostCounts).reduce((acc, n) => acc + n, 0)
-
   return h(
     'div',
     { className: 'memloom-shell', 'data-locale': locale, 'data-theme': resolvedTheme },
@@ -724,8 +721,8 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
                 ),
                 h('span', { className: 'ml-nav-label' }, t('desktop.nav.memories')),
               ),
-              totalActiveCount > 0
-                ? h('span', { className: 'ml-nav-count' }, String(totalActiveCount))
+              totalStored > 0
+                ? h('span', { className: 'ml-nav-count' }, String(totalStored))
                 : null,
             ),
             h(
@@ -1095,7 +1092,6 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
                   banners: bannersNode,
                   onDataChanged: syncAfterDataChange,
                   onExternalChange: () => setExternalChanged(true),
-                  onPendingCountChange: setPendingTotal,
                   onOpenMemories: () => setRoute('memories'),
                   onNotify: notify,
                 })
@@ -1134,6 +1130,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
                       clients,
                       ...(guardSnapshot !== undefined ? { guardSnapshot } : {}),
                       ...(appInfo !== undefined ? { appInfo } : {}),
+                      ...(hermesCliPath !== undefined ? { hermesCliPath } : {}),
                       ...(dshCliPath !== undefined ? { dshCliPath } : {}),
                       refreshToken,
                       banners: bannersNode,
@@ -1145,6 +1142,7 @@ export function DesktopApp(props: DesktopAppProps = {}): React.ReactElement {
                       },
                       onPreferencesChanged: (nextPrefs) => {
                         setDshCliPath(nextPrefs.dshCliPath)
+                        setHermesCliPath(nextPrefs.hermesCliPath)
                       },
                       onExternalChange: () => setExternalChanged(true),
                       onNotify: notify,
