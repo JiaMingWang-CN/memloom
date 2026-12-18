@@ -276,6 +276,7 @@ describe('documentation consistency', () => {
 
     const releasedVersions = releaseHeadings.map((match) => match[1])
     for (const version of [
+      '0.5.0',
       '0.4.0',
       '0.3.0',
       '0.2.4',

@@ -24,7 +24,7 @@ import { resolveHermesDataPaths } from './paths.ts'
 import { SplitFileMemoryDomain } from './split-storage.ts'
 
 const SERVER_NAME = 'memloom'
-const SERVER_VERSION = '0.4.0'
+const SERVER_VERSION = '0.5.0'
 const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000
 const SESSION_RETENTION_DAYS = 30
 
