@@ -646,10 +646,17 @@ export class MemoryEngine {
   /** Validate and hot-apply a configuration patch without restarting. */
   updateConfig(patch: Partial<MemoryConfig>): ResolvedMemoryConfig {
     const validated = validateMemoryConfigPatch(patch)
-    const next = resolveMemoryConfig({
-      ...stripUndefined(this.resolvedConfig),
-      ...validated,
-    })
+    return this.replaceConfig(
+      resolveMemoryConfig({
+        ...stripUndefined(this.resolvedConfig),
+        ...validated,
+      }),
+    )
+  }
+
+  /** Apply a complete configuration snapshot, including removed optional overrides. */
+  replaceConfig(next: ResolvedMemoryConfig): ResolvedMemoryConfig {
+    next = structuredClone(next)
     this.resolvedConfig = next
     this.capacityPolicy = buildCapacityPolicy(next)
     if (this.searchIndex !== undefined) {

@@ -7,11 +7,15 @@
  * guarded direct client-to-client migration.
  * @module memloom/desktop/multi-service
  */
+import { unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { AgyConfigStore } from '../agy/config-store.ts'
+import { readFileWithRetry, writeFileAtomic } from '../agy/storage.ts'
 import type { AuditListResult } from '../core/audit.ts'
 import {
   AGY_EDITABLE_CONFIG_FIELDS,
+  HERMES_EDITABLE_CONFIG_FIELDS,
+  resolveMemoryConfig,
   validateMemoryConfigPatch,
   type MemoryConfig,
   type ResolvedMemoryConfig,
@@ -40,7 +44,12 @@ import type {
 } from '../core/exchange.ts'
 import { OperationError } from '../core/operations.ts'
 import type { ListRequest, ListResult } from '../core/store.ts'
-import { botScopeKey, parseBotScopeKey } from '../core/workspace.ts'
+import {
+  botScopeKey,
+  normalizeBotKey,
+  normalizeWorkspaceKey,
+  parseBotScopeKey,
+} from '../core/workspace.ts'
 import type {
   DreamRun,
   MemoryRecord,
@@ -48,6 +57,12 @@ import type {
   MemoryStatus,
   MemoryType,
 } from '../shared/types.ts'
+import {
+  HERMES_REASONING_EFFORTS,
+  prepareSyncHermesDreamAuxBlock,
+  writeHermesConfigYamlAtomic,
+} from './hermes-config-yaml.ts'
+import type { AggregateWorkspaceItem, AggregateWorkspacesResult } from './ipc-contract.ts'
 import type { DreamUndoReport } from '../core/operations.ts'
 import type {
   AddCustomClientInput,
@@ -138,6 +153,14 @@ export interface AggregateSearchResult {
   }[]
 }
 
+type OverviewCounts = MemoryOverviewResult['counts']
+
+export interface AggregateOverviewResult {
+  readonly counts: OverviewCounts
+  readonly byClient: Readonly<Record<string, OverviewCounts>>
+  readonly skippedClients: AggregateSearchResult['skippedClients']
+}
+
 export type MigrationSourceSelection =
   | {
       readonly kind: 'scope'
@@ -198,15 +221,61 @@ interface CachedEngineEntry {
   recovered: boolean
 }
 
-const EDITABLE_CONFIG_KEY_SET = new Set<string>(AGY_EDITABLE_CONFIG_FIELDS)
 const DEFAULT_AGGREGATE_LIMIT = 20
+const HERMES_DREAM_FIELDS = [
+  'dreamModelMode',
+  'dreamProvider',
+  'dreamModel',
+  'dreamReasoningEffort',
+] as const
+
+function editableConfigFields(client: RegisteredClient): readonly (keyof MemoryConfig)[] {
+  return client.kind === 'hermes' ? HERMES_EDITABLE_CONFIG_FIELDS : AGY_EDITABLE_CONFIG_FIELDS
+}
 
 function isClientConfigEditable(client: RegisteredClient): boolean {
-  return client.kind !== 'dsh' && client.format !== 'dsh-unit'
+  return client.kind === 'hermes' || (client.kind !== 'dsh' && client.format !== 'dsh-unit')
 }
 
 function isErrno(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === code
+}
+
+async function readOptionalFile(filePath: string): Promise<Buffer | undefined> {
+  try {
+    return await readFileWithRetry(filePath)
+  } catch (err) {
+    if (isErrno(err, 'ENOENT')) return undefined
+    throw err
+  }
+}
+
+function canonicalSharedRecordKey(
+  client: RegisteredClient,
+  record: MemoryRecord,
+): string | undefined {
+  if (
+    client.kind !== 'hermes' ||
+    client.globalStorePath === undefined ||
+    record.scope.kind === 'bot'
+  ) {
+    return undefined
+  }
+  const resolved = path.resolve(client.globalStorePath)
+  const canonicalPath = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  return `${canonicalPath}\0${record.id}`
+}
+
+function firstSharedOccurrence(
+  seen: Set<string>,
+  client: RegisteredClient,
+  record: MemoryRecord,
+): boolean {
+  const key = canonicalSharedRecordKey(client, record)
+  if (key === undefined) return true
+  if (seen.has(key)) return false
+  seen.add(key)
+  return true
 }
 
 function inferCorruptHealth(error: unknown): ClientHealth {
@@ -277,6 +346,7 @@ export class MultiClientService {
   private readonly engines = new Map<string, CachedEngineEntry>()
   private readonly opening = new Map<string, Promise<CachedEngineEntry>>()
   private readonly configStores = new Map<string, AgyConfigStore>()
+  private readonly configWrites = new Map<string, Promise<ResolvedMemoryConfig>>()
 
   constructor(options: MultiClientServiceOptions) {
     this.registry = options.registry
@@ -336,12 +406,17 @@ export class MultiClientService {
       const initialConfig = configStore !== undefined ? await configStore.load() : undefined
 
       const expectedFormat: StoreEnvelopeFormat =
-        client.format ?? (client.kind === 'dsh' ? 'dsh-unit' : 'agy-flat')
+        client.kind === 'hermes'
+          ? 'hermes-split'
+          : (client.format ?? (client.kind === 'dsh' ? 'dsh-unit' : 'agy-flat'))
 
       let handle: DesktopStoreHandle
       try {
         handle = await openDesktopStore({
           storePath: client.storePath,
+          ...(client.globalStorePath === undefined
+            ? {}
+            : { globalStorePath: client.globalStorePath }),
           expectedFormat,
           onReload: () => {
             this.engines.get(client.id)?.engine.syncSearchIndex()
@@ -359,9 +434,13 @@ export class MultiClientService {
         throw err
       }
 
+      const profile = client.profileName ?? 'default'
       const engine = new MemoryEngine({
         domain: handle.domain,
         ...(initialConfig !== undefined ? { config: initialConfig } : {}),
+        ...(client.kind === 'hermes'
+          ? { bot: { key: normalizeBotKey(profile), name: profile } }
+          : {}),
         now: this.now,
         ...(this.logger !== undefined ? { logger: this.logger } : {}),
       })
@@ -428,15 +507,15 @@ export class MultiClientService {
         if (entry.configStore !== undefined) {
           const { changed, config } = await entry.configStore.syncIfChanged()
           if (changed) {
-            entry.engine.updateConfig(config)
+            entry.engine.replaceConfig(config)
           }
         }
-      } else if (entry.format === 'agy-flat') {
+      } else if (entry.format === 'agy-flat' || entry.format === 'hermes-split') {
         await entry.handle.syncFromDiskIfChanged()
         if (entry.configStore !== undefined) {
           const { changed, config } = await entry.configStore.syncIfChanged()
           if (changed) {
-            entry.engine.updateConfig(config)
+            entry.engine.replaceConfig(config)
           }
         }
       }
@@ -509,7 +588,7 @@ export class MultiClientService {
         if (entry.configStore !== undefined) {
           const { changed, config } = await entry.configStore.syncIfChanged()
           if (changed) {
-            entry.engine.updateConfig(config)
+            entry.engine.replaceConfig(config)
           }
         }
       } catch {
@@ -667,7 +746,7 @@ export class MultiClientService {
     return {
       editable: true,
       config,
-      editableFields: AGY_EDITABLE_CONFIG_FIELDS,
+      editableFields: editableConfigFields(client),
     }
   }
 
@@ -683,19 +762,24 @@ export class MultiClientService {
     }
 
     const cleanPatch = validateMemoryConfigPatch(patch)
-    const disallowed = Object.keys(cleanPatch).filter((key) => !EDITABLE_CONFIG_KEY_SET.has(key))
+    const fields = editableConfigFields(client)
+    const allowed = new Set<string>(fields)
+    const disallowed = Object.keys(cleanPatch).filter((key) => !allowed.has(key))
     if (disallowed.length > 0) {
       throw new OperationError(
         'MEMORY_INVALID_CONFIG',
-        `Config field(s) not editable for AGY/agy-flat stores: ${disallowed.join(', ')}`,
+        `Config field(s) not editable for ${client.kind === 'hermes' ? 'Hermes' : 'AGY/agy-flat'} stores: ${disallowed.join(', ')}`,
       )
     }
 
     const configStore = this.getOrCreateConfigStore(client)
-    const saved = await configStore.savePatch(cleanPatch)
+    const saved =
+      client.kind === 'hermes'
+        ? await this.saveHermesConfig(client, configStore, cleanPatch)
+        : await configStore.savePatch(cleanPatch)
 
     const cached = this.engines.get(clientId)
-    const effective = cached !== undefined ? cached.engine.updateConfig(saved) : saved
+    const effective = cached !== undefined ? cached.engine.replaceConfig(saved) : saved
     if (cleanPatch.enabled !== undefined) {
       await this.registry.refreshDiscovery()
     }
@@ -703,8 +787,202 @@ export class MultiClientService {
     return {
       editable: true,
       config: effective,
-      editableFields: AGY_EDITABLE_CONFIG_FIELDS,
+      editableFields: fields,
     }
+  }
+
+  private async saveHermesConfig(
+    client: RegisteredClient,
+    configStore: AgyConfigStore,
+    patch: Partial<MemoryConfig>,
+  ): Promise<ResolvedMemoryConfig> {
+    const hermesHome = client.hermesHome
+    if (hermesHome === undefined) {
+      throw new OperationError('MEMORY_INVALID_CONFIG', 'Hermes profile home is missing.')
+    }
+    const configPath = path.join(path.dirname(client.storePath), 'config.json')
+    const yamlPath = path.join(hermesHome, 'config.yaml')
+    const commit = async (): Promise<ResolvedMemoryConfig> => {
+      const current = await configStore.load()
+      const effort = patch.dreamReasoningEffort
+      if (effort !== undefined && effort !== '' && !HERMES_REASONING_EFFORTS.includes(effort)) {
+        throw new OperationError('MEMORY_INVALID_CONFIG', 'Invalid Hermes dream reasoning effort.')
+      }
+      const merged = { ...current, ...patch }
+      if (effort === '') delete merged.dreamReasoningEffort
+      const next = resolveMemoryConfig(merged)
+      if (
+        next.dreamModelMode === 'fixed' &&
+        (!next.dreamProvider?.trim() || !next.dreamModel?.trim())
+      ) {
+        throw new OperationError(
+          'MEMORY_INVALID_CONFIG',
+          'Fixed dream models require a provider and model.',
+        )
+      }
+
+      const options = effort === '' ? { unsetKeys: ['dreamReasoningEffort'] as const } : undefined
+      if (!HERMES_DREAM_FIELDS.some((key) => current[key] !== next[key])) {
+        return configStore.savePatch(patch, options)
+      }
+      const originalYaml = (await readOptionalFile(yamlPath))?.toString('utf8')
+      if (originalYaml === undefined) return configStore.savePatch(patch, options)
+      const prepared = prepareSyncHermesDreamAuxBlock(
+        originalYaml,
+        {
+          mode: next.dreamModelMode,
+          ...(next.dreamProvider === undefined ? {} : { provider: next.dreamProvider }),
+          ...(next.dreamModel === undefined ? {} : { model: next.dreamModel }),
+          reasoningEffort: next.dreamReasoningEffort ?? null,
+        },
+        yamlPath,
+      )
+      const originalConfig = await readOptionalFile(configPath)
+      const saved = await configStore.savePatch(patch, options)
+      try {
+        if (prepared.changed)
+          await writeHermesConfigYamlAtomic(yamlPath, prepared.text, originalYaml)
+      } catch (err) {
+        try {
+          if (originalConfig === undefined) await unlink(configPath)
+          else await writeFileAtomic(configPath, originalConfig)
+          await configStore.load()
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [err, rollbackError],
+            `Hermes config rollback failed at ${configPath}: ${String(rollbackError)}`,
+          )
+        }
+        throw err
+      }
+      return saved
+    }
+
+    const previous = this.configWrites.get(configPath)
+    const task = previous === undefined ? commit() : previous.then(commit, commit)
+    this.configWrites.set(configPath, task)
+    try {
+      return await task
+    } finally {
+      if (this.configWrites.get(configPath) === task) this.configWrites.delete(configPath)
+    }
+  }
+
+  private async readAggregateClients<T>(
+    clientIds: readonly string[] | undefined,
+    read: (client: RegisteredClient, entry: CachedEngineEntry) => T,
+  ): Promise<{
+    results: { client: RegisteredClient; value: T }[]
+    skippedClients: AggregateSearchResult['skippedClients'][number][]
+  }> {
+    const filter = clientIds === undefined ? undefined : new Set(clientIds)
+    const clients = this.registry
+      .listClients()
+      .filter((client) => client.enabled && (filter === undefined || filter.has(client.id)))
+      .sort((left, right) => {
+        if (left.id === 'hermes-default') return -1
+        if (right.id === 'hermes-default') return 1
+        return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+      })
+    const skippedClients: AggregateSearchResult['skippedClients'][number][] = []
+    const attempted = await Promise.all(
+      clients.map(async (client) => {
+        if (client.health !== 'ready') {
+          skippedClients.push({
+            id: client.id,
+            name: client.name,
+            health: client.health,
+            ...(client.healthDetail === undefined ? {} : { detail: client.healthDetail }),
+          })
+          return undefined
+        }
+        try {
+          const { entry } = await this.ensureEngine(client.id, 'read')
+          return { client, value: read(client, entry) }
+        } catch (err) {
+          skippedClients.push({
+            id: client.id,
+            name: client.name,
+            health: inferCorruptHealth(err),
+            detail: err instanceof Error ? err.message : String(err),
+          })
+          return undefined
+        }
+      }),
+    )
+    return { results: attempted.filter((result) => result !== undefined), skippedClients }
+  }
+
+  async aggregateOverview(
+    request: { readonly clientIds?: readonly string[] } = {},
+  ): Promise<AggregateOverviewResult> {
+    const { results, skippedClients } = await this.readAggregateClients(
+      request.clientIds,
+      (_client, entry) => [...entry.handle.domain.table('memories').entries()],
+    )
+    const counts: OverviewCounts = { active: 0, pending: 0, archived: 0, stored: 0 }
+    const byClient: Record<string, OverviewCounts> = Object.create(null)
+    const seen = new Set<string>()
+    for (const { client, value } of results) {
+      const clientCounts: OverviewCounts = { active: 0, pending: 0, archived: 0, stored: 0 }
+      for (const [, record] of value) {
+        clientCounts[record.status] += 1
+        clientCounts.stored += 1
+        if (firstSharedOccurrence(seen, client, record)) {
+          counts[record.status] += 1
+          counts.stored += 1
+        }
+      }
+      byClient[client.id] = clientCounts
+    }
+    return { counts, byClient, skippedClients }
+  }
+
+  async aggregateListWorkspaces(
+    request: { readonly clientIds?: readonly string[] } = {},
+  ): Promise<AggregateWorkspacesResult> {
+    const { results, skippedClients } = await this.readAggregateClients(
+      request.clientIds,
+      (client, entry) => ({
+        workspaces: entry.engine.listWorkspaces(),
+        records:
+          client.kind === 'hermes' ? [...entry.handle.domain.table('memories').entries()] : [],
+      }),
+    )
+    const seen = new Set<string>()
+    const merged = new Map<string, WorkspaceSummary>()
+    const byClient: AggregateWorkspaceItem[] = []
+    for (const {
+      client,
+      value: { workspaces, records },
+    } of results) {
+      const duplicateCounts = new Map<string, number>()
+      for (const [, record] of records) {
+        if (record.scope.kind === 'workspace' && !firstSharedOccurrence(seen, client, record)) {
+          const key = normalizeWorkspaceKey(record.scope.key || record.scope.root)
+          duplicateCounts.set(key, (duplicateCounts.get(key) ?? 0) + 1)
+        }
+      }
+      for (const workspace of workspaces) {
+        byClient.push({ ...workspace, clientId: client.id, clientName: client.name })
+        const memoryCount = workspace.memoryCount - (duplicateCounts.get(workspace.key) ?? 0)
+        const existing = merged.get(workspace.key)
+        if (existing === undefined) {
+          merged.set(workspace.key, { ...workspace, memoryCount })
+        } else {
+          existing.memoryCount += memoryCount
+          if (workspace.updatedAt.localeCompare(existing.updatedAt) > 0) {
+            existing.updatedAt = workspace.updatedAt
+            if (workspace.root !== '') existing.root = workspace.root
+          }
+        }
+      }
+    }
+    const items = [...merged.values()].sort(
+      (left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt) || left.key.localeCompare(right.key),
+    )
+    return { items, byClient, skippedClients }
   }
 
   /**
@@ -714,70 +992,36 @@ export class MultiClientService {
   async aggregateSearch(request: AggregateSearchRequest = {}): Promise<AggregateSearchResult> {
     const limit = Math.max(1, Math.floor(request.limit ?? DEFAULT_AGGREGATE_LIMIT))
     const offset = Math.max(0, Math.floor(request.offset ?? 0))
-    const filterSet = request.clientIds !== undefined ? new Set(request.clientIds) : null
-
-    const candidates = this.registry
-      .listClients()
-      .filter((client) => client.enabled && (filterSet === null || filterSet.has(client.id)))
-
-    const skippedClients: {
-      readonly id: string
-      readonly name: string
-      readonly health: ClientHealth
-      readonly detail?: string
-    }[] = []
-    const healthyClients: RegisteredClient[] = []
-
-    for (const client of candidates) {
-      if (client.health !== 'ready') {
-        skippedClients.push({
-          id: client.id,
-          name: client.name,
-          health: client.health,
-          ...(client.healthDetail !== undefined ? { detail: client.healthDetail } : {}),
+    const { results, skippedClients } = await this.readAggregateClients(
+      request.clientIds,
+      (_client, entry) =>
+        entry.engine.searchManagement({
+          ...(request.query !== undefined ? { query: request.query } : {}),
+          ...(request.workspaceKey !== undefined ? { workspaceKey: request.workspaceKey } : {}),
+          ...(request.types !== undefined ? { types: request.types } : {}),
+          ...(request.statuses !== undefined ? { statuses: request.statuses } : {}),
+          limit: Number.MAX_SAFE_INTEGER,
+          offset: 0,
+        }).items,
+    )
+    const seen = new Set<string>()
+    const allHits: AggregateSearchItem[] = []
+    for (const { client, value } of results) {
+      const writable = this.writeGuard.isClientWritable(client.dshProtected)
+      for (const hit of value) {
+        if (!firstSharedOccurrence(seen, client, hit.record)) continue
+        allHits.push({
+          clientId: client.id,
+          clientName: client.name,
+          clientKind: client.kind,
+          writable,
+          record: hit.record,
+          score: hit.score,
+          normalizedScore: hit.normalizedScore,
+          snippet: hit.snippet,
         })
-      } else {
-        healthyClients.push(client)
       }
     }
-
-    const perClientHits = await Promise.all(
-      healthyClients.map(async (client): Promise<AggregateSearchItem[]> => {
-        try {
-          const { entry } = await this.ensureEngine(client.id, 'read')
-          const writable = this.writeGuard.isClientWritable(client.dshProtected)
-          const res = entry.engine.searchManagement({
-            ...(request.query !== undefined ? { query: request.query } : {}),
-            ...(request.workspaceKey !== undefined ? { workspaceKey: request.workspaceKey } : {}),
-            ...(request.types !== undefined ? { types: request.types } : {}),
-            ...(request.statuses !== undefined ? { statuses: request.statuses } : {}),
-            limit: Number.MAX_SAFE_INTEGER,
-            offset: 0,
-          })
-          return res.items.map((hit) => ({
-            clientId: client.id,
-            clientName: client.name,
-            clientKind: client.kind,
-            writable,
-            record: hit.record,
-            score: hit.score,
-            normalizedScore: hit.normalizedScore,
-            snippet: hit.snippet,
-          }))
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err)
-          skippedClients.push({
-            id: client.id,
-            name: client.name,
-            health: inferCorruptHealth(err),
-            detail,
-          })
-          return []
-        }
-      }),
-    )
-
-    const allHits = perClientHits.flat()
     const hasQuery = (request.query?.trim() ?? '') !== ''
 
     allHits.sort((left, right) => {

@@ -6,7 +6,6 @@
 import path from 'node:path'
 import { z } from 'zod'
 import type { MemoryConfig } from '../../core/config.ts'
-import type { WorkspaceSummary } from '../../core/engine.ts'
 import type { ExportScope, MemoryExport, WorkspaceMapping } from '../../core/exchange.ts'
 import {
   episodeRecordSchema,
@@ -18,15 +17,12 @@ import {
   IPC_CHANNELS,
   isAllowedExternalUrl,
   mapDesktopError,
-  type AggregateWorkspaceItem,
-  type AggregateWorkspacesResult,
   type DesktopAppInfo,
   type IpcResult,
 } from '../ipc-contract.ts'
 import {
   DesktopUnsupportedError,
   type AggregateSearchRequest,
-  type AggregateSearchResult,
   type MigrationSourceSelection,
   type MultiClientService,
 } from '../multi-service.ts'
@@ -510,66 +506,6 @@ function ok<T>(value: T): IpcResult<T> {
   return { ok: true, value }
 }
 
-async function aggregateWorkspacesAcrossClients(
-  service: MultiClientService,
-  clientIds?: readonly string[],
-): Promise<AggregateWorkspacesResult> {
-  const filterSet = clientIds !== undefined ? new Set(clientIds) : null
-  const clients = service
-    .listClients()
-    .filter((client) => client.enabled && (filterSet === null || filterSet.has(client.id)))
-
-  const skippedClients: AggregateSearchResult['skippedClients'][number][] = []
-  const byClient: AggregateWorkspaceItem[] = []
-  const merged = new Map<string, WorkspaceSummary>()
-
-  for (const client of clients) {
-    if (client.health !== 'ready') {
-      skippedClients.push({
-        id: client.id,
-        name: client.name,
-        health: client.health,
-        ...(client.healthDetail !== undefined ? { detail: client.healthDetail } : {}),
-      })
-      continue
-    }
-    try {
-      const workspaces = await service.listWorkspaces(client.id)
-      for (const ws of workspaces) {
-        byClient.push({
-          ...ws,
-          clientId: client.id,
-          clientName: client.name,
-        })
-        const existing = merged.get(ws.key)
-        if (existing === undefined) {
-          merged.set(ws.key, { ...ws })
-        } else {
-          existing.memoryCount += ws.memoryCount
-          if (ws.updatedAt.localeCompare(existing.updatedAt) > 0) {
-            existing.updatedAt = ws.updatedAt
-            if (ws.root !== '') existing.root = ws.root
-          }
-        }
-      }
-    } catch (err) {
-      skippedClients.push({
-        id: client.id,
-        name: client.name,
-        health: 'unreadable',
-        detail: err instanceof Error ? err.message : String(err),
-      })
-    }
-  }
-
-  const items = [...merged.values()].sort(
-    (left, right) =>
-      right.updatedAt.localeCompare(left.updatedAt) || left.key.localeCompare(right.key),
-  )
-
-  return { items, byClient, skippedClients }
-}
-
 /* ------------------------------------------------------------------ *
  * Handler factory
  * ------------------------------------------------------------------ */
@@ -705,7 +641,12 @@ export function createDesktopIpcHandlers(
     }),
     [IPC_CHANNELS.aggregateListWorkspaces]: makeValidatedHandler(
       aggregateWorkspacesSchema,
-      async (input) => ok(await aggregateWorkspacesAcrossClients(service, input?.clientIds)),
+      async (input) =>
+        ok(
+          await service.aggregateListWorkspaces(
+            input === undefined ? {} : stripUndefinedProps(input),
+          ),
+        ),
     ),
 
     [IPC_CHANNELS.migrationPreview]: makeValidatedHandler(migrationPreviewSchema, async (input) =>

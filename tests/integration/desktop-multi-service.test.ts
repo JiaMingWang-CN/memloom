@@ -551,7 +551,7 @@ describe('MultiClientService integration', () => {
     expect(searchRes.items[0]?.normalizedScore).toBeGreaterThan(0)
     expect(searchRes.items[0]?.normalizedScore).toBeLessThanOrEqual(1)
     expect(searchRes.skippedClients.map((s) => s.id).sort()).toEqual(
-      [corruptClient.id, missingClient.id].sort(),
+      [corruptClient.id, missingClient.id, 'hermes-default'].sort(),
     )
 
     // Page 2
@@ -952,5 +952,165 @@ describe('MultiClientService integration', () => {
     expect(listed.total).toBe(1)
     expect(listed.items.map((r) => r.id)).toEqual(['ws-pending-1'])
     await service.closeAll()
+  })
+})
+
+describe('Hermes multi-profile dual-domain, aggregate dedup & config sync', () => {
+  it('deduplicates shared records and leaves them intact when purging one bot', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: true })
+    const root = join(homeDir, '.hermes')
+    const work = join(root, 'profiles', 'work')
+    mkdirSync(work, { recursive: true })
+    await service.initialize()
+    try {
+      const primary = 'hermes-default'
+      const named = 'hermes-profile-work'
+      const shared = await service.create(primary, {
+        type: 'preference',
+        scope: 'global',
+        title: 'Shared',
+        body: 'Shared preference',
+      })
+      const defaultBot = await service.create(primary, {
+        type: 'preference',
+        scope: 'bot',
+        title: 'Default bot',
+        body: 'Default preference',
+      })
+      const workBot = await service.create(named, {
+        type: 'preference',
+        scope: 'bot',
+        title: 'Work bot',
+        body: 'Work preference',
+      })
+      const workspace = await service.create(named, {
+        type: 'lesson',
+        scope: 'workspace',
+        workspaceKey: 'c:/ws/alpha',
+        workspaceRoot: 'C:/ws/alpha',
+        title: 'Workspace',
+        body: 'Workspace lesson',
+        status: 'pending',
+      })
+      const idsAt = (dir: string, file = 'memory.json') =>
+        Object.keys(JSON.parse(readFileSync(join(dir, 'memloom', file), 'utf8')).memories)
+      expect(idsAt(root, 'global.json')).toEqual([shared.id, workspace.id])
+      expect(idsAt(root)).toEqual([defaultBot.id])
+      expect(idsAt(work)).toEqual([workBot.id])
+      expect(workBot.scope).toMatchObject({ kind: 'bot', key: 'work' })
+
+      const clientIds = [named, primary]
+      const search = await service.aggregateSearch({ clientIds, statuses: ['active', 'pending'] })
+      expect(search.total).toBe(4)
+      expect(new Map(search.items.map(({ record, clientId }) => [record.id, clientId]))).toEqual(
+        new Map([
+          [shared.id, primary],
+          [workspace.id, primary],
+          [defaultBot.id, primary],
+          [workBot.id, named],
+        ]),
+      )
+      const onlyWork = await service.aggregateSearch({ clientIds: [named], limit: 1 })
+      expect(onlyWork.total).toBe(3)
+      const workspaces = await service.aggregateListWorkspaces({ clientIds })
+      expect(workspaces.items).toContainEqual(
+        expect.objectContaining({ key: 'c:/ws/alpha', memoryCount: 1 }),
+      )
+      const totals = await service.aggregateOverview({ clientIds })
+      expect(totals.counts).toEqual({ active: 3, pending: 1, archived: 0, stored: 4 })
+      expect(totals.byClient[primary]?.stored).toBe(3)
+      expect(totals.byClient[named]?.stored).toBe(3)
+
+      await service.purgeAll(named, { scope: { botKey: 'work' }, confirmText: 'PURGE bot:work' })
+      expect(idsAt(work)).toEqual([])
+      expect(idsAt(root)).toEqual([defaultBot.id])
+      expect(idsAt(root, 'global.json')).toEqual([shared.id, workspace.id])
+    } finally {
+      await service.closeAll()
+    }
+  })
+
+  it('prevalidates YAML, clears reasoning effort, and rolls back exact JSON bytes on YAML I/O failure', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    const root = join(homeDir, '.hermes')
+    const yamlPath = join(root, 'config.yaml')
+    const configPath = join(root, 'memloom', 'config.json')
+    const backupPath = yamlPath + '.memloom.bak'
+    const clientId = 'hermes-default'
+    await service.initialize()
+    try {
+      const empty = await service.getConfig(clientId)
+      expect(empty).toMatchObject({ editable: true })
+      expect(empty.editableFields).toHaveLength(30)
+      expect(empty.editableFields).toEqual(
+        expect.arrayContaining([
+          'dreamReasoningEffort',
+          'dreamMaxTokens',
+          'dreamMaxSessionsPerRun',
+        ]),
+      )
+      await expect(
+        service.updateConfig(clientId, { dreamModelMode: 'fixed' }),
+      ).rejects.toMatchObject({ code: 'MEMORY_INVALID_CONFIG' })
+      mkdirSync(root, { recursive: true })
+      writeFileSync(yamlPath, 'auxiliary: {}\n')
+      mkdirSync(backupPath)
+      await expect(
+        service.updateConfig(clientId, { dreamReasoningEffort: 'high' }),
+      ).rejects.toThrow()
+      expect(existsSync(configPath)).toBe(false)
+      rmSync(backupPath, { recursive: true })
+      rmSync(yamlPath)
+
+      await service.updateConfig(clientId, { searchLimit: 4 })
+      await service.updateConfig(clientId, {
+        dreamModelMode: 'fixed',
+        dreamProvider: 'openai',
+        dreamModel: 'gpt-5-mini',
+      })
+      expect(existsSync(yamlPath)).toBe(false)
+
+      writeFileSync(yamlPath, '- bad-root\n')
+      await service.updateConfig(clientId, {
+        searchLimit: 3,
+        dreamModelMode: 'fixed',
+        dreamProvider: 'openai',
+        dreamModel: 'gpt-5-mini',
+      })
+      expect(readFileSync(yamlPath, 'utf8')).toBe('- bad-root\n')
+      const originalConfig = readFileSync(configPath)
+      await expect(
+        service.updateConfig(clientId, { dreamProvider: 'example' }),
+      ).rejects.toMatchObject({ code: 'MEMORY_INVALID_CONFIG' })
+      expect(readFileSync(configPath)).toEqual(originalConfig)
+      await expect(
+        service.updateConfig(clientId, { dreamReasoningEffort: 'extreme' }),
+      ).rejects.toMatchObject({ code: 'MEMORY_INVALID_CONFIG' })
+
+      const originalYaml = 'auxiliary: {}\n'
+      writeFileSync(yamlPath, originalYaml)
+      mkdirSync(backupPath)
+      await expect(service.updateConfig(clientId, { dreamProvider: 'example' })).rejects.toThrow()
+      expect(readFileSync(configPath)).toEqual(originalConfig)
+      expect(readFileSync(yamlPath, 'utf8')).toBe(originalYaml)
+      rmSync(backupPath, { recursive: true })
+
+      await service.create(clientId, {
+        type: 'preference',
+        scope: 'global',
+        title: 'Load config',
+        body: 'Populate engine cache',
+      })
+      await service.updateConfig(clientId, { dreamReasoningEffort: 'high' })
+      expect(readFileSync(yamlPath, 'utf8')).toContain('reasoning_effort: "high"')
+      const saved = await service.updateConfig(clientId, { dreamReasoningEffort: '' })
+      expect(saved.config?.dreamReasoningEffort).toBeUndefined()
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))).not.toHaveProperty(
+        'dreamReasoningEffort',
+      )
+      expect(readFileSync(yamlPath, 'utf8')).not.toContain('reasoning_effort:')
+    } finally {
+      await service.closeAll()
+    }
   })
 })
