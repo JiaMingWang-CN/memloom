@@ -4,7 +4,7 @@ Thanks for improving memloom.
 
 ## Development environment
 
-- Node.js `>=24.9.0`
+- Node.js `^24.22.3 || >=26.13.1`
 - Python `>=3.11` (for Hermes Agent plugin unit tests)
 - pnpm 12 (matching CI)
 - Windows, macOS and Ubuntu are supported by CI.
@@ -33,7 +33,7 @@ Every change must pass lint, typecheck, tests, build and formatting before revie
 
 ## Dependency policy
 
-`zod` must match the exact version pinned by the `@deepseek-ai/dsh-*` packages it runs beside (currently `4.6.6` for DSH `0.2.2-rc.5`). Those packages declare `zod` as a plain dependency with an exact version, so a differing root version makes pnpm install two copies and `createTypertRemoteInfo` then rejects the root instance at `src/remote-spec.ts` with TS2345. Dependabot ignores `zod` for this reason: re-align it only when retargeting DSH, and never force it with a pnpm override — an override does not travel with the published `.tgz`, so the shipped plugin would still pull its own copy next to the host's.
+`zod` must match the exact version pinned by the `@deepseek-ai/dsh-*` packages it runs beside (`4.6.6` for DSH `0.3.0-rc.4`). A different version installs a second copy and causes `createTypertRemoteInfo` in `src/remote-spec.ts` to reject the root instance with TS2345. Dependabot ignores `zod` version updates. Update the dependency pin when retargeting DSH because pnpm overrides do not travel with the published `.tgz`.
 
 ## Commit convention
 

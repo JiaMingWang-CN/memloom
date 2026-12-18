@@ -45,7 +45,7 @@ memloom（原 `dsh-memory`）是一个本地优先、面向多编码 Agent（DSH
 - **无跨设备同步**：数据默认只在本机 `$DSH_HOME`，没有云端账户或跨设备同步。
 - **工作区隔离**：记忆按规范化 `workspaceKey` 过滤，默认只显示当前工作区与全局画像、偏好；只有显式切换到“所有可访问工作区”才展示其他工作区。
 - **破坏性操作需确认**：永久删除、`Purge all`、全量 `rebuild`、导入 `replace`、扩大作用域与关闭安全保护，仍需用户明确确认；DSH 导入界面只映射工作区。未映射的 Bot 记录在合并时跳过，在替换时会导致整次操作中止；`rebuild` 删除派生记录并重置 episode/游标，随后在会话历史可用时重放最近 `rebuildLookbackDays` 天的会话，不保证恢复用户拥有的记忆。
-- **开发版本与分发渠道**：`0.4.0` 仍处于 0.x 开发版本，仅以 GitHub 插件与桌面端安装包形式通过 GitHub Releases（及 Hermes 源码插件）分发，不发布 npm 包。
+- **开发版本与分发渠道**。当前源码包含已发布 `v0.4.0` 之后的改动。DSH bundle 通过 GitHub Releases 分发。
 
 ## 数据与隐私
 
@@ -55,4 +55,5 @@ memloom（原 `dsh-memory`）是一个本地优先、面向多编码 Agent（DSH
 
 ## 兼容性
 
-- 基线：DSH `0.2.2-rc.5`（`engines.dsh: ^0.2.2-rc.5`），Node.js `>=24.9.0`。
+- 当前源码基线为 DSH `0.3.0-rc.4`，`engines.dsh` 声明 `^0.3.0-rc.4`。Node.js 要求为 `^24.22.3 || >=26.13.1`。已发布的 `v0.4.0` bundle 对应 DSH `0.2.2-rc.5`。
+- 在 DSH 标准模式下可调用六个 `memory_*` 模型工具。DSH 的 `chat` 预设只开放 `web_search` 和 `web_fetch`。使用记忆工具时请选择标准模式。

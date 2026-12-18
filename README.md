@@ -23,7 +23,7 @@
 </div>
 
 > [!NOTE]
-> **当前为 0.x 开发版本。** 当前版本为 `0.4.0`，GitHub Releases 提供 AGY、DSH 和 Desktop 产物，Hermes 从源码构建。不发布 npm 包。
+> **当前为 0.x 开发阶段。** 本页描述当前源码。已发布的 `v0.4.0` 提供 AGY、DSH 和 Desktop 产物。Hermes 桌面管理与 DSH `0.3.0-rc.4` 适配可从当前源码体验。
 >
 > 本文描述的能力与当前仓库实现保持同步；在达到正式稳定版前，界面、配置与行为仍可能调整。详细版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -173,17 +173,17 @@ DSH 与 AGY 的基线索引按下面五组选择候选，最终条数受字节�
 
 ## 管理体验
 
-`memloom` v0.4.0 提供四种管理方式，详细版本变更见 [CHANGELOG](CHANGELOG.md)。
+`memloom` 提供四种管理方式。各版本的功能见 [CHANGELOG](CHANGELOG.md)。
 
 ### 1. Memloom Desktop（跨宿主独立桌面客户端）
 
-面向 **Antigravity（AGY）** 与 **DSH** 的统一可视化工作台（`--ml-*` 双层纸墨浮岛设计系统，零原生表单控件，支持浅色 / 深色 / 跟随系统与中 / 英文切换，详见 [`docs/desktop.md`](docs/desktop.md)）：
+统一管理 **Antigravity（AGY）**、**DSH** 与 **Hermes Agent** 的本地记忆库。Desktop 自动发现 Hermes 默认及命名 Profile，并显示共享库和各 Profile 的独享库路径。详见 [桌面端指南](docs/desktop.md)。
 
 - **全部记忆**：支持跨全宿主联邦聚合 BM25 检索与单宿主主从双栏管理、新建记忆与编辑（草稿保护 + 外部变更冲突恢复）、Markdown 排版检视与悬浮批量操作条；
-- **待审阅提案**：跨宿主汇总全部 `pending` 提案，提供 `supersedes` 版本对比与 `A`（批准）/ `E`（编辑后接受）/ `R`（拒绝）快捷键；
-- **跨端迁移**：经纬桥接器支持在 AGY 与 DSH 之间执行单条/多选 `merge` 迁移及带风险确认的 `replace` 迁移。工作区映射到工作区，Bot 映射到 Bot。若待替换的片段 ID 重复或与目标范围外的片段冲突，系统会在删除前中止；
+- **待审阅提案**。跨宿主汇总 `pending` 提案。来自同一 Hermes 共享库的提案只显示一次。支持版本对比与 `A`（批准）、`E`（编辑后接受）、`R`（拒绝）快捷键。
+- **跨端迁移**。在 AGY、DSH 和 Hermes Profile 之间执行单条或多选 `merge` 迁移，也可确认范围后执行 `replace`。按工作区和 Bot 分别映射。若待替换的片段 ID 重复或与目标范围外的片段冲突，系统会在删除前中止。
 - **整理与审计**：按宿主查看 `DreamRun` 整理历史（支持按运行批次撤销）与只读 `AuditRecord` Diff 时间线；
-- **宿主配置、插件生命周期与写保护**：AGY 宿主可直接编辑 24 项配置（含 `dreamSubagentModel`）并执行备份重建；支持一键安装、版本同步与卸载 AGY / DSH（多 profile）插件（绝不删除 `memory.json`，DSH 操作强校验未运行）；支持应用内检查 GitHub Releases 更新（强校验 `SHA256SUMS.txt`）并在安装新版重启后自动同步已安装端插件；DSH 宿主运行期间自动进入只读保护态（`WriteGuard`），写前执行 SHA-256 外部变更检测与自动快照备份；全局支持 `Ctrl/⌘K` 命令面板。
+- **宿主配置与插件管理**。可编辑 24 项 AGY 配置和当前 Hermes Profile 的 30 项配置，并在桌面端安装、同步或卸载三种宿主插件。更新包使用 `SHA256SUMS.txt` 校验。Hermes Profile 的维护操作默认仅作用于当前 Bot，DSH 运行期间自动进入只读保护态。
 
 ### 2. DSH Settings → Memory（内置 4-Tab 管理页）
 
@@ -279,7 +279,7 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 > memloom **仅通过 GitHub 仓库与 GitHub Releases 分发（不发布 npm 包）**。`0.4.0` 仍处于 0.x 开发阶段。
 
-**插件与源码构建环境**：Node.js `>=24.9.0`（从源码构建需额外准备 `pnpm`；Hermes Agent 插件额外需 Python `>=3.11`）。AGY、DSH 与 Desktop 产物从 [GitHub Releases v0.4.0](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.4.0) 获取或本地构建，Hermes 插件随源码仓构建挂载，各端产物互不混用且隔离校验：
+从当前源码构建需要 Node.js `^24.22.3 || >=26.13.1` 和 `pnpm`。运行 Hermes 原生插件还需 Python `>=3.11`。下面的下载链接指向已发布的 `v0.4.0`。该版本的桌面端支持 AGY 与 DSH，且未提供独立 Hermes ZIP。
 
 ### 方式 A：Antigravity（AGY）原生插件
 
@@ -294,9 +294,9 @@ memloom 以结构化记录、Markdown 正文和本地检索索引组成记忆库
 
 ### 方式 B：DSH（DeepSeek Harness）Bundle 插件
 
-要求本机安装版 DSH `0.2.2-rc.5`（`package.json` 的 `engines.dsh` 声明兼容范围 `^0.2.2-rc.5`）：
+当前源码以 DSH `0.3.0-rc.4` 为基线，`engines.dsh` 为 `^0.3.0-rc.4`。在 DSH 标准模式下可调用 `memory_*` 工具。DSH 的 `chat` 预设仅开放 `web_search` 和 `web_fetch`。
 
-- **从 Release 安装（推荐）**：
+- **安装已发布的 `v0.4.0`**（对应 DSH `0.2.2-rc.5`）：
   ```bash
   dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.4.0/memloom-0.4.0.tgz
   ```
@@ -342,7 +342,7 @@ hermes memloom setup
 1. **写入一条记忆**：在 AGY、DSH 或 Hermes 新会话中让 Agent 记住一条经验（模型调用 `memory_write`），或在 **Memloom Desktop** / DSH Settings → Memory 中新建。显式写入直接生效。
 2. **在新会话召回**：开启新会话时，memloom 会在第一次请求前注入一份小型记忆索引；Agent 也可以调用 `memory_search` 搜索摘要，再用 `memory_read` 读取完整正文与来源。
 3. **整理与审阅**：在 AGY 中通过 `memory-dream` / `memory-review` Skill，在 DSH 中运行 `/memory dream` / 点击 `Dream now`，在 Hermes 中通过 `/memloom dream run` 与 `/memloom review`，也可直接在 **Memloom Desktop**「待审阅提案」中集中审阅；默认情况下，整理产物先进入 `pending`，确认后才转为可检索的长期记忆。
-4. **遗忘与跨端迁移**：使用 `memory_forget` 软遗忘（必要时可恢复），或通过 **Memloom Desktop** 迁移桥在 AGY 与 DSH 之间 `merge` / `replace` 迁移（Hermes 可通过 `memory_export` 与 `/memloom import` 互通兼容 JSON）。
+4. **遗忘与跨端迁移**。使用 `memory_forget` 归档记忆，必要时可恢复。使用当前源码构建的 **Memloom Desktop** 可在 AGY、DSH 与 Hermes Profile 之间迁移。
 
 一个典型闭环：
 
@@ -368,7 +368,7 @@ hermes memloom setup
 | `redactSecrets` | `true` | 持久化前执行秘密脱敏。 |
 | `injectForSubagents` | `false` | 默认不给每个子任务注入固定上下文。 |
 
-AGY 可在 `${PLUGIN_DATA}/config.json` 或 Desktop 编辑 24 项配置。Hermes 的 `/memloom config` 和 `memory_config` 可编辑 30 项，`hermes memloom config set` 提供自动整理及模型相关选项。DSH 可通过 profile patch YAML 覆盖默认值。
+AGY 可在 `${PLUGIN_DATA}/config.json` 或 Desktop 编辑 24 项配置。Hermes 的 Desktop「宿主配置」、`/memloom config` 和 `memory_config` 可编辑 30 项，`hermes memloom config set` 提供自动整理及模型相关选项。DSH 可通过 profile patch YAML 覆盖默认值。
 
 ```yaml
 - insert:
@@ -388,7 +388,7 @@ memloom 采用同仓共享内核的多宿主分层架构，核心记忆引擎（
 - **AGY 原生插件（`src/agy/`）**：以跨进程 `.memory.lock` 文件锁 JSON 存储（`${PLUGIN_DATA}/memory.json`）、20 个分级 MCP 工具、统一 Hooks（`PreInvocation` / `Stop` / `PreToolUse`）及内置 Skills 打包为自包含目录 `dist/agy-plugin/`。
 - **DSH 插件（`src/host/` + `src/client/`）**：以单一 `MemoryService` 注册 `memory` 服务（持久化至 `storageDomain`，默认 `$DSH_HOME/storages/memory.json`），提供 6 个原生工具、`/memory` 命令与 Settings → Memory 管理页（`ctx.remote.memory.*`）。
 - **Hermes Agent 插件（`.hermes-plugin/` + `src/hermes/`）**：以无强制第三方 Python 依赖的 Python 3.11+ 薄插件复用 20 个 Stdio MCP 工具，实现多 Profile 双域存储（共享 `global.json` + 隔离 `memory.json`）、双 `pre_tool_call` 安全门禁（含 `approvals.mode: off` 强制 `block`）、`/memloom` 人工通道、异步轮次捕获与可配置 `auxiliary.memloom_dream` 的 `ctx.llm` 后台两阶段 Dreaming（[`docs/hermes.md`](docs/hermes.md)）。
-- **Memloom Desktop（`src/desktop/` + `desktop/`）**：采用独立桌面设计系统（`--ml-*` 双主题浮岛工作台、自定义精工控件与官方 DSH / AGY 宿主标识），以无损双格式读写（`dsh-unit` 与 `agy-flat`）、DSH 运行态只读写保护（`WriteGuard`）、写前自动快照备份、跨端聚合检索与跨库迁移桥构建 Electron 桌面客户端。
+- **Memloom Desktop（`src/desktop/` + `desktop/`）**。支持 DSH `dsh-unit`、AGY `agy-flat` 与 Hermes 双域存储，提供聚合搜索、跨库迁移、DSH 并发写保护和写前备份。
 - **一致性与兼容性**：记忆变更通过 `operations` 状态机与 `contentRevision` 乐观并发控制实现崩溃恢复；兼容导入旧版 `dsh-memory` 导出 JSON。
 
 详见 [`docs/architecture.md`](docs/architecture.md)、[`docs/agy.md`](docs/agy.md)、[`docs/hermes.md`](docs/hermes.md)、[`docs/desktop.md`](docs/desktop.md)、[`docs/memory-model.md`](docs/memory-model.md)、[`docs/dreaming.md`](docs/dreaming.md) 与 [`docs/security.md`](docs/security.md)。
@@ -407,7 +407,7 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 
 ## 开发进度
 
-仓库当前处于 **`0.4.0` 开发版本（0.x）**，已实现并完成自动化测试的范围包括：
+当前源码处于 **0.x 开发阶段**，包含 [Unreleased](CHANGELOG.md#unreleased) 中记录的改动。已有自动化测试覆盖的能力包括：
 
 - 零宿主依赖共享核心（`src/core/`）：领域存储、CRUD、作用域隔离、版本控制、操作日志、审计、容量控制、导入导出与崩溃恢复；
 - 本地 BM25 检索、新会话记忆索引注入（基线与可选增量刷新）、Episode 白名单捕获、条件 `worklog(turn)`、DSH 与 AGY 的口头“记住”捕获与 Dreaming / Organize 整理闭环；
@@ -415,19 +415,19 @@ memloom 的 `0.x` 阶段不以以下能力为目标：
 - **Antigravity（AGY）原生插件**：跨进程文件锁持久化、20 个分级 MCP 工具、`PreInvocation`/`Stop`/`PreToolUse` Hooks、两阶段整理 Skills 与自包含构建校验（[`docs/agy.md`](docs/agy.md)）；
 - **DSH 插件 Bundle**：6 个结构化原生工具、`/memory` 命令、Settings → Memory 4-Tab 管理页、会话用量小字与 `engines.dsh` 兼容声明；
 - **Hermes Agent 原生插件（一期）**：多 Profile 双域存储、20 个分级 MCP 工具、双 `pre_tool_call` 安全门禁（含 `approvals.mode: off` 强制 `block`）、`/memloom` 人工命令、异步轮次捕获与可配置模型/提供商/思考强度的 `ctx.llm` 后台两阶段 Dreaming（[`docs/hermes.md`](docs/hermes.md)）；
-- **Memloom Desktop（独立桌面工作台）**：`--ml-*` 浮岛工作台与零原生控件、官方 DSH / AGY 矢量 Logo、五大核心视图（全部记忆、待审阅提案、跨端迁移桥、整理与审计、宿主配置）、DSH `WriteGuard` 并发写保护、写前 20 份自动备份与 Windows `win-x64` NSIS 安装程序（[`docs/desktop.md`](docs/desktop.md)）。
+- **Memloom Desktop（独立桌面工作台）**。DSH、AGY 与 Hermes 宿主发现和管理，Hermes 共享记录与待审提案去重，DSH 并发写保护与写前备份。详见 [桌面端指南](docs/desktop.md)。
 
 当前默认策略保持 `autoDream=false`、`refreshIndexOnChange=false`、`autoCaptureEpisodes=true`；安装与使用见上文[安装](#安装)与[快速开始](#快速开始)。
 
 ## 发布说明
 
-- **分发渠道**：本项目仅通过 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases) 分发 **`memloom-<version>.tgz`**（DSH Bundle）、**`memloom-agy-plugin-<version>.zip`**（AGY 原生插件）与 **`memloom-desktop-<version>-win-x64-setup.exe`**（Windows 桌面端）以及仓库源码（含 Hermes 原生插件构建目标），**不发布 npm 包**。
+- **分发渠道**。已发布的 DSH bundle、AGY ZIP 和 Windows 桌面安装程序见 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases)。当前源码的打包脚本也可生成独立 Hermes 插件 `memloom-hermes-plugin-<version>.zip` 和 SHA-256 校验和。
 - **变更记录**：详细变更与各端交付说明见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## FAQ
 
 **memloom 现在可以用来长期使用吗？**
-仓库处于 `0.4.0` 开发版本（0.x），尚未发布稳定版。功能可用且有自动化测试覆盖，但接口、配置与界面仍可能调整。
+已发布的 `v0.4.0` 属于 0.x 开发版本。当前源码已有自动化测试覆盖，接口、配置与界面仍可能调整。
 
 **会自动整理我的记忆吗？**
 默认不会。`autoDream=false`，由你手动触发（AGY 可通过 `memory-dream` Skill，DSH 可运行 `/memory dream` 或点击 `Dream now`，Hermes 可运行 `/memloom dream run`）。保持 `autoAcceptProposals=false` 时，自动整理生成的提案也会保留在 `pending` 待审。
@@ -451,7 +451,7 @@ DSH 与 AGY 在满足捕获条件、识别到明确请求且本轮没有成功�
 跨端迁移可用 Desktop 或 JSON 快照。快照只包含选定记忆与会话片段，不含完整审计、操作、游标和 Dream 历史。`/memory export` 只返回摘要。完整备份请在停止写入后保存原库，Hermes 双域模式需同时保存共享库和各 Profile 库。
 
 **卸载插件会删除我的记忆吗？**
-禁用或卸载 AGY / DSH / Hermes 插件后会停止注入与捕获，历史会话保留；记忆数据保留在各自本地目录中，可按需手动清理。
+禁用宿主插件会停止注入与捕获，记忆数据与历史会话仍保留。通过 Desktop 卸载 Hermes 时，如果其他 Profile 仍使用共享插件，请按提示在所选 Profile 中手动停用钩子。详见 [桌面端指南](docs/desktop.md)。
 
 ## 许可证
 

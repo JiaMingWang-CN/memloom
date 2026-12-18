@@ -9,6 +9,16 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+### Added
+
+- Memloom Desktop discovers the default and named Hermes profiles, opens each profile's shared and local stores together, and supports memory management, review, audit, and migration with DSH and AGY.
+- Desktop manages Hermes plugin installation, updates, and removal for the selected profile, and edits its 30 settings with Dream model settings synchronized to Hermes YAML. The bundled plugins build can generate a standalone Hermes ZIP and its SHA-256 checksum.
+
+### Changed
+
+- Desktop counts each shared Hermes record once across search, workspace totals, overview, and review. Rebuild and purge default to the selected bot, with explicit confirmation required to include the shared store.
+- Updated the DSH compatibility baseline to `^0.3.0-rc.4` and the repository Node.js requirement to `^24.22.3 || >=26.13.1`. Use the published `v0.4.0` bundle with DSH `0.2.2-rc.5` if you need the previous host baseline.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

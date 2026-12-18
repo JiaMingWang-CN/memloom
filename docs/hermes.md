@@ -27,9 +27,15 @@ Hermes 支持多 Profile（Bots）并行协作。memloom 在 Hermes 上提供 `g
 
 ## 安装与启用
 
+### 通过 Memloom Desktop 安装
+
+从当前源码构建 Desktop 和内置插件后，在「宿主配置」选择 Hermes 默认或命名 Profile，再选择「安装」。Desktop 将插件本体安装到 `<HERMES_ROOT>/plugins/memloom`，并在选中的 Profile 中配置 MCP。若 Hermes CLI 无法精确定位 Profile，或只搜索 Profile 自己的插件目录而找不到共享插件，请根据操作提示核对所选 Profile 的钩子和 `/memloom` 命令是否已启用。MCP 配置仍可写入。
+
+使用 Desktop 管理旧版 Hermes 库前，先在对应 Hermes Profile 启动双域版本的 memloom 完成备份和迁移。逐个处理仍使用旧库存储的 Profile。Desktop 显示的是自动发现的双域文件，请先与 Hermes 实际使用的路径核对。已发布的 `v0.4.0` 缺少独立 Hermes ZIP，Desktop 的在线批量更新会跳过该目标。详见 [桌面端指南](desktop.md)。
+
 ### 1. 构建 Hermes 插件产物
 
-在仓库根目录执行（需 Node.js `>= 24.9.0` 与 Python `>= 3.11`）：
+手动安装时，先在仓库根目录执行以下命令。当前源码构建需要 Node.js `^24.22.3 || >=26.13.1`，Hermes 原生插件运行需要 Python `>=3.11`。
 
 ```bash
 pnpm install
@@ -41,7 +47,7 @@ pnpm run pack:hermes:check
 
 ### 2. 挂载插件目录并启用
 
-将仓库根目录挂载至 `<HERMES_HOME>/plugins/memloom`：
+将仓库根目录挂载至 Hermes 为目标 Profile 搜索的插件目录。以下是默认 Profile 的路径示例。
 
 - **Windows（Junction，无需管理员权限）**：
   ```cmd
@@ -154,10 +160,11 @@ hermes memloom config set --dream-mode follow-session --dream-reasoning-effort m
 - **克隆 Profile 后提示 `profileDataDir` 不匹配**：对新 Profile 执行 `hermes -p <profile-name> memloom setup` 更新 `config.yaml` 中的 `MEMLOOM_DATA_DIR`。
 - **状态显示 `<global + bot>`**：表示当前会话未绑定有效工作区，常规召回与捕获使用全局记忆与当前 Bot 记忆。
 - **Gateway 聊天会话看不到工作区记忆**：Gateway 无项目 `cwd` 时自动使用 `global + bot` 记忆（不会污染无关代码仓）；发送 `/memloom workspace <项目绝对路径>` 即可为当前会话绑定项目工作区，使用 `/memloom workspace clear` 清除绑定后会重新按有效 `cwd` 判断工作区。切换或离开工作区时作废旧索引。
-- **卸载插件（保留用户记忆数据）**：
+- **从 Desktop 卸载**。只清除选中 Profile 的 memloom MCP 与 Dream 配置，并保留两库、运行配置和备份。如果 Desktop 提示其他 Profile 可能仍在使用共享插件，请在选中 Profile 的 `config.yaml` 中将 `memloom/.hermes-plugin` 加入 `plugins.disabled`，以停止其钩子。
+- **卸载手动挂载的插件（保留用户记忆数据）**：
   1. 执行 `hermes plugins disable memloom/.hermes-plugin`；
   2. 从 `<HERMES_HOME>/config.yaml` 移除 `mcp_servers.memloom` 与 `auxiliary.memloom_dream`；
-  3. 删除挂载点（Windows 使用 `rmdir "%LOCALAPPDATA%\hermes\plugins\memloom"`，仅移除 Junction 不影响源码与数据；POSIX 使用 `rm "$HOME/.hermes/plugins/memloom"`）。
+  3. 确认没有其他 Profile 使用此挂载点后再移除链接。默认 Profile 在 Windows 上可执行 `rmdir "%LOCALAPPDATA%\hermes\plugins\memloom"` 移除 Junction，POSIX 上可执行 `rm "$HOME/.hermes/plugins/memloom"` 移除符号链接。
   4. 用户记忆数据保留在 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HERMES_HOME>/memloom/memory.json`，如需清理请先导出备份再手动删除。
 
 ## 后续评估方向（非当前功能）

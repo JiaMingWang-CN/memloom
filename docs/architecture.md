@@ -12,7 +12,7 @@ src/
 ├── client/    # DSH React 管理面板（Settings → Memory；部分通用组件由 Desktop 复用）
 ├── agy/       # Antigravity（AGY）原生插件适配层（文件锁 JSON 存储、Stdio MCP Server、Hooks、Assets）
 ├── hermes/    # Hermes Agent 适配层（多 Profile 双域存储、Stdio MCP Server、Hook CLI）
-└── desktop/   # Memloom Desktop 独立桌面端适配层（双格式存储、平台抽象、写保护、多端服务、Electron 壳）
+└── desktop/   # Memloom Desktop 适配层（宿主发现、多格式存储、写保护、多端服务、Electron 壳）
 .hermes-plugin/ # Hermes Agent Python 原生插件（Hooks、安全门禁、/memloom 命令、后台 Dream）
 desktop/       # 隔离的 Electron 与 electron-builder 打包工程（不进入 DSH bundle）
 ```
@@ -21,7 +21,7 @@ desktop/       # 隔离的 Electron 与 electron-builder 打包工程（不进�
 - **DSH 适配层（`src/host/` + `src/client/`）**：复用 `src/core/` 与 DSH `storageDomain`、会话事件、模型运行时和管理页集成，对外导出接口与 `pnpm pack` DSH bundle 清单保持向后兼容。
 - **AGY 适配层（`src/agy/`）**：复用 `src/core/`，以跨进程文件锁 JSON 存储（`${PLUGIN_DATA}/memory.json` + `.memory.lock` + 原子写入 + 读前变更重载）、零外部依赖 Stdio MCP Server（20 个分级工具）、统一 Hook CLI（`PreInvocation` / `Stop` / `PreToolUse`）与内置 Rules/Skills 构建为自包含目录 `dist/agy-plugin/`。详见 [`docs/agy.md`](agy.md)。
 - **Hermes 适配层（`src/hermes/` + `.hermes-plugin/`）**：复用 `src/core/` 与 20 个 Stdio MCP 工具，提供多 Profile（Bot）两库双域存储（`SplitFileMemoryDomain`：共享库 `global.json` 承载跨 Bot 共享的 `global + workspace` 记忆，Profile 库 `memory.json` 隔离各 Bot 的记忆、片段、游标和新 Dream 记录，审计与操作按归属分流）、动静分离注入（`render-system-prompt` 冻结 `global + bot`，`pre_llm_call` 专责动态工作区与换区/离区无条件作废）、无强制第三方 Python 依赖的薄插件（双 `pre_tool_call` 安全门禁含 `approvals.mode: off` 强制 `block`、`/memloom` 人工命令含 `import-user-md`、`hermes memloom` CLI）、支持无工作区 `bot` 捕获的异步轮次捕获，以及基于 `ctx.llm`（`auxiliary.memloom_dream`）的多作用域后台两阶段 Dreaming，通过 `pnpm build:hermes` 与 `pnpm pack:hermes:check` 构建和校验。详见 [`docs/hermes.md`](hermes.md)。
-- **Desktop 适配层（`src/desktop/` + `desktop/`）**：复用 `src/core/`、`src/agy/` 存储/锁与 `src/client/` UI 组件，提供 `dsh-unit` / `agy-flat` 双格式保真封装、DSH 进程并发写保护状态机（`WriteGuard`）与写前快照备份（`DshFileDomain`）、多客户端注册表与只读聚合检索、跨库直接迁移，以及基于 `contextIsolation: true` + `sandbox: true` 的 Electron Main/Preload/Renderer 壳；通过 `scripts/build-desktop.mjs` 与隔离打包目录 `desktop/` 构建为 Windows NSIS 安装程序（`memloom-desktop-<version>-win-x64-setup.exe`）。详见 [`docs/desktop.md`](desktop.md)。
+- **Desktop 适配层（`src/desktop/` + `desktop/`）**。注册 DSH、AGY、Hermes Profile 和自定义库，支持 `dsh-unit`、`agy-flat` 与 `hermes-split`。DSH 使用 `WriteGuard` 与写前快照，AGY 和 Hermes 复用各自的跨进程锁。聚合搜索、计数与审阅按共享 Hermes 库路径和记录 ID 去重。Electron Main、Preload 和 Renderer 通过 `contextIsolation` 与沙箱隔离。详见 [桌面端指南](desktop.md)。
 - **隔离边界**：ESLint 导入规则禁止 `src/shared/`、`src/core/`、`src/agy/`、`src/hermes/` 与 `src/desktop/` 引入 `@deepseek-ai/*`；`tsconfig.build.json` 排除 `src/desktop/**`；`pnpm pack:check`、`pnpm pack:agy:check`、`pnpm pack:hermes:check` 与 `pnpm pack:desktop:check` 分别校验 DSH `.tgz` bundle、AGY `dist/agy-plugin/`、Hermes `.hermes-plugin/` + `dist/hermes-plugin/` 与 Desktop `dist/desktop-app/` 产物边界，避免相互混入。
 
 ### 跨文件写入与导入边界
@@ -31,6 +31,8 @@ desktop/       # 隔离的 Electron 与 electron-builder 打包工程（不进�
 - DSH 的 Dream、Organize 和共享引擎的 Dream 支持 `autoAcceptProposals`。共享引擎的 Organize 保留待审状态。详见 [整理规则](dreaming.md)。
 
 ## Host / Client 分层（DSH）
+
+DSH Host 以 `0.3.0-rc.4` 为基线，通过原生工具注册表注册记忆工具，并使用 `agent.model.current()` 与 `getProjections()` 读取会话模型和投影。模型工具受宿主预设限制，`chat` 仅开放 `web_search` 和 `web_fetch`。在标准模式下可使用 `memory_*`。
 
 - **Host（`src/host`）**：以单一 `MemoryService`（`TypertRemoteService`，`super(ctx, 'memory')`）注册 `memory` 服务，对外提供 `ctx.memory`（Host 内）与 `ctx.remote.memory`（Client Remote）。Host 负责存储、检索、捕获、整理、注入、工具与命令。
 - **Client（`src/client`）**：注册 `settings.section` 与 `settings.section.icon`（Settings → Memory 管理页与图标），并在 `conversation.chat.assistant-actions` 里以小字显示记忆用量；记忆工具不注册 `tool.call.toolview` 自定义卡片，沿用 DSH 原生工具调用行。Client 通过 `ctx.remote.memory.*` 读写，文案走 zh/en locale，样式只用主题 token。

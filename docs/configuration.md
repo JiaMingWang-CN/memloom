@@ -2,7 +2,7 @@
 
 memloom 的配置项及其默认值定义在共享内核 `src/core/config.ts` 中，并由 DSH 侧 `src/host/config.ts` 的 `Config` schema 镜像校验、`resolveMemoryConfig()` 解析：用户显式提供的值优先，未提供的字段使用下列默认值；未知字段会被拒绝。此表以当前开发分支的源码为准。
 
-在 DSH 中可通过插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入（普通字段保存后插件会重启）；在 AGY 中通过 `${PLUGIN_DATA}/config.json` 或 Memloom Desktop「宿主配置」页编辑 24 项 AGY 适用配置；在 Hermes 中通过 `${profileDataDir}/config.json`、`/memloom config` 或 MCP `memory_config` 调整 30 项 Hermes 适用配置。`hermes memloom config set` 仅提供自动整理、模型模式、提供商、模型和思考强度选项。
+在 DSH 中可通过插件 patch（`cordis.patch.yml`）或 Settings → Memory 的配置子页写入（普通字段保存后插件会重启）。AGY 有 24 项配置，可在 `${PLUGIN_DATA}/config.json` 或 Memloom Desktop「宿主配置」页编辑。Hermes 有 30 项配置，可在 Desktop「宿主配置」中选择对应 Profile 后编辑，也可用 `${profileDataDir}/config.json`、`/memloom config` 或 MCP `memory_config`。`hermes memloom config set` 提供自动整理、模型模式、提供商、模型和思考强度选项。
 
 ## 默认值表
 
@@ -73,3 +73,4 @@ Hermes 另可编辑 `dreamModelMode`、`dreamProvider`、`dreamModel`、`dreamRe
   - `fixed`：将 `dreamProvider` 与 `dreamModel` 显式写入 `auxiliary.memloom_dream.provider` 与 `auxiliary.memloom_dream.model`。
 - **思考强度（`dreamReasoningEffort`）**：同步写入 `auxiliary.memloom_dream.reasoning_effort`，支持 8 档合法枚举：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`（非法值会被校验拒绝）。
 - **多入口热生效**：通过 `hermes memloom config set`、`/memloom config set` 或 MCP `memory_config` 修改上述字段后，下一次后台 Dream 调用 `ctx.llm` 前会自动检测差异并同步至 `auxiliary.memloom_dream`。
+- **Desktop 保存**。当四项 Dream 模型设置有变化时，Desktop 先校验当前 Profile 已存在的 `config.yaml`，再保存 `memloom/config.json` 并同步 `auxiliary.memloom_dream`，保留 YAML 备份。选择默认思考强度会从两份配置中清除对应键。若 YAML 文件尚未创建，只保存 `config.json`。仅修改其他运行设置时，保存只涉及 `config.json`。
