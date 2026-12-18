@@ -232,10 +232,17 @@ describe('DesktopUpdater', () => {
     const defaultHome = h.env.HERMES_HOME!
     const workHome = path.join(defaultHome, 'profiles', 'work')
     const pausedHome = path.join(defaultHome, 'profiles', 'paused')
-    for (const home of [workHome, pausedHome]) await fs.mkdir(home, { recursive: true })
-    for (const profileName of ['default', 'work', 'paused']) {
-      await h.pluginManager.installBundled({ kind: 'hermes', profileName })
-    }
+    const targetDir = path.join(defaultHome, 'plugins', 'memloom')
+    // Seed the state left by a previous installation without repeating the install workflow.
+    await Promise.all([
+      fs.cp(h.bundledV2.hermesDir, targetDir, { recursive: true }),
+      ...[defaultHome, workHome, pausedHome].map(async (home) => {
+        await fs.mkdir(home, { recursive: true })
+        const dataDir = JSON.stringify(path.join(home, 'memloom'))
+        const yaml = `mcp_servers:\n  memloom:\n    command: node\n    env:\n      MEMLOOM_DATA_DIR: ${dataDir}\n`
+        await fs.writeFile(path.join(home, 'config.yaml'), yaml)
+      }),
+    ])
     const targets = await h.pluginManager.collectEnabledInstalledSyncTargets()
     expect(targets.filter((target) => target.kind === 'hermes')).toHaveLength(3)
     const next = await createFakeBundled(h.root, '0.2.4')
@@ -260,6 +267,7 @@ describe('DesktopUpdater', () => {
     const done = await updater.reconcilePendingSyncOnStartup()
     expect(done.phase).toBe('completed')
     expect(done.pendingSync).toBeNull()
+    expect(h.dshExecCalls).toEqual([])
     expect(done.lastSyncResults).toEqual([
       expect.objectContaining({ kind: 'hermes', profileName: 'default', status: 'succeeded' }),
       expect.objectContaining({
@@ -269,9 +277,13 @@ describe('DesktopUpdater', () => {
       }),
       expect.objectContaining({ kind: 'hermes', profileName: 'work', status: 'succeeded' }),
     ])
-    const targetDir = path.join(defaultHome, 'plugins', 'memloom')
     expect(h.renameImpl.mock.calls.filter(([, to]) => to === targetDir)).toHaveLength(1)
     expect(await fs.readFile(pausedConfig, 'utf8')).toBe(pausedYaml)
+    for (const home of [defaultHome, workHome]) {
+      const config = await fs.readFile(path.join(home, 'config.yaml'), 'utf8')
+      expect(config).toContain('mcp-server.mjs')
+      expect(config).toContain(`MEMLOOM_DATA_DIR: ${JSON.stringify(path.join(home, 'memloom'))}`)
+    }
     expect(
       await fs.readFile(path.join(targetDir, '.hermes-plugin', 'plugin.yaml'), 'utf8'),
     ).toContain('0.2.4')
