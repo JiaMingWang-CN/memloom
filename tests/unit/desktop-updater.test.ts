@@ -413,8 +413,13 @@ describe('DesktopUpdater', () => {
         fetchImpl,
       })
       h.renameImpl.mockClear()
+      // The public call resolves at launch. Await the real background operation before cleanup.
+      const operation = vi.spyOn(h.pluginManager, 'runExclusive')
       await updater.updateInstalledPluginsOnline()
-      const done = await waitForTerminal(updater)
+      const task = operation.mock.results[0]
+      if (task?.type !== 'return') throw new Error('Expected a background plugin update')
+      await task.value
+      const done = updater.getState()
       expect(done.phase).toBe('completed')
       expect(done.lastSyncResults).toEqual([
         expect.objectContaining({ kind: 'agy', status: 'succeeded' }),
