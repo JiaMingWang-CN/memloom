@@ -58,11 +58,17 @@ export interface LocalDesktopServerHandle {
   close(): Promise<void>
 }
 
+export function encodeDialogScript(script: string): string {
+  // Windows PowerShell otherwise writes redirected paths in the active code page.
+  const utf8 = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)'
+  return Buffer.from(utf8 + '\n' + script, 'utf16le').toString('base64')
+}
+
 async function runPowerShellDialog(script: string): Promise<string | null> {
   if (process.platform !== 'win32') {
     throw new Error('Windows PowerShell dialogs are only supported on win32')
   }
-  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const encoded = encodeDialogScript(script)
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],

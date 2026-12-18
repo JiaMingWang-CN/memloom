@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { IPC_CHANNELS } from '../../src/desktop/ipc-contract.ts'
 import { buildEdgeLaunchArgs } from '../../src/desktop/local-launcher.ts'
-import { startLocalDesktopServer } from '../../src/desktop/local-server.ts'
+import { encodeDialogScript, startLocalDesktopServer } from '../../src/desktop/local-server.ts'
 import type { DialogAdapter } from '../../src/desktop/main/ipc-handlers.ts'
 import { MultiClientService } from '../../src/desktop/multi-service.ts'
 import type { PlatformAdapter } from '../../src/desktop/platform/types.ts'
@@ -13,6 +14,29 @@ import { ClientRegistry } from '../../src/desktop/registry.ts'
 import { WriteGuard } from '../../src/desktop/write-guard.ts'
 
 const tempDirs: string[] = []
+
+it.runIf(process.platform === 'win32')(
+  'decodes Unicode paths from Windows PowerShell dialogs',
+  () => {
+    const path = String.raw`C:\用户\工作 目录\hermes.exe`
+    const command = encodeDialogScript(`[Console]::Out.Write('${path}')`)
+    const output = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-WindowStyle',
+        'Hidden',
+        '-EncodedCommand',
+        command,
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 10000 },
+    )
+    expect(output).toBe(path)
+  },
+  15000,
+)
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
