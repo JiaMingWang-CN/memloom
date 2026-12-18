@@ -8,8 +8,8 @@
  * Usage: `node scripts/pack-desktop-check.mjs`
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -161,6 +161,86 @@ function isSafeManifestRelPath(rawPath) {
     (segment) =>
       segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes(':'),
   )
+}
+
+/**
+ * @param {string} outDir
+ * @param {{ version?: unknown; hermes?: { dir?: unknown; files?: unknown; sha256?: unknown } | null }} manifest
+ * @returns {string[]}
+ */
+function validateBundledHermes(outDir, manifest) {
+  const { hermes } = manifest
+  if (hermes === null || typeof hermes !== 'object' || Array.isArray(hermes)) {
+    return ['bundled plugins manifest.hermes must be an object']
+  }
+  if (hermes.dir !== 'hermes-plugin') {
+    return ['bundled plugins manifest.hermes.dir must be hermes-plugin']
+  }
+  if (
+    !Array.isArray(hermes.files) ||
+    hermes.files.length === 0 ||
+    !hermes.files.every(isSafeManifestRelPath)
+  ) {
+    return ['bundled plugins manifest.hermes.files must contain safe relative paths']
+  }
+  if (typeof hermes.sha256 !== 'string' || !SHA256_RE.test(hermes.sha256)) {
+    return ['bundled plugins manifest.hermes.sha256 must be a 64-char hex digest']
+  }
+  const dir = resolve(outDir, hermes.dir)
+  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) {
+    return ['missing regular bundled Hermes plugin directory: hermes-plugin']
+  }
+
+  const problems = []
+  const files = []
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    const rel = relative(dir, resolve(entry.parentPath, entry.name)).split(sep).join('/')
+    if (entry.name === '__pycache__' || /\.py[co]$/i.test(entry.name)) {
+      problems.push(`unexpected Python bytecode in bundled Hermes plugin: ${rel}`)
+    }
+    if (entry.isFile()) {
+      files.push(rel)
+    } else if (!entry.isDirectory()) {
+      problems.push(`bundled Hermes entry is not a regular file or directory: ${rel}`)
+    }
+  }
+  files.sort()
+  const declared = [...hermes.files].sort()
+  if (files.length !== declared.length || files.some((file, index) => file !== declared[index])) {
+    problems.push('bundled Hermes files do not match manifest.hermes.files')
+  }
+
+  const yamlPath = '.hermes-plugin/plugin.yaml'
+  for (const required of [yamlPath, 'dist/hermes-plugin/bin/mcp-server.mjs']) {
+    if (!files.includes(required)) {
+      problems.push(`missing bundled Hermes file: ${required}`)
+    }
+  }
+
+  const hash = createHash('sha256')
+  for (const file of files) {
+    const bytes = readFileSync(resolve(dir, file))
+    hash.update(`${file}\0`).update(bytes)
+    if (file.endsWith('.mjs') && bytes.includes('@deepseek-ai/')) {
+      problems.push(`forbidden @deepseek-ai/ reference in bundled Hermes file: ${file}`)
+    }
+    if (file === yamlPath) {
+      const version = bytes
+        .toString('utf8')
+        .match(/^version:\s*["']?([^"'\r\n]+)["']?\s*$/m)?.[1]
+        ?.trim()
+      if (version === undefined || version !== manifest.version) {
+        problems.push(
+          `bundled Hermes plugin.yaml version mismatch: expected ${manifest.version}, got ${version ?? 'missing'}`,
+        )
+      }
+    }
+  }
+  const actualSha = hash.digest('hex')
+  if (actualSha !== hermes.sha256.toLowerCase()) {
+    problems.push(`bundled Hermes sha256 mismatch: expected ${hermes.sha256}, got ${actualSha}`)
+  }
+  return problems
 }
 
 /**
@@ -319,6 +399,7 @@ export function validateBundledPluginsArtifact(outDir = defaultBundledOutDir, ex
     }
   }
 
+  problems.push(...validateBundledHermes(resolvedOutDir, manifest))
   return problems
 }
 

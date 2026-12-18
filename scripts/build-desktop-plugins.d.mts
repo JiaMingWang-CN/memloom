@@ -5,11 +5,13 @@ export function buildDesktopBundledPlugins(options?: {
   outDir?: string
   dshTgzPath?: string
   agyZipOutPath?: string
+  hermesZipOutPath?: string
   checksumsOutPath?: string
 }): Promise<{
   outDir: string
   manifest: BundledPluginsManifest
   agyZipPath?: string
+  hermesZipPath?: string
   checksumsPath?: string
 }>
 

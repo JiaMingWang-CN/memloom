@@ -4,18 +4,21 @@ import path from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { z } from 'zod'
 
+interface BundledPluginDirectory {
+  readonly dir: string
+  readonly files: readonly string[]
+  readonly sha256: string
+}
+
 export interface BundledPluginsManifest {
   readonly version: string
   readonly builtAt: string
-  readonly agy: {
-    readonly dir: string
-    readonly files: readonly string[]
-    readonly sha256: string
-  }
+  readonly agy: BundledPluginDirectory
   readonly dsh: {
     readonly file: string
     readonly sha256: string
   }
+  readonly hermes: BundledPluginDirectory
 }
 
 export interface ResolvedBundledPlugins {
@@ -23,10 +26,15 @@ export interface ResolvedBundledPlugins {
   readonly manifest: BundledPluginsManifest
   readonly agyDir: string
   readonly dshTgzPath: string
+  readonly hermesDir: string
 }
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/
+const HERMES_REQUIRED_FILES = [
+  '.hermes-plugin/plugin.yaml',
+  'dist/hermes-plugin/bin/mcp-server.mjs',
+]
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -78,18 +86,21 @@ const safeRelativePathSchema = z
   .min(1)
   .refine((val) => isSafeRelativePath(val, false), { message: 'Unsafe relative path' })
 
+const bundledPluginDirectorySchema = z.object({
+  dir: safeRelativePathSchema,
+  files: z.array(safeRelativePathSchema).min(1),
+  sha256: z.string().regex(SHA256_HEX_RE),
+})
+
 const bundledPluginsManifestSchema = z.object({
   version: z.string().min(1),
   builtAt: z.string().min(1),
-  agy: z.object({
-    dir: safeRelativePathSchema,
-    files: z.array(safeRelativePathSchema).min(1),
-    sha256: z.string().regex(SHA256_HEX_RE),
-  }),
+  agy: bundledPluginDirectorySchema,
   dsh: z.object({
     file: safeRelativePathSchema,
     sha256: z.string().regex(SHA256_HEX_RE),
   }),
+  hermes: bundledPluginDirectorySchema,
 })
 
 function resolveWithinRoot(rootDir: string, relativePath: string): string {
@@ -374,6 +385,51 @@ export async function verifyBundledAgyFiles(
   return sortedFiles
 }
 
+/** Verify the complete Hermes directory before it is offered for installation. */
+export async function verifyBundledHermesFiles(resolved: ResolvedBundledPlugins): Promise<void> {
+  const { hermesDir, manifest } = resolved
+  if (manifest.hermes.dir !== 'hermes-plugin' || !(await fs.lstat(hermesDir)).isDirectory()) {
+    throw new Error('Bundled Hermes plugin must be a regular hermes-plugin directory')
+  }
+
+  const actualFiles: string[] = []
+  for (const entry of await fs.readdir(hermesDir, { recursive: true, withFileTypes: true })) {
+    const rel = path
+      .relative(hermesDir, path.join(entry.parentPath, entry.name))
+      .split(path.sep)
+      .join('/')
+    if (entry.name === '__pycache__' || /\.py[co]$/i.test(entry.name)) {
+      throw new Error(`Unexpected Python bytecode in bundled Hermes plugin: ${rel}`)
+    }
+    if (entry.isFile()) {
+      actualFiles.push(rel)
+    } else if (!entry.isDirectory()) {
+      throw new Error(`Bundled Hermes entry is not a regular file or directory: ${rel}`)
+    }
+  }
+
+  actualFiles.sort()
+  const declared = [...manifest.hermes.files].sort()
+  if (
+    actualFiles.length !== declared.length ||
+    actualFiles.some((file, index) => file !== declared[index]) ||
+    HERMES_REQUIRED_FILES.some((file) => !declared.includes(file))
+  ) {
+    throw new Error('Bundled Hermes files do not match the manifest')
+  }
+
+  const hash = createHash('sha256')
+  for (const rel of actualFiles) {
+    hash.update(`${rel}\0`).update(await fs.readFile(resolveWithinRoot(hermesDir, rel)))
+  }
+  const actualSha = hash.digest('hex')
+  if (actualSha !== manifest.hermes.sha256.toLowerCase()) {
+    throw new Error(
+      `Bundled Hermes sha256 mismatch: expected ${manifest.hermes.sha256}, got ${actualSha}`,
+    )
+  }
+}
+
 async function tryLoadBundledRoot(
   candidateRoot: string,
   expectedVersion?: string,
@@ -406,6 +462,7 @@ async function tryLoadBundledRoot(
   try {
     const agyDir = resolveWithinRoot(candidateRoot, manifest.agy.dir)
     const dshTgzPath = resolveWithinRoot(candidateRoot, manifest.dsh.file)
+    const hermesDir = resolveWithinRoot(candidateRoot, manifest.hermes.dir)
     const [agyStat, dshStat] = await Promise.all([fs.stat(agyDir), fs.stat(dshTgzPath)])
     if (!agyStat.isDirectory() || !dshStat.isFile()) {
       return null
@@ -415,12 +472,15 @@ async function tryLoadBundledRoot(
     if (dshSha.toLowerCase() !== manifest.dsh.sha256.toLowerCase()) {
       return null
     }
-    return {
+    const resolved = {
       rootDir: path.resolve(candidateRoot),
       manifest,
       agyDir,
       dshTgzPath,
+      hermesDir,
     }
+    await verifyBundledHermesFiles(resolved)
+    return resolved
   } catch {
     return null
   }

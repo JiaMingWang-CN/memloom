@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -5,7 +6,10 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 // @ts-expect-error -- scripts/build-desktop.mjs has no .d.mts companion inside Task 8 file boundary
 import { buildDesktopApp as rawBuildDesktopApp } from '../../scripts/build-desktop.mjs'
-import { validateDesktopArtifact } from '../../scripts/pack-desktop-check.mjs'
+import {
+  validateBundledPluginsArtifact,
+  validateDesktopArtifact,
+} from '../../scripts/pack-desktop-check.mjs'
 import { validateManifest } from '../../scripts/pack-check.mjs'
 
 const buildDesktopApp = rawBuildDesktopApp as (options?: {
@@ -58,6 +62,51 @@ afterEach(() => {
 })
 
 describe('desktop packaging and isolation checks', () => {
+  it.each([
+    ['missing manifest entry', 'manifest.hermes'],
+    ['unlisted Python cache', '__pycache__'],
+    ['wrong plugin version', 'plugin.yaml version mismatch'],
+    ['bundled DSH import', '@deepseek-ai/'],
+  ])('rejects Hermes artifacts with %s', (scenario, problem) => {
+    const dir = makeTempDir('memloom-desktop-hermes-')
+    const pluginDir = join(dir, 'hermes-plugin')
+    const files = {
+      '.hermes-plugin/plugin.yaml': `name: memloom\nversion: "${scenario === 'wrong plugin version' ? '9.9.9' : '0.2.3'}"\n`,
+      'dist/hermes-plugin/bin/mcp-server.mjs':
+        scenario === 'bundled DSH import'
+          ? 'import "@deepseek-ai/dsh-agent";\n'
+          : '// Hermes MCP\n',
+    }
+    const hash = createHash('sha256')
+    for (const [rel, content] of Object.entries(files)) {
+      writeArtifactFile(pluginDir, rel, content)
+      hash.update(`${rel}\0`).update(content)
+    }
+    if (scenario === 'unlisted Python cache') {
+      mkdirSync(join(pluginDir, '.hermes-plugin', '__pycache__'))
+    }
+    writeArtifactFile(
+      dir,
+      'manifest.json',
+      JSON.stringify({
+        version: '0.2.3',
+        builtAt: '2026-12-18T00:00:00Z',
+        ...(scenario === 'missing manifest entry'
+          ? {}
+          : {
+              hermes: {
+                dir: 'hermes-plugin',
+                files: Object.keys(files),
+                sha256: hash.digest('hex'),
+              },
+            }),
+      }),
+    )
+    expect(validateBundledPluginsArtifact(dir)).toEqual(
+      expect.arrayContaining([expect.stringContaining(problem)]),
+    )
+  })
+
   it('flags missing required files in validateDesktopArtifact', () => {
     const dir = makeTempDir('memloom-desktop-missing-')
     writeArtifactFile(dir, 'package.json', '{"name":"memloom-desktop","main":"./main.cjs"}')

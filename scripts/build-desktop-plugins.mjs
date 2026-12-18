@@ -4,21 +4,23 @@
  * Includes:
  * - `agy-plugin/`: self-contained AGY plugin directory via `buildAgyPlugin`
  * - `dsh-bundle/memloom-<version>.tgz`: deterministic DSH plugin bundle tarball
+ * - `hermes-plugin/`: Hermes Python plugin and self-contained Node binaries
  * - `manifest.json`: version, file list, and SHA-256 digests
  *
- * Optionally emits a release-ready `memloom-agy-plugin-<version>.zip` and `SHA256SUMS.txt`.
+ * Optionally emits release ZIPs for AGY and Hermes and `SHA256SUMS.txt`.
  *
  * Usage: `node scripts/build-desktop-plugins.mjs`
  */
 import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
 import { buildAgyPlugin } from './build-agy.mjs'
+import { buildHermesPlugin } from './build-hermes.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const defaultOutDir = resolve(root, 'dist/desktop-bundled-plugins')
@@ -167,8 +169,48 @@ async function packDshTarballTo(destTgzPath) {
 }
 
 /**
- * Build `dist/desktop-bundled-plugins/` and optional release ZIP + `SHA256SUMS.txt`.
- * @param {{ outDir?: string; dshTgzPath?: string; agyZipOutPath?: string; checksumsOutPath?: string }} [options]
+ * Read each plugin file once and use the same bytes for its manifest and optional ZIP.
+ * @param {string} dir
+ * @param {string[]} files
+ * @param {boolean} includeZip
+ */
+async function describePluginDirectory(dir, files, includeZip) {
+  const hash = createHash('sha256')
+  const zipEntries = []
+  for (const rel of files) {
+    const fileBytes = await readFile(resolve(dir, rel))
+    hash.update(`${rel}\0`).update(fileBytes)
+    if (includeZip) {
+      zipEntries.push({ relativePath: rel, data: fileBytes })
+    }
+  }
+
+  return { manifest: { dir: basename(dir), files, sha256: hash.digest('hex') }, zipEntries }
+}
+
+/**
+ * @param {string | undefined} zipOutPath
+ * @param {Parameters<typeof createDeterministicZip>[0]} zipEntries
+ * @param {{ fileName: string; sha256: string }[]} checksums
+ */
+async function writeReleaseZip(zipOutPath, zipEntries, checksums) {
+  if (!zipOutPath) {
+    return undefined
+  }
+  const zipPath = resolve(root, zipOutPath)
+  await mkdir(dirname(zipPath), { recursive: true })
+  const zipBytes = createDeterministicZip(zipEntries)
+  await writeFile(zipPath, zipBytes)
+  checksums.push({
+    fileName: basename(zipPath),
+    sha256: createHash('sha256').update(zipBytes).digest('hex'),
+  })
+  return zipPath
+}
+
+/**
+ * Build `dist/desktop-bundled-plugins/` and optional release ZIPs + `SHA256SUMS.txt`.
+ * @param {{ outDir?: string; dshTgzPath?: string; agyZipOutPath?: string; hermesZipOutPath?: string; checksumsOutPath?: string }} [options]
  */
 export async function buildDesktopBundledPlugins(options = {}) {
   const pkg = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
@@ -178,21 +220,35 @@ export async function buildDesktopBundledPlugins(options = {}) {
   await rm(outDir, { recursive: true, force: true })
   await mkdir(outDir, { recursive: true })
 
-  const agyDirName = 'agy-plugin'
-  const agyOutDir = resolve(outDir, agyDirName)
+  const agyOutDir = resolve(outDir, 'agy-plugin')
   const agyBuilt = await buildAgyPlugin({ outDir: agyOutDir })
-  const agyFiles = [...agyBuilt.files].sort()
+  const agy = await describePluginDirectory(
+    agyOutDir,
+    [...agyBuilt.files].sort(),
+    Boolean(options.agyZipOutPath),
+  )
 
-  const agyHash = createHash('sha256')
-  const zipEntries = []
-  for (const rel of agyFiles) {
-    const fileBytes = await readFile(resolve(agyOutDir, rel))
-    agyHash.update(`${rel}\0`).update(fileBytes)
-    if (options.agyZipOutPath) {
-      zipEntries.push({ relativePath: rel, data: fileBytes })
+  const hermesOutDir = resolve(outDir, 'hermes-plugin')
+  await mkdir(hermesOutDir, { recursive: true })
+  await cp(resolve(root, '.hermes-plugin'), resolve(hermesOutDir, '.hermes-plugin'), {
+    recursive: true,
+    filter: (source) => basename(source) !== '__pycache__' && !/\.py[co]$/i.test(source),
+  })
+  await buildHermesPlugin({ outDir: resolve(hermesOutDir, 'dist/hermes-plugin') })
+  const hermesFiles = []
+  for (const entry of await readdir(hermesOutDir, { recursive: true, withFileTypes: true })) {
+    const rel = relative(hermesOutDir, resolve(entry.parentPath, entry.name)).split(sep).join('/')
+    if (entry.isFile()) {
+      hermesFiles.push(rel)
+    } else if (!entry.isDirectory()) {
+      throw new Error(`Unexpected entry in Hermes plugin build: ${rel}`)
     }
   }
-  const agySha256 = agyHash.digest('hex')
+  const hermes = await describePluginDirectory(
+    hermesOutDir,
+    hermesFiles.sort(),
+    Boolean(options.hermesZipOutPath),
+  )
 
   const dshRelFile = `dsh-bundle/memloom-${version}.tgz`
   const dshDestPath = resolve(outDir, dshRelFile)
@@ -209,15 +265,12 @@ export async function buildDesktopBundledPlugins(options = {}) {
   const manifest = {
     version,
     builtAt: new Date().toISOString(),
-    agy: {
-      dir: agyDirName,
-      files: agyFiles,
-      sha256: agySha256,
-    },
+    agy: agy.manifest,
     dsh: {
       file: dshRelFile,
       sha256: dshSha256,
     },
+    hermes: hermes.manifest,
   }
 
   await writeFile(
@@ -228,15 +281,12 @@ export async function buildDesktopBundledPlugins(options = {}) {
 
   const checksumEntries = [{ fileName: basename(dshDestPath), sha256: dshSha256 }]
 
-  let agyZipPath
-  if (options.agyZipOutPath) {
-    agyZipPath = resolve(root, options.agyZipOutPath)
-    await mkdir(dirname(agyZipPath), { recursive: true })
-    const zipBuffer = createDeterministicZip(zipEntries)
-    await writeFile(agyZipPath, zipBuffer)
-    const zipSha = createHash('sha256').update(zipBuffer).digest('hex')
-    checksumEntries.push({ fileName: basename(agyZipPath), sha256: zipSha })
-  }
+  const agyZipPath = await writeReleaseZip(options.agyZipOutPath, agy.zipEntries, checksumEntries)
+  const hermesZipPath = await writeReleaseZip(
+    options.hermesZipOutPath,
+    hermes.zipEntries,
+    checksumEntries,
+  )
 
   let checksumsPath
   if (options.checksumsOutPath) {
@@ -249,6 +299,7 @@ export async function buildDesktopBundledPlugins(options = {}) {
     outDir,
     manifest,
     ...(agyZipPath !== undefined ? { agyZipPath } : {}),
+    ...(hermesZipPath !== undefined ? { hermesZipPath } : {}),
     ...(checksumsPath !== undefined ? { checksumsPath } : {}),
   }
 }
@@ -259,6 +310,6 @@ if (
 ) {
   const result = await buildDesktopBundledPlugins()
   console.log(
-    `built dist/desktop-bundled-plugins v${result.manifest.version} (${result.manifest.agy.files.length} AGY files + DSH tarball)`,
+    `built dist/desktop-bundled-plugins v${result.manifest.version} (${result.manifest.agy.files.length} AGY files, DSH tarball, ${result.manifest.hermes.files.length} Hermes files)`,
   )
 }

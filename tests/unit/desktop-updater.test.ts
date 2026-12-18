@@ -52,6 +52,7 @@ async function createFakeBundled(
   const bundledRoot = path.join(rootDir, `bundled-${version}`)
   const agyDir = path.join(bundledRoot, 'agy-plugin')
   const dshDir = path.join(bundledRoot, 'dsh-bundle')
+  const hermesDir = path.join(bundledRoot, 'hermes-plugin')
   await fs.mkdir(agyDir, { recursive: true })
   await fs.mkdir(dshDir, { recursive: true })
 
@@ -65,14 +66,31 @@ async function createFakeBundled(
   await fs.writeFile(tgzPath, tgzBytes)
   const dshSha = sha256Hex(tgzBytes)
 
+  const hermesFiles = {
+    '.hermes-plugin/plugin.yaml': `name: memloom\nversion: "${version}"\n`,
+    'dist/hermes-plugin/bin/mcp-server.mjs': `// Hermes MCP v${version}\n`,
+  }
+  const hermesHash = createHash('sha256')
+  for (const [rel, content] of Object.entries(hermesFiles)) {
+    const file = path.join(hermesDir, rel)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, content)
+    hermesHash.update(`${rel}\0`).update(content)
+  }
+
   const manifest = {
     version,
     builtAt: '2026-11-27T00:00:00.000Z',
     agy: { dir: 'agy-plugin', files: ['plugin.json'], sha256: agySha },
     dsh: { file: `dsh-bundle/${tgzName}`, sha256: dshSha },
+    hermes: {
+      dir: 'hermes-plugin',
+      files: Object.keys(hermesFiles),
+      sha256: hermesHash.digest('hex'),
+    },
   }
   await fs.writeFile(path.join(bundledRoot, 'manifest.json'), JSON.stringify(manifest), 'utf8')
-  return { rootDir: bundledRoot, manifest, agyDir, dshTgzPath: tgzPath }
+  return { rootDir: bundledRoot, manifest, agyDir, dshTgzPath: tgzPath, hermesDir }
 }
 
 async function setupHarness(options?: {
