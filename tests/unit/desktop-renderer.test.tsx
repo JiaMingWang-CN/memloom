@@ -717,13 +717,34 @@ describe('Hermes Desktop profiles', () => {
     expect(nav.getByRole('button', { name: /待审阅提案.*2/ })).toBeTruthy()
   })
 
-  it('edits the selected Hermes profile and requires the right maintenance confirmation', async () => {
+  async function openHermesWorkConfig(bridge: DesktopBridgeApi): Promise<void> {
+    applyDesktopLocale('zh')
+    const clients = await bridge.clients.list()
+    render(
+      h(DesktopConfigPanel, {
+        bridge,
+        clients: clients.ok ? clients.value : [],
+        appInfo: {
+          version: '0.2.2',
+          platform: 'win32',
+          runtimeMode: 'electron',
+          bundledPluginsAvailable: true,
+        },
+        refreshToken: 0,
+        onRecheckGuard: async () => undefined,
+        onRequestUnlockDsh: vi.fn(),
+        onRelockDsh: async () => undefined,
+        onDataChanged: async () => undefined,
+        onExternalChange: vi.fn(),
+        onNotify: vi.fn(),
+      }),
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Hermes (work)' }))
+    await screen.findByText('C:/Hermes/profiles/work/memloom/memory.json')
+  }
+
+  it('shows both selected Hermes store paths and saves the Hermes CLI preference', async () => {
     const { bridge, spies } = createFakeBridge({ initialLocale: 'zh', includeHermes: true })
-    const config = vi.spyOn(bridge.memory, 'updateConfig')
-    const purge = vi.spyOn(bridge.memory, 'purgeAll')
-    const rebuild = vi.spyOn(bridge.memory, 'rebuild')
-    const install = vi.spyOn(bridge.plugins, 'install')
-    const uninstall = vi.spyOn(bridge.plugins, 'uninstall')
     vi.spyOn(bridge.dialog, 'pickHermesCli').mockImplementation(() => ok('C:/Tools/hermes.exe'))
     render(h(DesktopApp, { bridge }))
     fireEvent.click(await screen.findByRole('button', { name: '宿主配置' }))
@@ -731,98 +752,131 @@ describe('Hermes Desktop profiles', () => {
     await screen.findByText('C:/Hermes/profiles/work/memloom/memory.json')
     expect(screen.getByText('c:\\hermes\\memloom\\global.json')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: /选择 Hermes CLI/ }))
-    await waitFor(() =>
-      expect(spies.updatePreferences).toHaveBeenCalledWith({
-        hermesCliPath: 'C:/Tools/hermes.exe',
-      }),
-    )
-    fireEvent.click(screen.getByRole('button', { name: /同步到 v0.2.2/ }))
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认安装' }))
-    await waitFor(() =>
-      expect(install).toHaveBeenCalledWith({
-        kind: 'hermes',
-        profileName: 'work',
-        source: 'bundled',
-      }),
-    )
-    await clickEnabledButton('卸载插件')
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认卸载' }))
-    await waitFor(() =>
-      expect(uninstall).toHaveBeenCalledWith({ kind: 'hermes', profileName: 'work' }),
-    )
-    await waitFor(() => enabledButton('卸载插件'))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '选择 Hermes CLI' }))
+    })
+    expect(spies.updatePreferences).toHaveBeenCalledWith({ hermesCliPath: 'C:/Tools/hermes.exe' })
+  })
 
-    await clickEnabledButton('推理强度')
-    expect(screen.getAllByRole('menuitemradio')).toHaveLength(9)
-    fireEvent.click(screen.getByRole('menuitemradio', { name: 'ultra' }))
-    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
-    await waitFor(() =>
-      expect(config).toHaveBeenCalledWith({
-        clientId: 'hermes-profile-work',
-        patch: expect.objectContaining({ dreamReasoningEffort: 'ultra' }),
-      }),
-    )
+  it('targets the selected Hermes Profile when installing and uninstalling its plugin', async () => {
+    const { bridge } = createFakeBridge({ includeHermes: true })
+    const install = vi.spyOn(bridge.plugins, 'install')
+    const uninstall = vi.spyOn(bridge.plugins, 'uninstall')
+    await openHermesWorkConfig(bridge)
+
+    fireEvent.click(screen.getByRole('button', { name: '同步到 v0.2.2' }))
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认安装' }))
+    })
+    expect(install).toHaveBeenCalledWith({
+      kind: 'hermes',
+      profileName: 'work',
+      source: 'bundled',
+    })
+    fireEvent.click(enabledButton('卸载插件'))
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认卸载' }))
+    })
+    expect(uninstall).toHaveBeenCalledWith({ kind: 'hermes', profileName: 'work' })
+  })
+
+  it('renders Hermes Dream settings and saves only the edited reasoning effort', async () => {
+    const { bridge } = createFakeBridge({ includeHermes: true })
+    const updateConfig = vi.spyOn(bridge.memory, 'updateConfig')
+    await openHermesWorkConfig(bridge)
+
     expect(screen.getByRole('button', { name: 'Dream 模型模式' })).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Dream 模型提供方' })).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Dream 模型' })).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Dream 最大 Token 数' })).toBeTruthy()
     expect(screen.getByRole('textbox', { name: '每次 Dream 最多处理会话数' })).toBeTruthy()
-    expect(config.mock.calls[0]![0].patch).toEqual({ dreamReasoningEffort: 'ultra' })
-
-    await clickEnabledButton('推理强度')
-    fireEvent.click(screen.getByRole('menuitemradio', { name: '清空并使用默认值' }))
-    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
-    await waitFor(() => {
-      expect(config).toHaveBeenLastCalledWith({
-        clientId: 'hermes-profile-work',
-        patch: { dreamReasoningEffort: '' },
-      })
-    })
-
-    const openPurge = async () => {
-      await clickEnabledButton('清空当前库')
-      return within(await screen.findByRole('dialog', { name: '清空当前库' }))
-    }
-    let modal = await openPurge()
-    const confirm = modal.getByRole('button', { name: '确认' }) as HTMLButtonElement
-    expect(confirm.disabled).toBe(true)
-    fireEvent.change(modal.getByPlaceholderText('PURGE bot:work'), {
-      target: { value: 'PURGE bot:work' },
-    })
+    fireEvent.click(screen.getByRole('button', { name: '推理强度' }))
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(9)
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'ultra' }))
     await act(async () => {
-      fireEvent.click(confirm)
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
     })
-    await waitFor(() =>
-      expect(purge).toHaveBeenCalledWith({
-        clientId: 'hermes-profile-work',
-        scope: { botKey: 'work' },
-        confirmText: 'PURGE bot:work',
+    expect(updateConfig).toHaveBeenCalledExactlyOnceWith({
+      clientId: 'hermes-profile-work',
+      patch: { dreamReasoningEffort: 'ultra' },
+    })
+  })
+
+  it('clears an existing Hermes reasoning effort', async () => {
+    const { bridge } = createFakeBridge({ includeHermes: true })
+    const updateConfig = vi.spyOn(bridge.memory, 'updateConfig')
+    vi.spyOn(bridge.memory, 'getConfig').mockImplementation(() =>
+      ok({
+        editable: true,
+        config: { ...MEMORY_CONFIG_DEFAULTS, dreamReasoningEffort: 'ultra' },
+        editableFields: HERMES_EDITABLE_CONFIG_FIELDS,
       }),
     )
-    modal = await openPurge()
-    fireEvent.click(modal.getByRole('switch', { name: '包含共享域' }))
-    fireEvent.change(modal.getByPlaceholderText('PURGE all'), { target: { value: 'PURGE all' } })
+    await openHermesWorkConfig(bridge)
+    fireEvent.click(screen.getByRole('button', { name: '推理强度' }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: '清空并使用默认值' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    })
+    expect(updateConfig).toHaveBeenCalledExactlyOnceWith({
+      clientId: 'hermes-profile-work',
+      patch: { dreamReasoningEffort: '' },
+    })
+  })
+
+  it.each([
+    {
+      domain: 'private',
+      includeShared: false,
+      scope: { botKey: 'work' },
+      phrase: 'PURGE bot:work',
+    },
+    { domain: 'shared', includeShared: true, scope: 'all', phrase: 'PURGE all' },
+  ])(
+    'requires the $domain domain phrase before clearing Hermes memory',
+    async ({ includeShared, scope, phrase }) => {
+      const { bridge } = createFakeBridge({ includeHermes: true })
+      const purge = vi.spyOn(bridge.memory, 'purgeAll')
+      await openHermesWorkConfig(bridge)
+
+      fireEvent.click(enabledButton('清空当前库'))
+      const modal = within(screen.getByRole('dialog', { name: '清空当前库' }))
+      const confirm = modal.getByRole<HTMLButtonElement>('button', { name: '确认' })
+      if (includeShared) {
+        fireEvent.change(modal.getByPlaceholderText('PURGE bot:work'), {
+          target: { value: 'PURGE bot:work' },
+        })
+        expect(confirm.disabled).toBe(false)
+        fireEvent.click(modal.getByRole('switch', { name: '包含共享域' }))
+      }
+      expect(confirm.disabled).toBe(true)
+      fireEvent.change(modal.getByPlaceholderText(phrase), { target: { value: phrase } })
+      await act(async () => {
+        fireEvent.click(confirm)
+      })
+      expect(purge).toHaveBeenCalledExactlyOnceWith({
+        clientId: 'hermes-profile-work',
+        scope,
+        confirmText: phrase,
+      })
+    },
+  )
+
+  it('rebuilds the selected Hermes Profile private domain by default', async () => {
+    const { bridge } = createFakeBridge({ includeHermes: true })
+    const rebuild = vi.spyOn(bridge.memory, 'rebuild')
+    await openHermesWorkConfig(bridge)
+
+    fireEvent.click(enabledButton('重建派生缓存'))
+    const modal = within(screen.getByRole('dialog', { name: '重建派生缓存' }))
     await act(async () => {
       fireEvent.click(modal.getByRole('button', { name: '确认' }))
     })
-    await waitFor(() =>
-      expect(purge).toHaveBeenCalledWith({
-        clientId: 'hermes-profile-work',
-        scope: 'all',
-        confirmText: 'PURGE all',
-      }),
-    )
-    await clickEnabledButton('重建派生缓存')
-    const rebuildModal = await screen.findByRole('dialog', { name: '重建派生缓存' })
-    fireEvent.click(within(rebuildModal).getByRole('button', { name: '确认' }))
-    await waitFor(() =>
-      expect(rebuild).toHaveBeenCalledWith({
-        clientId: 'hermes-profile-work',
-        scope: { botKey: 'work' },
-        confirm: true,
-      }),
-    )
+    expect(rebuild).toHaveBeenCalledExactlyOnceWith({
+      clientId: 'hermes-profile-work',
+      scope: { botKey: 'work' },
+      confirm: true,
+    })
   })
 
   it.each(['清空当前库', '重建派生缓存', '卸载插件', '秘密脱敏'])(
