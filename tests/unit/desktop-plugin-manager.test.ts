@@ -165,6 +165,54 @@ describe('DesktopPluginManager', () => {
     expect(await fs.readFile(path.join(external, 'keep.txt'), 'utf8')).toBe('external file')
   })
 
+  it.each(['linked parent', 'unrelated directory', 'Git checkout'])(
+    'preserves Hermes configuration and files when the plugin location is a %s',
+    async (scenario) => {
+      const { root, homeDir, platform, env, registry } = await setupEnv()
+      const bundled = await createFakeBundled(root, '0.2.3')
+      const hermesRoot = env.HERMES_HOME!
+      const pluginsDir = path.join(hermesRoot, 'plugins')
+      const external = path.join(root, 'external-plugins')
+      const pathToPreserve = path.join(
+        scenario === 'linked parent' ? external : pluginsDir,
+        'memloom',
+      )
+      await fs.mkdir(hermesRoot, { recursive: true })
+      await fs.mkdir(pathToPreserve, { recursive: true })
+      if (scenario === 'linked parent') {
+        await fs.symlink(external, pluginsDir, process.platform === 'win32' ? 'junction' : 'dir')
+      }
+      if (scenario === 'Git checkout') {
+        await fs.cp(bundled.hermesDir, pathToPreserve, { recursive: true })
+        await fs.writeFile(path.join(pathToPreserve, '.git'), 'gitdir: ../.git/worktrees/memloom')
+      }
+      const sentinel = path.join(pathToPreserve, 'keep.txt')
+      await fs.writeFile(sentinel, 'existing files')
+      const configPath = path.join(hermesRoot, 'config.yaml')
+      const config = 'mcp_servers:\n  memloom:\n    command: node\n'
+      await fs.writeFile(configPath, config)
+      const pm = new DesktopPluginManager({
+        registry,
+        platform,
+        homeDir,
+        env,
+        trustedArtifactRoots: [root],
+        resolveBundled: async () => bundled,
+      })
+
+      const message =
+        scenario === 'linked parent'
+          ? 'plugins directory must be a regular directory'
+          : scenario === 'Git checkout'
+            ? 'is a Git checkout'
+            : 'does not identify a Memloom plugin'
+      await expect(pm.installBundled({ kind: 'hermes' })).rejects.toThrow(message)
+      await expect(pm.uninstall({ kind: 'hermes' })).rejects.toThrow(message)
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('existing files')
+      expect(await fs.readFile(configPath, 'utf8')).toBe(config)
+    },
+  )
+
   it.each(['Work', 'work.bot', '_work', 'w'.repeat(65), 'sudo'])(
     'updates only the selected Hermes config when the CLI cannot select Profile %s verbatim',
     async (profileName) => {
@@ -285,7 +333,7 @@ describe('DesktopPluginManager', () => {
       const { root, homeDir, platform, env, registry } = await setupEnv()
       const bundled = await createFakeBundled(root, '0.2.3')
       const installed = path.join(env.HERMES_HOME!, 'plugins', 'memloom')
-      await fs.mkdir(installed, { recursive: true })
+      await fs.cp(bundled.hermesDir, installed, { recursive: true })
       await fs.writeFile(path.join(installed, 'keep.txt'), 'previous plugin file')
       const configPath = path.join(env.HERMES_HOME!, 'config.yaml')
       await fs.writeFile(configPath, 'model: "original"\n')

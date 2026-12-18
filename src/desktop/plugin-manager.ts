@@ -10,6 +10,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import type { Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,6 +29,7 @@ import {
   probeHermesConfigYaml,
   writeHermesConfigYamlAtomic,
 } from './hermes-config-yaml.ts'
+import { HERMES_PLUGIN_METADATA_PATH, readHermesPluginVersion } from './hermes-plugin-layout.ts'
 import type { HostPluginStatus, PlatformAdapter } from './platform/types.ts'
 import {
   isNamedHermesProfile,
@@ -764,6 +766,51 @@ export class DesktopPluginManager {
     }
   }
 
+  private async inspectHermesPluginDestination(installPath: string): Promise<Stats | undefined> {
+    const lstatIfPresent = (filePath: string) =>
+      fs.lstat(filePath).catch((error) => {
+        if (isErrno(error, 'ENOENT')) return undefined
+        throw error
+      })
+    const pluginsDir = path.dirname(installPath)
+    const parent = await lstatIfPresent(pluginsDir)
+    if (parent === undefined) return undefined
+    if (!parent.isDirectory()) {
+      throw new DesktopPluginOpError(
+        `The Hermes plugins directory must be a regular directory: ${pluginsDir}. Choose a Hermes root with a local plugins directory.`,
+      )
+    }
+    const entry = await lstatIfPresent(installPath)
+    // The plugin entry itself may be a development link. Callers only unlink it.
+    if (entry === undefined || entry.isSymbolicLink()) return entry
+
+    if (entry.isDirectory()) {
+      if ((await lstatIfPresent(path.join(installPath, '.git'))) !== undefined) {
+        throw new DesktopPluginOpError(
+          `The Hermes plugin destination is a Git checkout: ${installPath}. Move the checkout before retrying.`,
+        )
+      }
+      const metadata = path.join(installPath, HERMES_PLUGIN_METADATA_PATH)
+      if (
+        (await lstatIfPresent(path.dirname(metadata)))?.isDirectory() &&
+        (await lstatIfPresent(metadata))?.isFile()
+      ) {
+        const manifest = (await readFileWithRetry(metadata)).toString('utf8')
+        const names = [...manifest.matchAll(/^name:[^\S\r\n]*(.*)$/gm)]
+        if (
+          names.length === 1 &&
+          /^(?:memloom|'memloom'|"memloom")(?:\s+#.*)?$/.test(names[0]?.[1]?.trim() ?? '') &&
+          readHermesPluginVersion(manifest) !== undefined
+        ) {
+          return entry
+        }
+      }
+    }
+    throw new DesktopPluginOpError(
+      `The Hermes plugin destination does not identify a Memloom plugin: ${installPath}. Move the existing files before retrying.`,
+    )
+  }
+
   private async replaceHermesPlugin(
     sourceDir: string,
     targetDir: string,
@@ -781,10 +828,7 @@ export class DesktopPluginManager {
     let cleanup = true
     try {
       await fs.cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true })
-      const stat = await fs.lstat(targetDir).catch((error) => {
-        if (isErrno(error, 'ENOENT')) return undefined
-        throw error
-      })
+      const stat = await this.inspectHermesPluginDestination(targetDir)
       if (stat?.isSymbolicLink()) {
         const link = await fs.readlink(targetDir)
         await fs.unlink(targetDir)
@@ -837,6 +881,7 @@ export class DesktopPluginManager {
   ): Promise<PluginOpResult> {
     const paths = await this.resolveHermesProfile(profileName, knownProfile)
     const installPath = path.join(paths.hermesRoot, 'plugins', 'memloom')
+    await this.inspectHermesPluginDestination(installPath)
     const configPath = path.join(paths.hermesHome, 'config.yaml')
     const original = await this.readHermesConfig(configPath)
     const { text, changed } = prepareUpsertHermesMcpBlock(
@@ -908,6 +953,7 @@ export class DesktopPluginManager {
   private async uninstallHermesInternal(profileName: string): Promise<PluginOpResult> {
     const paths = await this.resolveHermesProfile(profileName)
     const installPath = path.join(paths.hermesRoot, 'plugins', 'memloom')
+    const existing = await this.inspectHermesPluginDestination(installPath)
     const configPath = path.join(paths.hermesHome, 'config.yaml')
     const original = await this.readHermesConfig(configPath)
     if (original !== null) {
@@ -920,24 +966,19 @@ export class DesktopPluginManager {
         'The shared Hermes plugin files were preserved because other Profiles may still use them. ' +
           `To stop hooks in this Profile, add memloom/.hermes-plugin to plugins.disabled in ${configPath}.`,
       )
-    } else {
-      const stat = await fs.lstat(installPath).catch((error) => {
-        if (isErrno(error, 'ENOENT')) return undefined
-        throw error
-      })
-      if (stat !== undefined) {
-        await this.toggleHermesPlugin(paths, 'disable', warnings)
-        try {
-          if (stat.isSymbolicLink()) await fs.unlink(installPath)
-          else await fs.rm(installPath, { recursive: true, force: true })
-        } catch (error) {
-          if (isErrno(error, 'EPERM') || isErrno(error, 'EBUSY')) {
-            throw new DesktopPluginOpError(
-              'Could not remove the Hermes plugin. Close running Hermes processes and retry.',
-            )
-          }
-          throw error
+    } else if (existing !== undefined) {
+      await this.toggleHermesPlugin(paths, 'disable', warnings)
+      try {
+        const current = await this.inspectHermesPluginDestination(installPath)
+        if (current?.isSymbolicLink()) await fs.unlink(installPath)
+        else if (current !== undefined) await fs.rm(installPath, { recursive: true, force: true })
+      } catch (error) {
+        if (isErrno(error, 'EPERM') || isErrno(error, 'EBUSY')) {
+          throw new DesktopPluginOpError(
+            'Could not remove the Hermes plugin. Close running Hermes processes and retry.',
+          )
         }
+        throw error
       }
     }
     await this.registry.refreshDiscovery()
