@@ -21,6 +21,10 @@ function isErrno(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === code
 }
 
+interface ConfigPatchOptions {
+  readonly unsetKeys?: readonly (keyof MemoryConfig)[]
+}
+
 /** Persistent JSON config store for the AGY plugin. */
 export class AgyConfigStore {
   private readonly configPath: string
@@ -108,8 +112,16 @@ export class AgyConfigStore {
    */
   async savePatch(
     patch: Partial<MemoryConfig>,
-    options?: { readonly unsetKeys?: readonly (keyof MemoryConfig)[] },
+    options?: ConfigPatchOptions,
   ): Promise<ResolvedMemoryConfig> {
+    return (await this.savePatchWithSnapshot(patch, options)).config
+  }
+
+  /** Save a patch and return the exact bytes read and written for a conditional rollback. */
+  async savePatchWithSnapshot(
+    patch: Partial<MemoryConfig>,
+    options?: ConfigPatchOptions,
+  ): Promise<{ config: ResolvedMemoryConfig; previous: Buffer | undefined; written: Buffer }> {
     const cleanPatch = validateMemoryConfigPatch(patch)
 
     let release!: () => void
@@ -120,10 +132,9 @@ export class AgyConfigStore {
     await prev
 
     try {
-      let existingPatch: Partial<MemoryConfig> = {}
+      let previous: Buffer | undefined
       try {
-        const raw = await readFileWithRetry(this.configPath)
-        existingPatch = this.parsePatch(raw)
+        previous = await readFileWithRetry(this.configPath)
       } catch (err) {
         if (!isErrno(err, 'ENOENT')) {
           throw err
@@ -131,7 +142,7 @@ export class AgyConfigStore {
       }
 
       const merged: Partial<MemoryConfig> = {
-        ...existingPatch,
+        ...(previous === undefined ? {} : this.parsePatch(previous)),
         ...cleanPatch,
       }
       for (const key of options?.unsetKeys ?? []) delete merged[key]
@@ -141,7 +152,7 @@ export class AgyConfigStore {
       this.lastHash = sha256Hex(buffer)
       this.lastStat = await fs.stat(this.configPath).catch(() => null)
       this.cachedConfig = resolved
-      return structuredClone(resolved)
+      return { config: structuredClone(resolved), previous, written: buffer }
     } finally {
       release()
     }

@@ -11,10 +11,11 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AGY_EDITABLE_CONFIG_FIELDS } from '../../src/core/config.ts'
 import { OperationError } from '../../src/core/operations.ts'
 import { contentDigest } from '../../src/core/storage-contract.ts'
+import * as hermesYaml from '../../src/desktop/hermes-config-yaml.ts'
 import { DesktopUnsupportedError, MultiClientService } from '../../src/desktop/multi-service.ts'
 import { createWin32PlatformAdapter } from '../../src/desktop/platform/win32.ts'
 import { ClientRegistry } from '../../src/desktop/registry.ts'
@@ -956,6 +957,89 @@ describe('MultiClientService integration', () => {
 })
 
 describe('Hermes multi-profile dual-domain, aggregate dedup & config sync', () => {
+  it('leaves legacy profile records private and reports how to migrate them', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    const root = join(homeDir, '.hermes')
+    const work = join(root, 'profiles', 'work')
+    const profilePath = join(work, 'memloom', 'memory.json')
+    const sharedPath = join(root, 'memloom', 'global.json')
+    const record = makeRecord({ id: 'mem_legacy_private', scope: { kind: 'global' } })
+    writeAgyFlatFile(profilePath, { memories: { [record.id]: record } })
+    writeAgyFlatFile(sharedPath)
+    const profileBytes = readFileSync(profilePath)
+    const sharedBytes = readFileSync(sharedPath)
+
+    await service.initialize()
+    try {
+      const overview = await service.aggregateOverview()
+      expect(overview.counts.stored).toBe(0)
+      expect(overview.skippedClients).toContainEqual(
+        expect.objectContaining({
+          id: 'hermes-profile-work',
+          detail: expect.stringMatching(/migrat.*Hermes/i),
+        }),
+      )
+      expect((await service.aggregateSearch()).items).toEqual([])
+      await expect(
+        service.create('hermes-profile-work', {
+          type: 'preference',
+          scope: 'global',
+          title: 'Test',
+          body: 'Test',
+        }),
+      ).rejects.toThrow(/migrat.*Hermes/i)
+      expect(readFileSync(profilePath)).toEqual(profileBytes)
+      expect(readFileSync(sharedPath)).toEqual(sharedBytes)
+      expect(existsSync(join(work, 'memloom', 'backups'))).toBe(false)
+
+      writeAgyFlatFile(profilePath)
+      expect((await service.aggregateOverview()).byClient['hermes-profile-work']?.stored).toBe(0)
+      writeFileSync(profilePath, profileBytes)
+      const reloaded = await service.aggregateSearch()
+      expect(reloaded.items).toEqual([])
+      expect(reloaded.skippedClients).toContainEqual(
+        expect.objectContaining({
+          id: 'hermes-profile-work',
+          detail: expect.stringMatching(/migrat.*Hermes/i),
+        }),
+      )
+      expect(readFileSync(profilePath)).toEqual(profileBytes)
+      expect(readFileSync(sharedPath)).toEqual(sharedBytes)
+    } finally {
+      await service.closeAll()
+    }
+  })
+
+  it('preserves an external config.json edit made before a failed YAML commit', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    const root = join(homeDir, '.hermes')
+    const configPath = join(root, 'memloom', 'config.json')
+    const yamlPath = join(root, 'config.yaml')
+    mkdirSync(path.dirname(configPath), { recursive: true })
+    writeFileSync(configPath, '{"searchLimit":3}')
+    writeFileSync(yamlPath, 'auxiliary: {}\n')
+    const externalConfig = '{"searchLimit":9}\n'
+    const yamlWrite = vi
+      .spyOn(hermesYaml, 'writeHermesConfigYamlAtomic')
+      .mockImplementation(async () => {
+        expect(JSON.parse(readFileSync(configPath, 'utf8')).dreamReasoningEffort).toBe('high')
+        writeFileSync(configPath, externalConfig)
+        throw new Error('YAML write failed')
+      })
+
+    await service.initialize()
+    try {
+      await expect(
+        service.updateConfig('hermes-default', { dreamReasoningEffort: 'high' }),
+      ).rejects.toThrow(/config\.json.*changed/i)
+      expect(readFileSync(configPath, 'utf8')).toBe(externalConfig)
+      expect(readFileSync(yamlPath, 'utf8')).toBe('auxiliary: {}\n')
+    } finally {
+      yamlWrite.mockRestore()
+      await service.closeAll()
+    }
+  })
+
   it('deduplicates shared records and leaves them intact when purging one bot', async () => {
     const { homeDir, service } = setupHarness({ initialRunning: true })
     const root = join(homeDir, '.hermes')

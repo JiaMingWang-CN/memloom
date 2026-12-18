@@ -52,6 +52,7 @@ export async function openDesktopStore(options: {
     const domain = await SplitFileMemoryDomain.open({
       profileStorePath: storePath,
       globalStorePath: options.globalStorePath,
+      rejectLegacyProfileMemories: true,
       ...callbacks,
     })
     return {

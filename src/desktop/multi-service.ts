@@ -837,15 +837,26 @@ export class MultiClientService {
         },
         yamlPath,
       )
-      const originalConfig = await readOptionalFile(configPath)
-      const saved = await configStore.savePatch(patch, options)
+      const snapshot = await configStore.savePatchWithSnapshot(patch, options)
       try {
         if (prepared.changed)
           await writeHermesConfigYamlAtomic(yamlPath, prepared.text, originalYaml)
       } catch (err) {
+        const assertUnchanged = async () => {
+          const current = await readOptionalFile(configPath)
+          if (!current?.equals(snapshot.written)) {
+            throw new Error(
+              'config.json changed after Desktop saved it. The external version was kept.',
+            )
+          }
+        }
         try {
-          if (originalConfig === undefined) await unlink(configPath)
-          else await writeFileAtomic(configPath, originalConfig)
+          if (snapshot.previous === undefined) {
+            await assertUnchanged()
+            await unlink(configPath)
+          } else {
+            await writeFileAtomic(configPath, snapshot.previous, assertUnchanged)
+          }
           await configStore.load()
         } catch (rollbackError) {
           throw new AggregateError(
@@ -855,7 +866,7 @@ export class MultiClientService {
         }
         throw err
       }
-      return saved
+      return snapshot.config
     }
 
     const previous = this.configWrites.get(configPath)

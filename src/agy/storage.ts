@@ -93,7 +93,11 @@ export function sha256Hex(data: Buffer | string): string {
  * Write a file atomically via same-directory temporary file, `fsync`, and
  * Windows `EPERM`/`EBUSY` retryable `rename`.
  */
-export async function writeFileAtomic(targetPath: string, data: Buffer | string): Promise<void> {
+export async function writeFileAtomic(
+  targetPath: string,
+  data: Buffer | string,
+  beforeRename?: () => Promise<void>,
+): Promise<void> {
   const dir = path.dirname(targetPath)
   await fs.mkdir(dir, { recursive: true })
   const tmpPath = path.join(
@@ -111,6 +115,7 @@ export async function writeFileAtomic(targetPath: string, data: Buffer | string)
     }
 
     for (let attempt = 0; attempt < RENAME_MAX_ATTEMPTS; attempt += 1) {
+      if (beforeRename !== undefined) await beforeRename()
       try {
         await fs.rename(tmpPath, targetPath)
         return

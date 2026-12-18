@@ -19,6 +19,7 @@
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { FileMemoryDomain, type FileMemoryDomainOptions } from '../agy/storage.ts'
+import { OperationError } from '../core/operations.ts'
 import {
   MEMORY_DOMAIN_NAME,
   type MemoryKvTable,
@@ -48,6 +49,8 @@ export interface SplitFileMemoryDomainOptions {
   onReload?: () => void
   onWarn?: (message: string) => void
   now?: () => Date
+  /** Reject legacy profile records instead of migrating them into the shared store. */
+  rejectLegacyProfileMemories?: boolean
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -103,7 +106,11 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
   private readonly globalDomain: FileMemoryDomain
   private readonly profileDomain: FileMemoryDomain
 
-  private constructor(globalDomain: FileMemoryDomain, profileDomain: FileMemoryDomain) {
+  private constructor(
+    globalDomain: FileMemoryDomain,
+    profileDomain: FileMemoryDomain,
+    private readonly rejectLegacyProfileMemories: boolean,
+  ) {
     this.globalDomain = globalDomain
     this.profileDomain = profileDomain
   }
@@ -142,7 +149,15 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
       }),
     ])
 
-    const instance = new SplitFileMemoryDomain(globalDomain, profileDomain)
+    const instance = new SplitFileMemoryDomain(
+      globalDomain,
+      profileDomain,
+      options.rejectLegacyProfileMemories ?? false,
+    )
+    if (options.rejectLegacyProfileMemories) {
+      instance.assertProfileIsMigrated()
+      return instance
+    }
     await instance.migrateLegacySharedMemories({
       globalStorePath: resolvedGlobalStore,
       profileStorePath: resolvedProfileStore,
@@ -151,6 +166,18 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
       now: options.now ?? (() => new Date()),
     })
     return instance
+  }
+
+  private assertProfileIsMigrated(): void {
+    if (!this.rejectLegacyProfileMemories) return
+    for (const [, record] of this.profileDomain.table('memories').entries()) {
+      if (isSharedMemoryScope(record.scope)) {
+        throw new OperationError(
+          'MEMORY_UNAVAILABLE',
+          'This profile contains legacy records. Complete the storage migration in Hermes before opening it in Desktop.',
+        )
+      }
+    }
   }
 
   /**
@@ -231,6 +258,7 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
       this.globalDomain.syncFromDiskIfChanged(),
       this.profileDomain.syncFromDiskIfChanged(),
     ])
+    this.assertProfileIsMigrated()
     return globalChanged || profileChanged
   }
 
@@ -240,7 +268,10 @@ export class SplitFileMemoryDomain implements SyncableMemoryDomain {
    */
   async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
     return await this.globalDomain.withWriteLock(async () => {
-      return await this.profileDomain.withWriteLock(fn)
+      return await this.profileDomain.withWriteLock(async () => {
+        this.assertProfileIsMigrated()
+        return fn()
+      })
     })
   }
 
