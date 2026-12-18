@@ -28,6 +28,35 @@ import { AuditId, MemoryId, type AuditRecord, type MemoryRecord } from '../../sr
 
 const tempDirs: string[] = []
 
+it('opens a Hermes split store and writes shared and bot memories to their own files', async () => {
+  const root = makeTempDir()
+  const storePath = join(root, 'profiles', 'work', 'memloom', 'memory.json')
+  const globalStorePath = join(root, 'memloom', 'global.json')
+  const shared = makeMemoryRecord('mem_shared')
+  const bot = {
+    ...makeMemoryRecord('mem_work'),
+    scope: { kind: 'bot', key: 'work' },
+  } satisfies MemoryRecord
+  const handle = await openDesktopStore({
+    storePath,
+    globalStorePath,
+    expectedFormat: 'hermes-split',
+  })
+  try {
+    await handle.runWrite(async () => {
+      const memories = handle.domain.table('memories')
+      await memories.put(shared.id, shared)
+      await memories.put(bot.id, bot)
+    })
+    expect(Object.keys(JSON.parse(readFileSync(globalStorePath, 'utf8')).memories)).toEqual([
+      shared.id,
+    ])
+    expect(Object.keys(JSON.parse(readFileSync(storePath, 'utf8')).memories)).toEqual([bot.id])
+  } finally {
+    await handle.close()
+  }
+})
+
 function makeTempDir(prefix = 'memloom-desktop-storage-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)

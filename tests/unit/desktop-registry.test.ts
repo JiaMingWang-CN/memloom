@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { OperationError } from '../../src/core/operations.ts'
-import { createWin32PlatformAdapter } from '../../src/desktop/platform/win32.ts'
+import { prepareUpsertHermesMcpBlock } from '../../src/desktop/hermes-config-yaml.ts'
+import {
+  createWin32PlatformAdapter,
+  probeHermesPluginStatus,
+} from '../../src/desktop/platform/win32.ts'
 import { ClientRegistry } from '../../src/desktop/registry.ts'
 
 const tempDirs: string[] = []
@@ -106,7 +110,7 @@ describe('ClientRegistry', () => {
     await registry.load()
     const clients = await registry.refreshDiscovery()
 
-    expect(clients).toHaveLength(3)
+    expect(clients).toHaveLength(4)
 
     const dshDefault = registry.getClient('dsh-default')
     expect(dshDefault).toBeDefined()
@@ -699,6 +703,129 @@ describe('ClientRegistry', () => {
       format: 'agy-flat',
       health: 'ready',
       builtin: true,
+    })
+  })
+})
+
+describe('Hermes built-in discovery & dual-domain probing', () => {
+  it('probes the shared plugin and reports per-profile enablement and invalid configuration', async () => {
+    const root = makeTempDir()
+    const work = join(root, 'profiles', 'work')
+    const dataDir = join(work, 'memloom')
+    const storePath = join(dataDir, 'memory.json')
+    const configPath = join(work, 'config.yaml')
+    const installPath = join(root, 'plugins', 'memloom')
+    const manifest = join(installPath, '.hermes-plugin', 'plugin.yaml')
+    const mcp = join(installPath, 'dist', 'hermes-plugin', 'bin', 'mcp-server.mjs')
+    for (const dir of [dataDir, path.dirname(manifest), path.dirname(mcp)]) {
+      mkdirSync(dir, { recursive: true })
+    }
+    writeFileSync(manifest, "name: memloom\nversion: '0.4.0'\n")
+    const probe = () => probeHermesPluginStatus(root, work, storePath)
+    expect(await probe()).toMatchObject({ state: 'not-installed' })
+    writeFileSync(mcp, '')
+    expect(await probe()).toMatchObject({ state: 'disabled', installed: true })
+
+    const entry = { command: 'node', args: [mcp], timeout: 60 }
+    const setup = (dir: string) =>
+      writeFileSync(
+        configPath,
+        prepareUpsertHermesMcpBlock(
+          '',
+          {
+            ...entry,
+            env: { MEMLOOM_DATA_DIR: dir },
+          },
+          configPath,
+        ).text,
+      )
+    setup(dataDir)
+    expect(await probe()).toMatchObject({
+      state: 'enabled',
+      version: '0.4.0',
+      pluginName: 'memloom',
+      installPath,
+    })
+    setup(join(root, 'memloom'))
+    expect((await probe()).detail).toMatch(/MEMLOOM_DATA_DIR does not match/)
+    writeFileSync(join(dataDir, 'config.json'), '{"enabled":false}')
+    expect(await probe()).toMatchObject({ state: 'disabled', installed: true })
+    writeFileSync(configPath, '- bad-root\n')
+    expect(await probe()).toMatchObject({
+      state: 'unknown',
+      detail: expect.stringContaining('config.yaml'),
+    })
+  })
+
+  it('retains the default slot, discovers named profiles, and fails closed on either store', async () => {
+    const homeDir = makeTempDir()
+    const root = join(homeDir, '.hermes')
+    const work = join(root, 'profiles', 'work')
+    const globalStorePath = join(root, 'memloom', 'global.json')
+    const storePath = join(work, 'memloom', 'memory.json')
+    const options = {
+      statePath: join(homeDir, 'desktop-state.json'),
+      platform: createWin32PlatformAdapter({ homeDir }),
+      env: { HERMES_HOME: work },
+    }
+    const registry = new ClientRegistry(options)
+    await registry.refreshDiscovery()
+    expect(registry.getClient('hermes-default')).toMatchObject({
+      name: 'Hermes',
+      kind: 'hermes',
+      builtin: true,
+      dshProtected: false,
+      allowInitializeWhenMissing: true,
+      health: 'missing',
+      format: 'hermes-split',
+      pluginStatus: { state: 'not-installed' },
+    })
+    mkdirSync(path.dirname(storePath), { recursive: true })
+    mkdirSync(path.dirname(globalStorePath), { recursive: true })
+    mkdirSync(join(root, 'profiles', '.hidden'))
+    mkdirSync(join(root, 'profiles', 'default'))
+    writeFileSync(globalStorePath, makeAgyFlatJson())
+    await registry.refreshDiscovery()
+    expect(registry.listClients().filter((client) => client.kind === 'hermes')).toMatchObject([
+      {
+        id: 'hermes-default',
+        name: 'Hermes (default)',
+        globalStorePath,
+        hermesHome: root,
+        health: 'ready',
+      },
+      {
+        id: 'hermes-profile-work',
+        name: 'Hermes (work)',
+        globalStorePath,
+        hermesHome: work,
+        storePath,
+        health: 'ready',
+      },
+    ])
+    writeFileSync(storePath, makeDshUnitJson())
+    await registry.refreshDiscovery()
+    expect(registry.getClient('hermes-profile-work')?.health).toBe('corrupted')
+    expect(registry.getClient('hermes-default')?.health).toBe('ready')
+    writeFileSync(globalStorePath, '{')
+    await registry.refreshDiscovery()
+    expect(registry.getClient('hermes-default')?.health).toBe('corrupted')
+
+    const hermesCliPath = join(homeDir, 'hermes.exe')
+    const sync = {
+      targetVersion: '0.4.1',
+      requestedAt: new Date().toISOString(),
+      targets: [{ kind: 'hermes', profileName: 'work', status: 'skipped-missing-asset' }],
+    } as const
+    await registry.updatePreferences({ hermesCliPath })
+    await registry.setPendingPluginSync(sync)
+    const restored = new ClientRegistry(options)
+    await restored.load()
+    expect(restored.getPreferences().hermesCliPath).toBe(hermesCliPath)
+    expect(restored.getPendingPluginSync()).toEqual(sync)
+    expect(restored.getClient('hermes-profile-work')).toMatchObject({
+      globalStorePath,
+      hermesHome: work,
     })
   })
 })

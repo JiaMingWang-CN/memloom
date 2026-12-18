@@ -13,6 +13,8 @@ import {
   LEGACY_AGY_CONFIG_DATA_REL,
   resolveAgyDataPaths,
 } from '../../agy/paths.ts'
+import { resolveHermesDataPaths } from '../../hermes/paths.ts'
+import { probeHermesConfigYaml } from '../hermes-config-yaml.ts'
 import type {
   AgyDiscoveryResult,
   DiscoveredStore,
@@ -719,6 +721,131 @@ export async function discoverDefaultAgyStore(
   return additional.length > 0 ? { primary, additional } : { primary }
 }
 
+/** Probe the shared installation and the selected profile's MCP configuration. */
+export async function probeHermesPluginStatus(
+  hermesRoot: string,
+  hermesHome: string,
+  profileStorePath: string,
+): Promise<HostPluginStatus> {
+  const installPath = path.join(hermesRoot, 'plugins', 'memloom')
+  const metadataPath = path.join(installPath, '.hermes-plugin', 'plugin.yaml')
+  const mcpPath = path.join(installPath, 'dist', 'hermes-plugin', 'bin', 'mcp-server.mjs')
+  if (!(await fileExists(metadataPath)) || !(await fileExists(mcpPath))) {
+    return { state: 'not-installed', installed: false, enabled: null }
+  }
+
+  const installed = { installed: true, installPath } as const
+  try {
+    const metadata = await fs.readFile(metadataPath, 'utf8')
+    const field = (key: 'name' | 'version') =>
+      new RegExp(`^${key}:\\s*["']?([^\\s"'#]+)`, 'm').exec(metadata)?.[1]
+    const pluginName = field('name')
+    const version = field('version')
+    const status = {
+      ...installed,
+      ...(pluginName === undefined ? {} : { pluginName }),
+      ...(version === undefined ? {} : { version }),
+    }
+    const probe = await probeHermesConfigYaml(path.join(hermesHome, 'config.yaml'))
+    if (probe.malformed) {
+      return {
+        ...status,
+        state: 'unknown',
+        enabled: null,
+        detail: probe.detail ?? 'Invalid Hermes config.yaml.',
+      }
+    }
+    const dataDir = path.dirname(profileStorePath)
+    const configPath = path.join(dataDir, 'config.json')
+    const configText = await fs.readFile(configPath, 'utf8').catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return undefined
+      throw err
+    })
+    if (configText !== undefined && JSON.parse(configText)?.enabled === false) {
+      return { ...status, state: 'disabled', enabled: false }
+    }
+    if (!probe.mcpConfigured) {
+      return {
+        ...status,
+        state: 'disabled',
+        enabled: false,
+        detail: 'Memloom MCP is not configured for this Hermes profile.',
+      }
+    }
+    const mismatch =
+      probe.memloomDataDir === undefined || !sameResolvedPath(probe.memloomDataDir, dataDir)
+    return {
+      ...status,
+      state: 'enabled',
+      enabled: true,
+      ...(mismatch
+        ? { detail: 'MEMLOOM_DATA_DIR does not match this Hermes profile. Run setup again.' }
+        : {}),
+    }
+  } catch (err) {
+    return {
+      ...installed,
+      state: 'unknown',
+      enabled: null,
+      detail: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+/** Validate a named profile directory, reserving "default" for the Hermes root. */
+export function isNamedHermesProfile(name: string): boolean {
+  return (
+    name.toLowerCase() !== 'default' &&
+    /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name) &&
+    !name.endsWith('.')
+  )
+}
+
+/** Discover the default and named Hermes profiles using the runtime path layout. */
+export async function discoverDefaultHermesStores(
+  homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hostPlatform: NodeJS.Platform = process.platform,
+): Promise<DiscoveredStore[]> {
+  const localAppData = hostPlatform === 'win32' ? nonEmptyEnv(env.LOCALAPPDATA) : undefined
+  const hermesHome =
+    nonEmptyEnv(env.HERMES_HOME) ??
+    (localAppData === undefined ? path.join(homeDir, '.hermes') : path.join(localAppData, 'hermes'))
+  const { hermesRoot, globalStorePath } = resolveHermesDataPaths({ HERMES_HOME: hermesHome })
+  const profilesDir = path.join(hermesRoot, 'profiles')
+  const entries = await fs.readdir(profilesDir, { withFileTypes: true }).catch(() => [])
+  const names = entries
+    .filter((entry) => entry.isDirectory() && isNamedHermesProfile(entry.name))
+    .map((entry) => entry.name)
+    .sort()
+
+  const profiles = [
+    { id: 'hermes-default', profileName: 'default', hermesHome: hermesRoot },
+    ...names.map((name) => ({
+      id: `hermes-profile-${name}`,
+      profileName: name,
+      hermesHome: path.join(profilesDir, name),
+    })),
+  ]
+  return Promise.all(
+    profiles.map(async (profile): Promise<DiscoveredStore> => {
+      const { profileStorePath } = resolveHermesDataPaths({ HERMES_HOME: profile.hermesHome })
+      return {
+        ...profile,
+        kind: 'hermes',
+        name: names.length === 0 ? 'Hermes' : `Hermes (${profile.profileName})`,
+        storePath: profileStorePath,
+        globalStorePath,
+        pluginStatus: await probeHermesPluginStatus(
+          hermesRoot,
+          profile.hermesHome,
+          profileStorePath,
+        ),
+      }
+    }),
+  )
+}
+
 /** Create the Windows {@link PlatformAdapter} implementation. */
 export function createWin32PlatformAdapter(options?: {
   homeDir?: string
@@ -750,6 +877,9 @@ export function createWin32PlatformAdapter(options?: {
     },
     resolveDefaultAgyStore(env?: NodeJS.ProcessEnv): Promise<AgyDiscoveryResult> {
       return discoverDefaultAgyStore(homeDir, env)
+    },
+    resolveDefaultHermesStores(env?: NodeJS.ProcessEnv): Promise<DiscoveredStore[]> {
+      return discoverDefaultHermesStores(homeDir, env, 'win32')
     },
   }
 }

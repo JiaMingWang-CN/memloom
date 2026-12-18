@@ -8,6 +8,7 @@ import {
   createWin32PlatformAdapter,
   discoverDefaultAgyStore,
   discoverDefaultDshStores,
+  discoverDefaultHermesStores,
 } from './win32.ts'
 
 function createConservativeStubAdapter(platform: NodeJS.Platform): PlatformAdapter {
@@ -27,6 +28,9 @@ function createConservativeStubAdapter(platform: NodeJS.Platform): PlatformAdapt
     },
     resolveDefaultAgyStore(env?: NodeJS.ProcessEnv) {
       return discoverDefaultAgyStore(homeDir, env)
+    },
+    resolveDefaultHermesStores(env?: NodeJS.ProcessEnv) {
+      return discoverDefaultHermesStores(homeDir, env, platform)
     },
   }
 }

@@ -8,7 +8,9 @@
  */
 import path from 'node:path'
 import { FileMemoryDomain, readFileWithRetry } from '../../agy/storage.ts'
+import { OperationError } from '../../core/operations.ts'
 import type { MemoryDomainHandle } from '../../core/storage-contract.ts'
+import { SplitFileMemoryDomain } from '../../hermes/split-storage.ts'
 import { DshFileDomain } from './dsh-domain.ts'
 import { parseStoreEnvelope, type StoreEnvelopeFormat } from './envelope.ts'
 
@@ -26,16 +28,41 @@ function isErrno(error: unknown, code: string): boolean {
 }
 
 /**
- * Open a memory store in either `dsh-unit` or `agy-flat` format.
+ * Open a memory store, or a pair of stores for a Hermes profile.
  */
 export async function openDesktopStore(options: {
   storePath: string
+  globalStorePath?: string
   expectedFormat?: StoreEnvelopeFormat
   onReload?: () => void
   onWarn?: (message: string) => void
   now?: () => Date
 }): Promise<DesktopStoreHandle> {
   const storePath = path.resolve(options.storePath)
+  const callbacks = {
+    ...(options.onReload ? { onReload: options.onReload } : {}),
+    ...(options.onWarn ? { onWarn: options.onWarn } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  }
+
+  if (options.expectedFormat === 'hermes-split') {
+    if (!options.globalStorePath?.trim()) {
+      throw new OperationError('MEMORY_INVALID_CONFIG', 'Hermes requires a shared store path.')
+    }
+    const domain = await SplitFileMemoryDomain.open({
+      profileStorePath: storePath,
+      globalStorePath: options.globalStorePath,
+      ...callbacks,
+    })
+    return {
+      format: 'hermes-split',
+      domain,
+      storePath,
+      syncFromDiskIfChanged: () => domain.syncFromDiskIfChanged(),
+      runWrite: (fn) => domain.withWriteLock(fn),
+      close: () => domain.close(),
+    }
+  }
 
   let format: StoreEnvelopeFormat
   try {
@@ -48,12 +75,6 @@ export async function openDesktopStore(options: {
     } else {
       throw err
     }
-  }
-
-  const callbacks = {
-    ...(options.onReload ? { onReload: options.onReload } : {}),
-    ...(options.onWarn ? { onWarn: options.onWarn } : {}),
-    ...(options.now ? { now: options.now } : {}),
   }
 
   if (format === 'dsh-unit') {

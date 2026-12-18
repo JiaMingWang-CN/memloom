@@ -19,10 +19,10 @@ export const MEMORY_TABLE_NAMES: readonly MemoryTableName[] = [
   'session_cursors',
 ]
 
-export type StoreEnvelopeFormat = 'dsh-unit' | 'agy-flat'
+export type StoreEnvelopeFormat = 'dsh-unit' | 'agy-flat' | 'hermes-split'
 
 export interface ParsedStoreEnvelope {
-  readonly format: StoreEnvelopeFormat
+  readonly format: Exclude<StoreEnvelopeFormat, 'hermes-split'>
   readonly unit?: {
     readonly name: string
     readonly version: number

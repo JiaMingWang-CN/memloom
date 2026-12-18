@@ -276,6 +276,7 @@ describe('WriteGuard state machine', () => {
       platform: 'win32',
       detectDshProcesses: probeFn,
       resolveDefaultDshStores: async () => [],
+      resolveDefaultHermesStores: async () => [],
       resolveDefaultAgyStore: async () => ({
         primary: {
           id: 'agy-default',

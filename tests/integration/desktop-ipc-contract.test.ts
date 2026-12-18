@@ -92,6 +92,7 @@ function createFakePlatform(
         },
       ]
     },
+    resolveDefaultHermesStores: async () => [],
     async resolveDefaultAgyStore() {
       return {
         primary: {

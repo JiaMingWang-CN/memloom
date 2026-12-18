@@ -58,6 +58,7 @@ function createStubEnv(): {
     resolveDefaultDshStores: async () => [
       { id: 'dsh-default', name: 'DSH', kind: 'dsh', storePath: dshPath },
     ],
+    resolveDefaultHermesStores: async () => [],
     resolveDefaultAgyStore: async () => ({
       primary: { id: 'agy-default', name: 'AGY', kind: 'agy', storePath: agyPath },
     }),

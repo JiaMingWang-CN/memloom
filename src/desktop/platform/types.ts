@@ -25,12 +25,14 @@ export interface HostPluginStatus {
   readonly detail?: string
 }
 
-/** Built-in DSH or AGY store discovered on the local machine. */
+/** Built-in host store discovered on the local machine. */
 export interface DiscoveredStore {
   readonly id: string
   readonly name: string
-  readonly kind: 'dsh' | 'agy'
+  readonly kind: 'dsh' | 'agy' | 'hermes'
   readonly storePath: string
+  readonly globalStorePath?: string
+  readonly hermesHome?: string
   readonly profileName?: string
   readonly pluginStatus?: HostPluginStatus
 }
@@ -48,4 +50,5 @@ export interface PlatformAdapter {
   detectDshProcesses(): Promise<DshProcessProbeResult>
   resolveDefaultDshStores(env?: NodeJS.ProcessEnv): Promise<DiscoveredStore[]>
   resolveDefaultAgyStore(env?: NodeJS.ProcessEnv): Promise<AgyDiscoveryResult>
+  resolveDefaultHermesStores(env?: NodeJS.ProcessEnv): Promise<DiscoveredStore[]>
 }

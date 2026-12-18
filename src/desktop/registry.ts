@@ -13,7 +13,7 @@ import { parseStoreEnvelope, type StoreEnvelopeFormat } from './storage/envelope
 
 export const DESKTOP_STATE_VERSION = 1
 
-export type ClientKind = 'dsh' | 'agy' | 'custom'
+export type ClientKind = 'dsh' | 'agy' | 'hermes' | 'custom'
 export type ClientHealth = 'ready' | 'missing' | 'corrupted' | 'unreadable'
 
 export interface DesktopWindowBounds {
@@ -28,6 +28,7 @@ export interface DesktopPreferences {
   readonly locale: 'zh' | 'en'
   readonly windowBounds?: DesktopWindowBounds
   readonly dshCliPath?: string
+  readonly hermesCliPath?: string
 }
 
 export interface DesktopPreferencesPatch {
@@ -35,13 +36,20 @@ export interface DesktopPreferencesPatch {
   readonly locale?: 'zh' | 'en'
   readonly windowBounds?: DesktopWindowBounds
   readonly dshCliPath?: string | null
+  readonly hermesCliPath?: string | null
 }
 
 export interface PendingPluginSyncTarget {
-  readonly kind: 'agy' | 'dsh'
+  readonly kind: 'agy' | 'dsh' | 'hermes'
   readonly profileName?: string
   readonly previousVersion?: string
-  readonly status: 'pending' | 'succeeded' | 'skipped-disabled' | 'blocked-dsh-running' | 'failed'
+  readonly status:
+    | 'pending'
+    | 'succeeded'
+    | 'skipped-disabled'
+    | 'skipped-missing-asset'
+    | 'blocked-dsh-running'
+    | 'failed'
   readonly errorCode?: string
   readonly errorMessage?: string
 }
@@ -58,6 +66,8 @@ export interface RegisteredClient {
   readonly kind: ClientKind
   readonly builtin: boolean
   readonly storePath: string
+  readonly globalStorePath?: string
+  readonly hermesHome?: string
   readonly enabled: boolean
   readonly dshProtected: boolean
   readonly allowInitializeWhenMissing: boolean
@@ -95,6 +105,7 @@ const preferencesSchema = z.object({
   locale: z.enum(['zh', 'en']),
   windowBounds: windowBoundsSchema.optional(),
   dshCliPath: z.string().min(1).optional(),
+  hermesCliPath: z.string().min(1).optional(),
 })
 
 const preferencesPatchSchema = z
@@ -103,14 +114,22 @@ const preferencesPatchSchema = z
     locale: z.enum(['zh', 'en']).optional(),
     windowBounds: windowBoundsSchema.optional(),
     dshCliPath: z.union([z.string(), z.null()]).optional(),
+    hermesCliPath: z.union([z.string(), z.null()]).optional(),
   })
   .strict()
 
 const pendingPluginSyncTargetSchema = z.object({
-  kind: z.enum(['agy', 'dsh']),
+  kind: z.enum(['agy', 'dsh', 'hermes']),
   profileName: z.string().min(1).optional(),
   previousVersion: z.string().min(1).optional(),
-  status: z.enum(['pending', 'succeeded', 'skipped-disabled', 'blocked-dsh-running', 'failed']),
+  status: z.enum([
+    'pending',
+    'succeeded',
+    'skipped-disabled',
+    'skipped-missing-asset',
+    'blocked-dsh-running',
+    'failed',
+  ]),
   errorCode: z.string().min(1).optional(),
   errorMessage: z.string().min(1).optional(),
 })
@@ -134,13 +153,15 @@ const hostPluginStatusSchema = z.object({
 const registeredClientSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
-  kind: z.enum(['dsh', 'agy', 'custom']),
+  kind: z.enum(['dsh', 'agy', 'hermes', 'custom']),
   builtin: z.boolean(),
   storePath: z.string().min(1),
+  globalStorePath: z.string().min(1).optional(),
+  hermesHome: z.string().min(1).optional(),
   enabled: z.boolean(),
   dshProtected: z.boolean(),
   allowInitializeWhenMissing: z.boolean(),
-  format: z.enum(['dsh-unit', 'agy-flat']).nullable(),
+  format: z.enum(['dsh-unit', 'agy-flat', 'hermes-split']).nullable(),
   health: z.enum(['ready', 'missing', 'corrupted', 'unreadable']),
   healthDetail: z.string().optional(),
   lastCheckedAt: z.string().min(1),
@@ -177,11 +198,12 @@ function clonePreferences(prefs: DesktopPreferences): DesktopPreferences {
     locale: prefs.locale,
     ...(prefs.windowBounds !== undefined ? { windowBounds: { ...prefs.windowBounds } } : {}),
     ...(prefs.dshCliPath !== undefined ? { dshCliPath: prefs.dshCliPath } : {}),
+    ...(prefs.hermesCliPath !== undefined ? { hermesCliPath: prefs.hermesCliPath } : {}),
   }
 }
 
 function clonePendingTarget(target: {
-  readonly kind: 'agy' | 'dsh'
+  readonly kind: 'agy' | 'dsh' | 'hermes'
   readonly profileName?: string | undefined
   readonly previousVersion?: string | undefined
   readonly status: PendingPluginSyncTarget['status']
@@ -241,6 +263,8 @@ function cloneClient(client: RegisteredClient): RegisteredClient {
     ...(client.healthDetail !== undefined ? { healthDetail: client.healthDetail } : {}),
     lastCheckedAt: client.lastCheckedAt,
     ...(client.profileName !== undefined ? { profileName: client.profileName } : {}),
+    ...(client.globalStorePath !== undefined ? { globalStorePath: client.globalStorePath } : {}),
+    ...(client.hermesHome !== undefined ? { hermesHome: client.hermesHome } : {}),
     ...(client.pluginStatus !== undefined
       ? { pluginStatus: clonePluginStatus(client.pluginStatus) }
       : {}),
@@ -253,6 +277,7 @@ function fromParsedPreferences(parsed: z.infer<typeof preferencesSchema>): Deskt
     locale: parsed.locale,
     ...(parsed.windowBounds !== undefined ? { windowBounds: { ...parsed.windowBounds } } : {}),
     ...(parsed.dshCliPath !== undefined ? { dshCliPath: parsed.dshCliPath } : {}),
+    ...(parsed.hermesCliPath !== undefined ? { hermesCliPath: parsed.hermesCliPath } : {}),
   }
 }
 
@@ -271,6 +296,8 @@ function fromParsedClient(parsed: z.infer<typeof registeredClientSchema>): Regis
     ...(parsed.healthDetail !== undefined ? { healthDetail: parsed.healthDetail } : {}),
     lastCheckedAt: parsed.lastCheckedAt,
     ...(parsed.profileName !== undefined ? { profileName: parsed.profileName } : {}),
+    ...(parsed.globalStorePath !== undefined ? { globalStorePath: parsed.globalStorePath } : {}),
+    ...(parsed.hermesHome !== undefined ? { hermesHome: parsed.hermesHome } : {}),
     ...(parsed.pluginStatus !== undefined
       ? { pluginStatus: clonePluginStatus(parsed.pluginStatus) }
       : {}),
@@ -322,7 +349,10 @@ export class ClientRegistry {
     return resolved
   }
 
-  private async probeStoreFile(storePath: string): Promise<ProbeResult> {
+  private async probeStoreFile(
+    storePath: string,
+    expectedFormat?: 'agy-flat',
+  ): Promise<ProbeResult> {
     const resolvedPath = path.resolve(storePath)
     const lastCheckedAt = this.now().toISOString()
 
@@ -348,6 +378,9 @@ export class ClientRegistry {
 
     try {
       const parsed = parseStoreEnvelope(bytes, resolvedPath)
+      if (expectedFormat !== undefined && parsed.format !== expectedFormat) {
+        throw new Error(`Unexpected store format at ${resolvedPath}: expected ${expectedFormat}`)
+      }
       return {
         format: parsed.format,
         health: 'ready',
@@ -361,6 +394,27 @@ export class ClientRegistry {
         lastCheckedAt,
       }
     }
+  }
+
+  private async probeHermesStore(store: DiscoveredStore): Promise<ProbeResult> {
+    if (store.globalStorePath === undefined) {
+      return {
+        format: 'hermes-split',
+        health: 'corrupted',
+        healthDetail: 'Hermes shared store path is missing.',
+        lastCheckedAt: this.now().toISOString(),
+      }
+    }
+    const probes = await Promise.all([
+      this.probeStoreFile(store.globalStorePath, 'agy-flat'),
+      this.probeStoreFile(store.storePath, 'agy-flat'),
+    ])
+    const probe =
+      probes.find((entry) => entry.health === 'unreadable') ??
+      probes.find((entry) => entry.health === 'corrupted') ??
+      probes.find((entry) => entry.health === 'ready') ??
+      probes[0]!
+    return { ...probe, format: 'hermes-split' }
   }
 
   private async saveState(): Promise<void> {
@@ -428,9 +482,10 @@ export class ClientRegistry {
   /** Re-discover built-in DSH/AGY stores and re-probe health for all registered clients. */
   refreshDiscovery(): Promise<RegisteredClient[]> {
     return this.runSerialized(async () => {
-      const [dshStores, agyDiscovery] = await Promise.all([
+      const [dshStores, agyDiscovery, hermesStores] = await Promise.all([
         this.platform.resolveDefaultDshStores(this.env),
         this.platform.resolveDefaultAgyStore(this.env),
+        this.platform.resolveDefaultHermesStores(this.env),
       ])
 
       this.legacyAgyCandidate =
@@ -447,6 +502,7 @@ export class ClientRegistry {
         ...dshStores,
         agyDiscovery.primary,
         ...(agyDiscovery.additional ?? []),
+        ...hermesStores,
       ]
       const builtinClients: RegisteredClient[] = []
       const builtinPathKeys = new Set<string>()
@@ -455,23 +511,30 @@ export class ClientRegistry {
         const resolvedPath = path.resolve(store.storePath)
         builtinPathKeys.add(this.normalizePathKey(resolvedPath))
         const previous = previousById.get(store.id)
-        const probe = await this.probeStoreFile(resolvedPath)
+        const isHermes = store.kind === 'hermes'
+        const probe = isHermes
+          ? await this.probeHermesStore(store)
+          : await this.probeStoreFile(resolvedPath)
         const isDsh = store.kind === 'dsh'
 
         builtinClients.push({
           id: store.id,
-          name: previous?.name ?? store.name,
+          name: isHermes ? store.name : (previous?.name ?? store.name),
           kind: store.kind,
           builtin: true,
           storePath: resolvedPath,
           enabled: previous?.enabled ?? true,
-          dshProtected: isDsh ? true : (previous?.dshProtected ?? false),
+          dshProtected: isDsh || (!isHermes && (previous?.dshProtected ?? false)),
           allowInitializeWhenMissing: !isDsh,
           format: probe.format,
           health: probe.health,
           ...(probe.healthDetail !== undefined ? { healthDetail: probe.healthDetail } : {}),
           lastCheckedAt: probe.lastCheckedAt,
           ...(store.profileName !== undefined ? { profileName: store.profileName } : {}),
+          ...(store.globalStorePath !== undefined
+            ? { globalStorePath: store.globalStorePath }
+            : {}),
+          ...(store.hermesHome !== undefined ? { hermesHome: store.hermesHome } : {}),
           ...(store.pluginStatus !== undefined
             ? { pluginStatus: clonePluginStatus(store.pluginStatus) }
             : {}),
@@ -616,7 +679,7 @@ export class ClientRegistry {
         ...existing,
         name: nextName,
         enabled: input.enabled ?? existing.enabled,
-        dshProtected: input.dshProtected ?? existing.dshProtected,
+        dshProtected: existing.kind !== 'hermes' && (input.dshProtected ?? existing.dshProtected),
       }
 
       this.clients[index] = updated
@@ -682,11 +745,16 @@ export class ClientRegistry {
         }
       }
 
+      const nextHermesCliPath =
+        parsed.data.hermesCliPath === undefined
+          ? this.preferences.hermesCliPath
+          : parsed.data.hermesCliPath?.trim() || undefined
       this.preferences = {
         theme: parsed.data.theme ?? this.preferences.theme,
         locale: parsed.data.locale ?? this.preferences.locale,
         ...(nextBounds !== undefined ? { windowBounds: nextBounds } : {}),
         ...(nextDshCliPath !== undefined ? { dshCliPath: nextDshCliPath } : {}),
+        ...(nextHermesCliPath !== undefined ? { hermesCliPath: nextHermesCliPath } : {}),
       }
 
       await this.saveState()
