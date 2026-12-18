@@ -11,6 +11,7 @@ import {
   validateDesktopArtifact,
 } from '../../scripts/pack-desktop-check.mjs'
 import { validateManifest } from '../../scripts/pack-check.mjs'
+import { fakeHermesDesktopPluginFiles } from '../helpers/hermes-desktop-plugin.ts'
 
 const buildDesktopApp = rawBuildDesktopApp as (options?: {
   outDir?: string
@@ -70,12 +71,11 @@ describe('desktop packaging and isolation checks', () => {
   ])('rejects Hermes artifacts with %s', (scenario, problem) => {
     const dir = makeTempDir('memloom-desktop-hermes-')
     const pluginDir = join(dir, 'hermes-plugin')
-    const files = {
-      '.hermes-plugin/plugin.yaml': `name: memloom\nversion: "${scenario === 'wrong plugin version' ? '9.9.9' : '0.2.3'}"\n`,
-      'dist/hermes-plugin/bin/mcp-server.mjs':
-        scenario === 'bundled DSH import'
-          ? 'import "@deepseek-ai/dsh-agent";\n'
-          : '// Hermes MCP\n',
+    const files = fakeHermesDesktopPluginFiles(
+      scenario === 'wrong plugin version' ? '9.9.9' : '0.2.3',
+    )
+    if (scenario === 'bundled DSH import') {
+      files['dist/hermes-plugin/bin/mcp-server.mjs'] = 'import "@deepseek-ai/dsh-agent";\n'
     }
     const hash = createHash('sha256')
     for (const [rel, content] of Object.entries(files)) {

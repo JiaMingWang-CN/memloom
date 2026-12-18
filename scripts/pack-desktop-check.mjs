@@ -11,6 +11,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  HERMES_PLUGIN_METADATA_PATH,
+  HERMES_PLUGIN_REQUIRED_FILES,
+  readHermesPluginVersion,
+} from '../src/desktop/hermes-plugin-layout.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const defaultOutDir = resolve(root, 'dist/desktop-app')
@@ -210,8 +215,7 @@ function validateBundledHermes(outDir, manifest) {
     problems.push('bundled Hermes files do not match manifest.hermes.files')
   }
 
-  const yamlPath = '.hermes-plugin/plugin.yaml'
-  for (const required of [yamlPath, 'dist/hermes-plugin/bin/mcp-server.mjs']) {
+  for (const required of HERMES_PLUGIN_REQUIRED_FILES) {
     if (!files.includes(required)) {
       problems.push(`missing bundled Hermes file: ${required}`)
     }
@@ -224,11 +228,8 @@ function validateBundledHermes(outDir, manifest) {
     if (file.endsWith('.mjs') && bytes.includes('@deepseek-ai/')) {
       problems.push(`forbidden @deepseek-ai/ reference in bundled Hermes file: ${file}`)
     }
-    if (file === yamlPath) {
-      const version = bytes
-        .toString('utf8')
-        .match(/^version:\s*["']?([^"'\r\n]+)["']?\s*$/m)?.[1]
-        ?.trim()
+    if (file === HERMES_PLUGIN_METADATA_PATH) {
+      const version = readHermesPluginVersion(bytes.toString('utf8'))
       if (version === undefined || version !== manifest.version) {
         problems.push(
           `bundled Hermes plugin.yaml version mismatch: expected ${manifest.version}, got ${version ?? 'missing'}`,

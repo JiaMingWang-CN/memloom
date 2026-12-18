@@ -3,6 +3,11 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { z } from 'zod'
+import {
+  HERMES_PLUGIN_METADATA_PATH,
+  HERMES_PLUGIN_REQUIRED_FILES,
+  readHermesPluginVersion,
+} from './hermes-plugin-layout.ts'
 
 interface BundledPluginDirectory {
   readonly dir: string
@@ -31,10 +36,8 @@ export interface ResolvedBundledPlugins {
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/
-const HERMES_REQUIRED_FILES = [
-  '.hermes-plugin/plugin.yaml',
-  'dist/hermes-plugin/bin/mcp-server.mjs',
-]
+// Keep the package-scope marker out of Desktop's compiled bundles.
+const DSH_PACKAGE_SCOPE = ['@deepseek', 'ai/'].join('-')
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -388,10 +391,21 @@ export async function verifyBundledAgyFiles(
 /** Verify the complete Hermes directory before it is offered for installation. */
 export async function verifyBundledHermesFiles(resolved: ResolvedBundledPlugins): Promise<void> {
   const { hermesDir, manifest } = resolved
-  if (manifest.hermes.dir !== 'hermes-plugin' || !(await fs.lstat(hermesDir)).isDirectory()) {
+  if (manifest.hermes.dir !== 'hermes-plugin') {
     throw new Error('Bundled Hermes plugin must be a regular hermes-plugin directory')
   }
+  await verifyHermesPluginDirectory(hermesDir, manifest.version, manifest.hermes)
+}
 
+/** Validate a bundled directory or an already checksum-verified release extraction. */
+export async function verifyHermesPluginDirectory(
+  hermesDir: string,
+  expectedVersion: string,
+  integrity?: Pick<BundledPluginDirectory, 'files' | 'sha256'>,
+): Promise<void> {
+  if (!(await fs.lstat(hermesDir)).isDirectory()) {
+    throw new Error('Hermes plugin must be a regular directory')
+  }
   const actualFiles: string[] = []
   for (const entry of await fs.readdir(hermesDir, { recursive: true, withFileTypes: true })) {
     const rel = path
@@ -399,33 +413,51 @@ export async function verifyBundledHermesFiles(resolved: ResolvedBundledPlugins)
       .split(path.sep)
       .join('/')
     if (entry.name === '__pycache__' || /\.py[co]$/i.test(entry.name)) {
-      throw new Error(`Unexpected Python bytecode in bundled Hermes plugin: ${rel}`)
+      throw new Error(`Unexpected Python bytecode in Hermes plugin: ${rel}`)
     }
     if (entry.isFile()) {
       actualFiles.push(rel)
     } else if (!entry.isDirectory()) {
-      throw new Error(`Bundled Hermes entry is not a regular file or directory: ${rel}`)
+      throw new Error(`Hermes entry is not a regular file or directory: ${rel}`)
     }
   }
 
   actualFiles.sort()
-  const declared = [...manifest.hermes.files].sort()
-  if (
-    actualFiles.length !== declared.length ||
-    actualFiles.some((file, index) => file !== declared[index]) ||
-    HERMES_REQUIRED_FILES.some((file) => !declared.includes(file))
-  ) {
-    throw new Error('Bundled Hermes files do not match the manifest')
+  for (const file of HERMES_PLUGIN_REQUIRED_FILES) {
+    if (!actualFiles.includes(file)) throw new Error(`Missing Hermes plugin file: ${file}`)
+  }
+  if (integrity !== undefined) {
+    const declared = [...integrity.files].sort()
+    if (
+      actualFiles.length !== declared.length ||
+      actualFiles.some((file, index) => file !== declared[index])
+    ) {
+      throw new Error('Bundled Hermes files do not match the manifest')
+    }
   }
 
-  const hash = createHash('sha256')
+  const hash = integrity === undefined ? undefined : createHash('sha256')
+  let version: string | undefined
   for (const rel of actualFiles) {
-    hash.update(`${rel}\0`).update(await fs.readFile(resolveWithinRoot(hermesDir, rel)))
+    if (hash === undefined && rel !== HERMES_PLUGIN_METADATA_PATH && !rel.endsWith('.mjs')) continue
+    const bytes = await fs.readFile(resolveWithinRoot(hermesDir, rel))
+    hash?.update(`${rel}\0`).update(bytes)
+    if (rel === HERMES_PLUGIN_METADATA_PATH) {
+      version = readHermesPluginVersion(bytes.toString('utf8'))
+    }
+    if (rel.endsWith('.mjs') && bytes.includes(DSH_PACKAGE_SCOPE)) {
+      throw new Error(`Forbidden ${DSH_PACKAGE_SCOPE} reference in Hermes plugin file: ${rel}`)
+    }
   }
-  const actualSha = hash.digest('hex')
-  if (actualSha !== manifest.hermes.sha256.toLowerCase()) {
+  const actualSha = hash?.digest('hex')
+  if (integrity !== undefined && actualSha !== integrity.sha256.toLowerCase()) {
     throw new Error(
-      `Bundled Hermes sha256 mismatch: expected ${manifest.hermes.sha256}, got ${actualSha}`,
+      `Bundled Hermes sha256 mismatch: expected ${integrity.sha256}, got ${actualSha}`,
+    )
+  }
+  if (version !== expectedVersion) {
+    throw new Error(
+      `Hermes plugin.yaml version mismatch: expected ${expectedVersion}, got ${version ?? 'missing'}`,
     )
   }
 }

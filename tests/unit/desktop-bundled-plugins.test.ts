@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fakeHermesDesktopPluginFiles } from '../helpers/hermes-desktop-plugin.ts'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   createDeterministicZip,
@@ -18,7 +19,10 @@ afterEach(async () => {
   await Promise.all(tmpDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })))
 })
 
-async function createFakeBundledRoot(version: string): Promise<string> {
+async function createFakeBundledRoot(
+  version: string,
+  hermesFiles = fakeHermesDesktopPluginFiles(version),
+): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'memloom-bundled-'))
   tmpDirs.push(root)
   const agyDir = path.join(root, 'agy-plugin')
@@ -33,10 +37,6 @@ async function createFakeBundledRoot(version: string): Promise<string> {
   const dshSha = createHash('sha256').update(tgzBuf).digest('hex')
   const agySha = createHash('sha256').update('plugin.json\0').update(pluginJson).digest('hex')
   const hermesDir = path.join(root, 'hermes-plugin')
-  const hermesFiles = {
-    '.hermes-plugin/plugin.yaml': `name: memloom\nversion: "${version}"\n`,
-    'dist/hermes-plugin/bin/mcp-server.mjs': '// fake MCP server\n',
-  }
   const hermesHash = createHash('sha256')
   for (const [rel, content] of Object.entries(hermesFiles)) {
     const file = path.join(hermesDir, rel)
@@ -106,6 +106,38 @@ describe('bundled-plugins resolver, zip safety, and artifact validation', () => 
 
     await fs.rm(resolved!.hermesDir, { recursive: true })
     await expect(resolveBundledPlugins(options)).resolves.toBeNull()
+  })
+
+  it.each([
+    '.hermes-plugin/__init__.py',
+    '.hermes-plugin/node_bridge.py',
+    'dist/hermes-plugin/bin/hermes-hook.mjs',
+    'dist/hermes-plugin/skills/memory-review/SKILL.md',
+  ])('rejects %s missing from both the bundle and manifest', async (file) => {
+    const version = '0.2.3'
+    const hermesFiles = fakeHermesDesktopPluginFiles(version)
+    delete hermesFiles[file]
+    const root = await createFakeBundledRoot(version, hermesFiles)
+    const resourcesPath = await fs.mkdtemp(path.join(os.tmpdir(), 'memloom-res-'))
+    tmpDirs.push(resourcesPath)
+    await fs.cp(root, path.join(resourcesPath, 'bundled-plugins'), { recursive: true })
+
+    expect(validateBundledPluginsArtifact(root, version)).toContain(
+      `missing bundled Hermes file: ${file}`,
+    )
+    await expect(
+      resolveBundledPlugins({ appDir: path.join(resourcesPath, 'app'), resourcesPath }),
+    ).resolves.toBeNull()
+  })
+
+  it('rejects a Hermes plugin.yaml version mismatch even with a matching hash', async () => {
+    const root = await createFakeBundledRoot('0.2.3', fakeHermesDesktopPluginFiles('9.9.9'))
+    const resourcesPath = await fs.mkdtemp(path.join(os.tmpdir(), 'memloom-res-'))
+    tmpDirs.push(resourcesPath)
+    await fs.cp(root, path.join(resourcesPath, 'bundled-plugins'), { recursive: true })
+    await expect(
+      resolveBundledPlugins({ appDir: path.join(resourcesPath, 'app'), resourcesPath }),
+    ).resolves.toBeNull()
   })
 
   it('builds real bundled plugins with AGY and Hermes ZIPs and rejects Zip Slip', async () => {

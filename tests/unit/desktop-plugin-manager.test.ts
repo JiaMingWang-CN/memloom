@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fakeHermesDesktopPluginFiles } from '../helpers/hermes-desktop-plugin.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedBundledPlugins } from '../../src/desktop/bundled-plugins.ts'
 import {
@@ -56,10 +57,7 @@ async function createFakeBundled(
   await fs.writeFile(tgzPath, tgzBuf)
   const dshSha = createHash('sha256').update(tgzBuf).digest('hex')
 
-  const hermesFiles = {
-    '.hermes-plugin/plugin.yaml': `name: memloom\nversion: "${version}"\n`,
-    'dist/hermes-plugin/bin/mcp-server.mjs': `// Hermes MCP v${version}\n`,
-  }
+  const hermesFiles = fakeHermesDesktopPluginFiles(version)
   const hermesHash = createHash('sha256')
   for (const [rel, content] of Object.entries(hermesFiles)) {
     const file = path.join(hermesDir, rel)
