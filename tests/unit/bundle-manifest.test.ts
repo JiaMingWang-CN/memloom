@@ -27,10 +27,10 @@ describe('bundle manifest', () => {
     expect(manifest.version).toBe('0.4.0')
     expect(manifest.private).toBe(true)
     expect(manifest.type).toBe('module')
-    expect(manifest.engines.node).toBe('>=24.9.0')
+    expect(manifest.engines.node).toBe('^24.22.3 || >=26.13.1')
     // The DSH range is the authoritative compatibility statement; an exact
     // peer pin alone would mark the bundle incompatible on the next patch.
-    expect(manifest.engines.dsh).toBe('^0.2.2-rc.5')
+    expect(manifest.engines.dsh).toBe('^0.3.0-rc.4')
     expect(manifest.exports['.']).toBe('./dist/host/index.js')
   })
 
@@ -40,8 +40,9 @@ describe('bundle manifest', () => {
 
   it('declares only the DSH peers the Host really imports', () => {
     expect(manifest.peerDependencies).not.toHaveProperty('@deepseek-ai/dsh-storage')
-    expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('^0.2.2-rc.5')
-    expect(manifest.peerDependencies['@deepseek-ai/cordis']).toBe('~4.1.0')
+    expect(manifest.peerDependencies).not.toHaveProperty('@deepseek-ai/dsh-tool-registry-native')
+    expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('^0.3.0-rc.4')
+    expect(manifest.peerDependencies['@deepseek-ai/cordis']).toBe('~4.2.0')
   })
 
   it('declares the bundle patch and packs every runtime resource', () => {

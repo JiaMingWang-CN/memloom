@@ -140,7 +140,9 @@ describe('memory tool structured output contracts', () => {
   it('passes DSH ToolExecutionPipeline output validation and projection end-to-end', async () => {
     const host = await openService({ workingDirectory: () => 'C:/ws/a' })
     try {
-      const pipeline = new ToolExecutionPipeline(host.ctx)
+      const pipeline = new ToolExecutionPipeline(host.ctx, {
+        get: (name, scope) => host.tools.get(name, scope),
+      })
       const agent = { id: 'agent-a', session: { id: 'session-1' } } as never
       const invoke = async (name: string, args: Record<string, unknown>, callId: string) => {
         const prepared = await pipeline.prepare({

@@ -6,6 +6,7 @@
  */
 import { Context } from '@deepseek-ai/cordis'
 import type { DomainSpec } from '@deepseek-ai/dsh-storage-domain'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
 
 type Store = Map<string, unknown>
@@ -204,6 +205,7 @@ export function createFakeHost(options: FakeHostOptions = {}): FakeHost {
     assemble: async () => ({}),
   })
   new ToolsService(ctx)
+  ctx.tools.setRoot(new NativeToolRegistry())
   const commands = new FakeCommands()
   provide('commands', commands)
   const ensure = options.workingDirectory ?? (() => 'C:/ws/a')

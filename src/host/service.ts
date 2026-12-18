@@ -282,46 +282,36 @@ function resolveWriteScope(
   return { kind: 'workspace', key: workspace.key, root: workspace.root }
 }
 
-/** Read a session's `modelSelection` projection (`next ?? lastUsed`). */
+/** Read the agent's current model, falling back to the session projection. */
 function sessionSelection(ctx: Context, request: DreamRequest): DreamModelSelection | undefined {
-  const agent = request.agent as { session?: unknown } | undefined
-  const get = (ctx as unknown as { get?: (name: string) => unknown }).get
-  const projections =
-    get === undefined
-      ? undefined
-      : (get('sessionProjections') as
-          | {
-              snapshot?: (
-                session: unknown,
-                keys: readonly string[],
-              ) => {
-                values?: {
-                  modelSelection?: {
-                    next?: DreamModelSelection | null
-                    lastUsed?: DreamModelSelection | null
-                  }
-                }
+  const agent = request.agent as
+    { model?: { current?: () => DreamModelSelection | undefined }; session?: unknown } | undefined
+  try {
+    const current = agent?.model?.current?.()
+    if (current !== undefined) return current
+    if (agent?.session === undefined) return undefined
+
+    const projections = ctx.get?.('sessionProjections') as
+      | {
+          getProjections?: (
+            session: unknown,
+            keys: readonly string[],
+          ) => {
+            values?: {
+              modelSelection?: {
+                next?: DreamModelSelection | null
+                lastUsed?: DreamModelSelection | null
               }
             }
-          | undefined)
-  if (agent?.session === undefined || projections?.snapshot === undefined) return undefined
-  try {
-    const snapshot = projections.snapshot(agent.session, ['modelSelection'])
-    const value = snapshot.values?.modelSelection
-    const selected = value?.next ?? value?.lastUsed
-    if (selected !== null && selected !== undefined) {
-      return {
-        provider: selected.provider,
-        model: selected.model,
-        ...(selected.reasoningEffort === undefined
-          ? {}
-          : { reasoningEffort: selected.reasoningEffort }),
-      }
-    }
+          }
+        }
+      | undefined
+    const value = projections?.getProjections?.(agent.session, ['modelSelection'])?.values
+      ?.modelSelection
+    return value?.next ?? value?.lastUsed ?? undefined
   } catch {
     return undefined
   }
-  return undefined
 }
 
 /** The configured default model selection, when available. */
@@ -883,8 +873,15 @@ export class MemoryService extends TypertRemoteService {
       const emit = (this.ctx as unknown as { emit?: (name: string, payload?: unknown) => void })
         .emit
       emit?.call(this.ctx, 'memory/changed', { at: new Date().toISOString() })
-    } catch {
+    } catch (error) {
       // A listener must never break a completed management mutation.
+      const logger = (this.ctx as unknown as { logger?: { warn?: (message: string) => void } })
+        .logger
+      try {
+        logger?.warn?.(`memloom: memory/changed listener failed: ${String(error)}`)
+      } catch {
+        // A failing logger must not escape after a committed mutation either.
+      }
     }
   }
 
