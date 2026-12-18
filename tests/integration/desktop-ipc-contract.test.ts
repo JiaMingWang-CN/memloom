@@ -28,6 +28,7 @@ import {
   MultiClientService,
 } from '../../src/desktop/multi-service.ts'
 import type { PlatformAdapter } from '../../src/desktop/platform/types.ts'
+import { DesktopPluginManager } from '../../src/desktop/plugin-manager.ts'
 import type { IpcRendererEvent } from 'electron'
 import {
   createDesktopBridge,
@@ -110,7 +111,7 @@ function createFakePlatform(
 }
 
 async function createTestHarness(
-  options: { legacyAgyCandidate?: string; dshRunning?: boolean } = {},
+  options: { legacyAgyCandidate?: string; dshRunning?: boolean; withPluginManager?: boolean } = {},
 ): Promise<{
   rootDir: string
   service: MultiClientService
@@ -128,6 +129,7 @@ async function createTestHarness(
     create: string | null
     dir: string | null
     dshCli: string | null
+    hermesCli: string | null
     saved: Array<{ fileName: string; content: string }>
   }
   openedUrls: string[]
@@ -152,12 +154,14 @@ async function createTestHarness(
     create: string | null
     dir: string | null
     dshCli: string | null
+    hermesCli: string | null
     saved: Array<{ fileName: string; content: string }>
   } = {
     open: null,
     create: null,
     dir: null,
     dshCli: null,
+    hermesCli: null,
     saved: [],
   }
 
@@ -179,18 +183,32 @@ async function createTestHarness(
     async pickDshCli() {
       return pickedFiles.dshCli
     },
+    async pickHermesCli() {
+      return pickedFiles.hermesCli
+    },
   }
 
   const openedUrls: string[] = []
   const handlers = createDesktopIpcHandlers({
     service,
     dialog,
+    ...(options.withPluginManager
+      ? {
+          pluginManager: new DesktopPluginManager({
+            platform,
+            registry,
+            homeDir: rootDir,
+            env: {},
+            trustedArtifactRoots: [],
+          }),
+        }
+      : {}),
     appInfo: {
       version: '0.2.2',
       platform: 'win32',
       systemTheme: 'dark',
       runtimeMode: 'electron',
-      bundledPluginsAvailable: false,
+      bundledPluginsAvailable: options.withPluginManager === true,
     },
     openExternal: async (url) => {
       openedUrls.push(url)
@@ -773,6 +791,89 @@ describe('desktop IPC contract & security boundary', () => {
     expect(blockedExt.error?.code).toBe('memory/forbidden')
 
     await service.closeAll()
+  })
+
+  it('routes the Hermes channels through the preload bridge and grants only a chosen Hermes CLI file', async () => {
+    const { rootDir, service, handlers, pickedFiles } = await createTestHarness({
+      withPluginManager: true,
+    })
+    const value = {
+      kind: 'hermes',
+      profileName: 'work',
+      restartRequired: true,
+      warnings: [],
+      pluginStatus: { state: 'not-installed', installed: false, enabled: null },
+    } as const
+    const install = vi
+      .spyOn(DesktopPluginManager.prototype, 'installBundled')
+      .mockResolvedValue({ ...value, action: 'install' })
+    const uninstall = vi
+      .spyOn(DesktopPluginManager.prototype, 'uninstall')
+      .mockResolvedValue({ ...value, action: 'uninstall' })
+    const list = vi
+      .spyOn(DesktopPluginManager.prototype, 'listHermesProfiles')
+      .mockResolvedValue([])
+    const bridge = createDesktopBridge({
+      invoke: ((channel, payload) =>
+        handlers[channel]!(payload)) as PreloadIpcRendererLike['invoke'],
+      on: () => {},
+      removeListener: () => {},
+    })
+    try {
+      expect(await bridge.aggregate.overview({ clientIds: ['agy-default'] })).toMatchObject({
+        ok: true,
+        value: { counts: { stored: 0 } },
+      })
+      expect(await bridge.plugins.listHermesProfiles()).toEqual({ ok: true, value: [] })
+      const input = { kind: 'hermes', profileName: 'work' } as const
+      expect(await bridge.plugins.install(input)).toMatchObject({
+        ok: true,
+        value: { kind: 'hermes', action: 'install' },
+      })
+      expect(await bridge.plugins.uninstall(input)).toMatchObject({
+        ok: true,
+        value: { kind: 'hermes', action: 'uninstall' },
+      })
+      expect(install).toHaveBeenCalledExactlyOnceWith(input)
+      expect(uninstall).toHaveBeenCalledExactlyOnceWith(input)
+      expect(
+        await bridge.plugins.uninstall({ kind: 'hermes', profileName: '../work' }),
+      ).toMatchObject({ ok: false, error: { code: 'desktop/invalid-args' } })
+      expect(uninstall).toHaveBeenCalledTimes(1)
+
+      const hermesCliPath = join(rootDir, 'bin', 'hermes.bat')
+      const badPath = join(rootDir, 'bin', 'powershell.exe')
+      pickedFiles.dir = join(rootDir, 'bin')
+      await bridge.dialog.pickDirectory()
+      expect(await bridge.app.updatePreferences({ hermesCliPath })).toMatchObject({
+        ok: false,
+        error: { code: 'memory/forbidden' },
+      })
+      pickedFiles.hermesCli = badPath
+      expect(await bridge.dialog.pickHermesCli()).toMatchObject({
+        ok: false,
+        error: { code: 'desktop/invalid-args' },
+      })
+      expect(await bridge.app.updatePreferences({ hermesCliPath: badPath })).toMatchObject({
+        ok: false,
+        error: { code: 'desktop/invalid-args' },
+      })
+      pickedFiles.hermesCli = hermesCliPath
+      expect(await bridge.dialog.pickHermesCli()).toEqual({ ok: true, value: hermesCliPath })
+      expect(await bridge.app.updatePreferences({ hermesCliPath })).toMatchObject({
+        ok: true,
+        value: { hermesCliPath },
+      })
+      expect(await bridge.app.updatePreferences({ hermesCliPath: null })).toMatchObject({
+        ok: true,
+      })
+      expect(service.getPreferences().hermesCliPath).toBeUndefined()
+    } finally {
+      install.mockRestore()
+      uninstall.mockRestore()
+      list.mockRestore()
+      await service.closeAll()
+    }
   })
 
   it('enforces dshCliPath authorization + basename allowlist and validates new plugin/updater IPC channels', async () => {

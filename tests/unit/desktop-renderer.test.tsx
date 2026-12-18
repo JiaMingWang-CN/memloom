@@ -427,6 +427,12 @@ function createFakeBridge(options?: {
       },
     },
     aggregate: {
+      overview: () =>
+        ok({
+          counts: { active: 0, pending: 0, archived: 0, stored: 0 },
+          byClient: {},
+          skippedClients: [],
+        }),
       search: (req) => {
         const q = req?.query?.toLowerCase() ?? ''
         const allowedIds = req?.clientIds ? new Set(req.clientIds) : null
@@ -505,9 +511,11 @@ function createFakeBridge(options?: {
       pickImportJson: () => ok(null),
       saveExportJson: () => ok('C:/fake/export.json'),
       pickDshCli: () => ok(null),
+      pickHermesCli: () => ok(null),
     },
     plugins: {
       listDshProfiles: () => ok([]),
+      listHermesProfiles: () => ok([]),
       install: () =>
         ok({
           kind: 'agy',

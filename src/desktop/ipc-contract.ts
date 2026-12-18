@@ -34,6 +34,7 @@ import type { DreamRun, MemoryRecord, MemorySourceRef } from '../shared/types.ts
 import {
   DesktopStoreCorruptError,
   DesktopUnsupportedError,
+  type AggregateOverviewResult,
   type AggregateSearchRequest,
   type AggregateSearchResult,
   type DesktopClientConfigResult,
@@ -48,6 +49,8 @@ import {
   DesktopDshRunningError,
   DesktopPluginOpError,
   type DshProfileSummary,
+  type HermesProfileSummary,
+  type ManagedPluginKind,
   type PluginOpResult,
 } from './plugin-manager.ts'
 import type {
@@ -322,6 +325,9 @@ export interface DesktopBridgeApi {
   }
   readonly aggregate: {
     search(request?: AggregateSearchRequest): Promise<IpcResult<AggregateSearchResult>>
+    overview(request?: {
+      readonly clientIds?: readonly string[]
+    }): Promise<IpcResult<AggregateOverviewResult>>
     listWorkspaces(request?: {
       readonly clientIds?: readonly string[]
     }): Promise<IpcResult<AggregateWorkspacesResult>>
@@ -339,17 +345,19 @@ export interface DesktopBridgeApi {
       readonly content: string
     }): Promise<IpcResult<string | null>>
     pickDshCli(): Promise<IpcResult<string | null>>
+    pickHermesCli(): Promise<IpcResult<string | null>>
   }
   readonly plugins: {
     listDshProfiles(): Promise<IpcResult<DshProfileSummary[]>>
+    listHermesProfiles(): Promise<IpcResult<HermesProfileSummary[]>>
     install(request: {
-      readonly kind: 'agy' | 'dsh'
+      readonly kind: ManagedPluginKind
       readonly profileName?: string
       readonly source?: 'bundled' | 'online'
       readonly version?: string
     }): Promise<IpcResult<PluginOpResult>>
     uninstall(request: {
-      readonly kind: 'agy' | 'dsh'
+      readonly kind: ManagedPluginKind
       readonly profileName?: string
     }): Promise<IpcResult<PluginOpResult>>
     syncPending(): Promise<IpcResult<UpdaterTaskSnapshot>>

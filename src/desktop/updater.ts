@@ -9,6 +9,7 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { compareSemver } from './bridge-shared.ts'
 import { extractZipSafely, type ResolvedBundledPlugins } from './bundled-plugins.ts'
+import { HERMES_PLUGIN_METADATA_PATH } from './hermes-plugin-layout.ts'
 
 export { compareSemver }
 import { DesktopUnsupportedError } from './multi-service.ts'
@@ -18,6 +19,7 @@ import {
   DesktopDshRunningError,
   DesktopPluginOpError,
   type DesktopPluginManager,
+  type ManagedPluginKind,
   type PluginOpResult,
 } from './plugin-manager.ts'
 import type { ClientRegistry, PendingPluginSyncState, PendingPluginSyncTarget } from './registry.ts'
@@ -62,6 +64,7 @@ export interface UpdateCheckResult {
   readonly assets: {
     readonly desktopExe?: string
     readonly agyZip?: string
+    readonly hermesZip?: string
     readonly dshTgz?: string
     readonly checksums?: string
   }
@@ -144,6 +147,7 @@ interface ParsedRelease {
   readonly assets: {
     readonly desktopExe?: { readonly name: string; readonly url: string }
     readonly agyZip?: { readonly name: string; readonly url: string }
+    readonly hermesZip?: { readonly name: string; readonly url: string }
     readonly dshTgz?: { readonly name: string; readonly url: string }
     readonly checksums?: { readonly name: string; readonly url: string }
   }
@@ -209,6 +213,24 @@ async function resolveExtractedAgySourceDir(extractDir: string): Promise<string>
 
   throw new DesktopPluginOpError(
     'Extracted AGY archive does not contain plugin.json at root or in a single top-level directory.',
+  )
+}
+
+async function resolveExtractedHermesSourceDir(extractDir: string): Promise<string> {
+  const hasMetadata = async (dir: string) =>
+    fs
+      .stat(path.join(dir, HERMES_PLUGIN_METADATA_PATH))
+      .then((stat) => stat.isFile())
+      .catch(() => false)
+  if (await hasMetadata(extractDir)) return extractDir
+  const entries = await fs.readdir(extractDir, { withFileTypes: true })
+  const wrapper = entries[0]
+  if (entries.length === 1 && wrapper?.isDirectory()) {
+    const source = path.join(extractDir, wrapper.name)
+    if (await hasMetadata(source)) return source
+  }
+  throw new DesktopPluginOpError(
+    'Extracted Hermes archive does not contain .hermes-plugin/plugin.yaml at root or in a single top-level directory.',
   )
 }
 
@@ -371,6 +393,7 @@ export class DesktopUpdater {
     const rawAssets = Array.isArray(obj.assets) ? obj.assets : []
     let desktopExe: { name: string; url: string } | undefined
     let agyZip: { name: string; url: string } | undefined
+    let hermesZip: { name: string; url: string } | undefined
     let dshTgz: { name: string; url: string } | undefined
     let checksums: { name: string; url: string } | undefined
 
@@ -394,6 +417,8 @@ export class DesktopUpdater {
         (agyZip === undefined && name.startsWith('memloom-agy-plugin-') && name.endsWith('.zip'))
       ) {
         agyZip = { name, url }
+      } else if (name === `memloom-hermes-plugin-${version}.zip`) {
+        hermesZip = { name, url }
       } else if (
         name === `memloom-${version}.tgz` ||
         (dshTgz === undefined && name.startsWith('memloom-') && name.endsWith('.tgz'))
@@ -410,6 +435,7 @@ export class DesktopUpdater {
       assets: {
         ...(desktopExe !== undefined ? { desktopExe } : {}),
         ...(agyZip !== undefined ? { agyZip } : {}),
+        ...(hermesZip !== undefined ? { hermesZip } : {}),
         ...(dshTgz !== undefined ? { dshTgz } : {}),
         ...(checksums !== undefined ? { checksums } : {}),
       },
@@ -601,6 +627,9 @@ export class DesktopUpdater {
           ? { desktopExe: release.assets.desktopExe.url }
           : {}),
         ...(release.assets.agyZip !== undefined ? { agyZip: release.assets.agyZip.url } : {}),
+        ...(release.assets.hermesZip !== undefined
+          ? { hermesZip: release.assets.hermesZip.url }
+          : {}),
         ...(release.assets.dshTgz !== undefined ? { dshTgz: release.assets.dshTgz.url } : {}),
         ...(release.assets.checksums !== undefined
           ? { checksums: release.assets.checksums.url }
@@ -776,7 +805,6 @@ export class DesktopUpdater {
         try {
           await this.cleanupUpdatesDir()
           const release = await this.fetchRelease(`${RELEASE_API_BASE}/latest`, signal)
-          const checksums = await this.fetchChecksums(release, signal)
           const targets = await this.pluginManager.collectEnabledInstalledSyncTargets()
 
           if (targets.length === 0) {
@@ -790,6 +818,11 @@ export class DesktopUpdater {
             return
           }
 
+          const checksums =
+            targets.some((target) => target.kind !== 'hermes') ||
+            release.assets.hermesZip !== undefined
+              ? await this.fetchChecksums(release, signal)
+              : new Map<string, string>()
           const results: PendingPluginSyncTarget[] = []
           let cachedAgyExtractDir: string | undefined
           let cachedDshTgzPath: string | undefined
@@ -799,6 +832,7 @@ export class DesktopUpdater {
               if (signal.aborted) {
                 throw new DOMException('Aborted', 'AbortError')
               }
+              if (target.kind === 'hermes') continue
               if (target.kind === 'agy') {
                 try {
                   if (cachedAgyExtractDir === undefined) {
@@ -911,6 +945,53 @@ export class DesktopUpdater {
             }
           }
 
+          const hermesTargets = targets.filter((target) => target.kind === 'hermes')
+          if (hermesTargets.length > 0) {
+            if (release.assets.hermesZip === undefined) {
+              results.push(
+                ...hermesTargets.map((target): PendingPluginSyncTarget => ({
+                  ...target,
+                  status: 'skipped-missing-asset',
+                  errorMessage: `Release v${release.version} does not include a Hermes plugin ZIP.`,
+                })),
+              )
+            } else {
+              try {
+                const hermesResults = await this.withHermesReleaseSource(
+                  release,
+                  checksums,
+                  signal,
+                  (sourceDir) => {
+                    this.updateSnapshot({
+                      phase: 'syncing-plugins',
+                      action: 'online-plugin-update',
+                      targetVersion: release.version,
+                      message: 'Updating Hermes plugins...',
+                    })
+                    return this.pluginManager.syncHermesTargetsFromLocal({
+                      targets: hermesTargets,
+                      sourceDir,
+                      expectedVersion: release.version,
+                      signal,
+                    })
+                  },
+                  'online-plugin-update',
+                )
+                results.push(...hermesResults)
+              } catch (error) {
+                if (isAbortError(error) || signal.aborted) throw error
+                results.push(
+                  ...hermesTargets.map((target): PendingPluginSyncTarget => ({
+                    ...target,
+                    status: 'failed',
+                    errorCode: mapUpdaterErrorCode(error),
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                  })),
+                )
+              }
+            }
+          }
+
           const hasFailures = results.some(
             (r) => r.status === 'failed' || r.status === 'blocked-dsh-running',
           )
@@ -943,11 +1024,41 @@ export class DesktopUpdater {
     )
   }
 
+  private async withHermesReleaseSource<T>(
+    release: ParsedRelease,
+    checksums: ReadonlyMap<string, string>,
+    signal: AbortSignal,
+    install: (sourceDir: string) => Promise<T>,
+    action?: 'online-plugin-update',
+  ): Promise<T> {
+    const asset = release.assets.hermesZip
+    if (asset === undefined) {
+      throw new DesktopUpdateNetworkError(
+        `Release v${release.version} does not include a Hermes plugin ZIP.`,
+      )
+    }
+    const zipPath = await this.downloadVerifiedAsset({
+      asset,
+      expectedSha256: checksums.get(asset.name),
+      signal,
+      ...(action === undefined ? {} : { action, targetVersion: release.version }),
+    })
+    const extractDir = path.join(this.updatesDir, `.extract-hermes-${randomUUID().slice(0, 8)}`)
+    try {
+      await extractZipSafely(await fs.readFile(zipPath), extractDir)
+      const source = await resolveExtractedHermesSourceDir(extractDir)
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      return await install(source)
+    } finally {
+      await fs.rm(extractDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
   /**
    * Download, verify via SHA256SUMS.txt, and install a single host plugin from GitHub Releases.
    */
   async installOnlinePlugin(req: {
-    readonly kind: 'agy' | 'dsh'
+    readonly kind: ManagedPluginKind
     readonly profileName?: string
     readonly version?: string
   }): Promise<PluginOpResult> {
@@ -956,9 +1067,34 @@ export class DesktopUpdater {
       this.activeAbortController = controller
       try {
         const targetVer = (req.version ?? this.currentVersion).trim().replace(/^v/i, '')
-        const endpoint = `${RELEASE_API_BASE}/tags/v${targetVer}`
+        const endpoint = `${RELEASE_API_BASE}/tags/${encodeURIComponent(`v${targetVer}`)}`
         const release = await this.fetchRelease(endpoint, controller.signal)
+        if (release.version !== targetVer) {
+          throw new DesktopUpdateNetworkError(
+            `Expected release v${targetVer}, received v${release.version}.`,
+          )
+        }
+        if (req.kind === 'hermes' && release.assets.hermesZip === undefined) {
+          throw new DesktopUpdateNetworkError(
+            `Release v${release.version} does not include a Hermes plugin ZIP.`,
+          )
+        }
         const checksums = await this.fetchChecksums(release, controller.signal)
+
+        if (req.kind === 'hermes') {
+          return await this.withHermesReleaseSource(
+            release,
+            checksums,
+            controller.signal,
+            (hermesSourceDir) =>
+              this.pluginManager.installFromLocal({
+                kind: 'hermes',
+                profileName: req.profileName ?? 'default',
+                hermesSourceDir,
+                expectedVersion: release.version,
+              }),
+          )
+        }
 
         if (req.kind === 'agy') {
           if (release.assets.agyZip === undefined) {

@@ -15,6 +15,7 @@ import { ClientRegistry } from '../../src/desktop/registry.ts'
 import {
   compareSemver,
   DesktopUpdateChecksumError,
+  DesktopUpdateNetworkError,
   DesktopUpdater,
   isAllowedReleaseDownloadUrl,
   parseSha256Sums,
@@ -112,6 +113,7 @@ async function setupHarness(options?: {
     HOME: homeDir,
     USERPROFILE: homeDir,
     DSH_HOME: path.join(homeDir, '.dsh'),
+    HERMES_HOME: path.join(homeDir, '.hermes'),
     PATH: '',
   }
   const registry = new ClientRegistry({ statePath, platform, env })
@@ -124,6 +126,7 @@ async function setupHarness(options?: {
   await registry.updatePreferences({ dshCliPath: cliPath })
 
   const dshExecCalls: Array<{ file: string; args: readonly string[] }> = []
+  const renameImpl = vi.fn(fs.rename)
   const bundledV2 = await createFakeBundled(root, '0.2.3')
   const pluginManager = new DesktopPluginManager({
     registry,
@@ -133,6 +136,7 @@ async function setupHarness(options?: {
     hostPlatform: 'win32',
     trustedArtifactRoots: [root, updatesDir],
     resolveBundled: async () => bundledV2,
+    renameImpl,
     execFileRunner: async (file, args) => {
       dshExecCalls.push({ file, args })
       return { stdout: 'ok', stderr: '' }
@@ -149,6 +153,7 @@ async function setupHarness(options?: {
     registry,
     pluginManager,
     bundledV2,
+    renameImpl,
     dshExecCalls,
     setDshRunning: (val: boolean) => {
       dshRunning = val
@@ -156,7 +161,7 @@ async function setupHarness(options?: {
   }
 }
 
-function makeReleasePayload(version: string, includeChecksums = true) {
+function makeReleasePayload(version: string, includeChecksums = true, includeHermes = false) {
   const base = `https://github.com/JiaMingWang-CN/memloom/releases/download/v${version}`
   const assets = [
     {
@@ -178,6 +183,10 @@ function makeReleasePayload(version: string, includeChecksums = true) {
       browser_download_url: `${base}/SHA256SUMS.txt`,
     })
   }
+  if (includeHermes) {
+    const name = `memloom-hermes-plugin-${version}.zip`
+    assets.push({ name, browser_download_url: `${base}/${name}` })
+  }
   return {
     tag_name: `v${version}`,
     html_url: `https://github.com/JiaMingWang-CN/memloom/releases/tag/v${version}`,
@@ -187,7 +196,222 @@ function makeReleasePayload(version: string, includeChecksums = true) {
   }
 }
 
+function makeHermesZip(version: string, directory = '', omit?: string): Buffer {
+  return createDeterministicZip(
+    Object.entries(fakeHermesDesktopPluginFiles(version))
+      .filter(([file]) => file !== omit)
+      .map(([file, content]) => ({ relativePath: directory + file, data: Buffer.from(content) })),
+  )
+}
+
+function releaseFetch(
+  version: string,
+  archives: Record<string, Buffer>,
+  includeHermes = true,
+  sums = Object.entries(archives)
+    .map(([name, bytes]) => `${sha256Hex(bytes)}  ${name}`)
+    .join('\n'),
+): typeof fetch {
+  return async (input) => {
+    const url = String(input)
+    if (url.includes('/releases/latest') || url.includes('/releases/tags/')) {
+      return Response.json(makeReleasePayload(version, true, includeHermes))
+    }
+    if (url.endsWith('SHA256SUMS.txt')) return new Response(sums)
+    const name = url.split('/').at(-1)
+    const asset = name === undefined ? undefined : archives[name]
+    return asset === undefined
+      ? new Response('Missing asset', { status: 404 })
+      : new Response(new Uint8Array(asset))
+  }
+}
+
 describe('DesktopUpdater', () => {
+  it('updates the shared Hermes plugin once after restart and preserves a newly disabled Profile', async () => {
+    const h = await setupHarness()
+    const defaultHome = h.env.HERMES_HOME!
+    const workHome = path.join(defaultHome, 'profiles', 'work')
+    const pausedHome = path.join(defaultHome, 'profiles', 'paused')
+    for (const home of [workHome, pausedHome]) await fs.mkdir(home, { recursive: true })
+    for (const profileName of ['default', 'work', 'paused']) {
+      await h.pluginManager.installBundled({ kind: 'hermes', profileName })
+    }
+    const targets = await h.pluginManager.collectEnabledInstalledSyncTargets()
+    expect(targets.filter((target) => target.kind === 'hermes')).toHaveLength(3)
+    const next = await createFakeBundled(h.root, '0.2.4')
+    await h.registry.setPendingPluginSync({
+      targetVersion: next.manifest.version,
+      requestedAt: '2026-12-18T00:00:00Z',
+      targets,
+    })
+    const pausedConfig = path.join(pausedHome, 'config.yaml')
+    const pausedYaml = await fs.readFile(pausedConfig, 'utf8')
+    await fs.mkdir(path.join(pausedHome, 'memloom'), { recursive: true })
+    await fs.writeFile(path.join(pausedHome, 'memloom', 'config.json'), '{"enabled":false}')
+    const updater = new DesktopUpdater({
+      currentVersion: next.manifest.version,
+      runtimeMode: 'electron',
+      updatesDir: h.updatesDir,
+      registry: h.registry,
+      pluginManager: h.pluginManager,
+      resolveBundled: async () => next,
+    })
+    h.renameImpl.mockClear()
+    const done = await updater.reconcilePendingSyncOnStartup()
+    expect(done.phase).toBe('completed')
+    expect(done.pendingSync).toBeNull()
+    expect(done.lastSyncResults).toEqual([
+      expect.objectContaining({ kind: 'hermes', profileName: 'default', status: 'succeeded' }),
+      expect.objectContaining({
+        kind: 'hermes',
+        profileName: 'paused',
+        status: 'skipped-disabled',
+      }),
+      expect.objectContaining({ kind: 'hermes', profileName: 'work', status: 'succeeded' }),
+    ])
+    const targetDir = path.join(defaultHome, 'plugins', 'memloom')
+    expect(h.renameImpl.mock.calls.filter(([, to]) => to === targetDir)).toHaveLength(1)
+    expect(await fs.readFile(pausedConfig, 'utf8')).toBe(pausedYaml)
+    expect(
+      await fs.readFile(path.join(targetDir, '.hermes-plugin', 'plugin.yaml'), 'utf8'),
+    ).toContain('0.2.4')
+  })
+
+  it.each(['', 'memloom-release/'])(
+    'installs a verified Hermes ZIP with prefix %j',
+    async (prefix) => {
+      const h = await setupHarness()
+      const version = '0.2.4'
+      const name = `memloom-hermes-plugin-${version}.zip`
+      const fetchImpl = vi.fn(releaseFetch(version, { [name]: makeHermesZip(version, prefix) }))
+      const updater = new DesktopUpdater({
+        currentVersion: '0.2.3',
+        runtimeMode: 'local-bridge',
+        updatesDir: h.updatesDir,
+        registry: h.registry,
+        pluginManager: h.pluginManager,
+        resolveBundled: async () => null,
+        fetchImpl,
+      })
+      const checked = await updater.checkForUpdates()
+      expect(checked.assets.hermesZip).toContain(name)
+      expect(checked.latestVersion).toBe(version)
+      const result = await updater.installOnlinePlugin({ kind: 'hermes', version: 'v0.2.4' })
+      expect(result).toMatchObject({ kind: 'hermes', profileName: 'default', version })
+      await fs.access(path.join(result.installPath!, 'dist/hermes-plugin/bin/hermes-hook.mjs'))
+      expect(fetchImpl.mock.calls.map(([url]) => String(url))).toContain(
+        `https://api.github.com/repos/JiaMingWang-CN/memloom/releases/tags/v${version}`,
+      )
+    },
+  )
+
+  it('refuses a missing, corrupted, incomplete or wrong-version Hermes ZIP', async () => {
+    const h = await setupHarness()
+    const version = '0.2.3'
+    const name = `memloom-hermes-plugin-${version}.zip`
+    const full = makeHermesZip(version)
+    const setup = (fetchImpl: typeof fetch) =>
+      new DesktopUpdater({
+        currentVersion: version,
+        runtimeMode: 'local-bridge',
+        updatesDir: h.updatesDir,
+        registry: h.registry,
+        pluginManager: h.pluginManager,
+        resolveBundled: async () => null,
+        fetchImpl,
+      })
+    const request = { kind: 'hermes' as const }
+    await expect(
+      setup(releaseFetch(version, {}, false)).installOnlinePlugin(request),
+    ).rejects.toBeInstanceOf(DesktopUpdateNetworkError)
+    await expect(
+      setup(
+        releaseFetch(version, { [name]: full }, true, `${'0'.repeat(64)}  ${name}\n`),
+      ).installOnlinePlugin(request),
+    ).rejects.toBeInstanceOf(DesktopUpdateChecksumError)
+    const incomplete = makeHermesZip(version, '', '.hermes-plugin/__init__.py')
+    await expect(
+      setup(releaseFetch(version, { [name]: incomplete })).installOnlinePlugin(request),
+    ).rejects.toThrow(/missing Hermes plugin file.*__init__\.py/i)
+    await expect(
+      setup(releaseFetch(version, { [name]: makeHermesZip('9.9.9') })).installOnlinePlugin(request),
+    ).rejects.toThrow(/plugin\.yaml version mismatch/i)
+    await expect(setup(releaseFetch('9.9.9', {})).installOnlinePlugin(request)).rejects.toThrow(
+      /Expected release v0\.2\.3, received v9\.9\.9/,
+    )
+    await expect(fs.access(path.join(h.env.HERMES_HOME!, 'config.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+  })
+
+  it.each([true, false])(
+    'updates enabled Profiles with Hermes release asset present: %s',
+    async (includeHermes) => {
+      const h = await setupHarness({ runtimeMode: 'local-bridge' })
+      const version = '0.2.4'
+      const hermesRoot = h.env.HERMES_HOME!
+      const work = path.join(hermesRoot, 'profiles', 'work')
+      await fs.mkdir(work, { recursive: true })
+      await h.pluginManager.installBundled({ kind: 'hermes' })
+      await h.pluginManager.installBundled({ kind: 'hermes', profileName: 'work' })
+      await h.pluginManager.installBundled({ kind: 'agy' })
+      const agyZip = createDeterministicZip([
+        {
+          relativePath: 'plugin.json',
+          data: Buffer.from(JSON.stringify({ name: 'memloom', version })),
+        },
+      ])
+      const name = `memloom-hermes-plugin-${version}.zip`
+      const fetchImpl = vi.fn(
+        releaseFetch(
+          version,
+          {
+            [`memloom-agy-plugin-${version}.zip`]: agyZip,
+            ...(includeHermes ? { [name]: makeHermesZip(version) } : {}),
+          },
+          includeHermes,
+        ),
+      )
+      const updater = new DesktopUpdater({
+        currentVersion: '0.2.3',
+        runtimeMode: 'local-bridge',
+        updatesDir: h.updatesDir,
+        registry: h.registry,
+        pluginManager: h.pluginManager,
+        resolveBundled: async () => null,
+        fetchImpl,
+      })
+      h.renameImpl.mockClear()
+      await updater.updateInstalledPluginsOnline()
+      const done = await waitForTerminal(updater)
+      expect(done.phase).toBe('completed')
+      expect(done.lastSyncResults).toEqual([
+        expect.objectContaining({ kind: 'agy', status: 'succeeded' }),
+        ...['default', 'work'].map((profileName) =>
+          expect.objectContaining({
+            kind: 'hermes',
+            profileName,
+            status: includeHermes ? 'succeeded' : 'skipped-missing-asset',
+          }),
+        ),
+      ])
+      const installPath = path.join(hermesRoot, 'plugins', 'memloom')
+      expect(h.renameImpl.mock.calls.filter(([, to]) => to === installPath)).toHaveLength(
+        includeHermes ? 1 : 0,
+      )
+      expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith(name))).toHaveLength(
+        includeHermes ? 1 : 0,
+      )
+      const versionText = await fs.readFile(
+        path.join(installPath, '.hermes-plugin', 'plugin.yaml'),
+        'utf8',
+      )
+      expect(versionText).toContain(includeHermes ? version : '0.2.3')
+      const yaml = await fs.readFile(path.join(work, 'config.yaml'), 'utf8')
+      expect(yaml).toContain(JSON.stringify(work))
+    },
+  )
+
   it('compares SemVer versions accurately and enforces HTTPS GitHub download URL allowlist', () => {
     expect(compareSemver('0.10.0', '0.2.3')).toBeGreaterThan(0)
     expect(compareSemver('0.2.3', '0.2.2')).toBeGreaterThan(0)

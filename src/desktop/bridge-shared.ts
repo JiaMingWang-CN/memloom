@@ -85,6 +85,7 @@ export const IPC_CHANNELS = {
 
   aggregateSearch: 'aggregate:search',
   aggregateListWorkspaces: 'aggregate:listWorkspaces',
+  aggregateOverview: 'aggregate:overview',
 
   migrationPreview: 'migration:preview',
   migrationExecute: 'migration:execute',
@@ -94,8 +95,10 @@ export const IPC_CHANNELS = {
   dialogPickImportJson: 'dialog:pickImportJson',
   dialogSaveExportJson: 'dialog:saveExportJson',
   dialogPickDshCli: 'dialog:pickDshCli',
+  dialogPickHermesCli: 'dialog:pickHermesCli',
 
   pluginsListDshProfiles: 'plugins:listDshProfiles',
+  pluginsListHermesProfiles: 'plugins:listHermesProfiles',
   pluginsInstall: 'plugins:install',
   pluginsUninstall: 'plugins:uninstall',
   pluginsSyncPending: 'plugins:syncPending',
@@ -171,6 +174,7 @@ export function createDesktopBridge(ipc: PreloadIpcRendererLike): DesktopBridgeA
       updateConfig: (request) => invoke(IPC_CHANNELS.memoryUpdateConfig, request),
     },
     aggregate: {
+      overview: (request) => invoke(IPC_CHANNELS.aggregateOverview, request),
       search: (request) => invoke(IPC_CHANNELS.aggregateSearch, request),
       listWorkspaces: (request) => invoke(IPC_CHANNELS.aggregateListWorkspaces, request),
     },
@@ -184,9 +188,11 @@ export function createDesktopBridge(ipc: PreloadIpcRendererLike): DesktopBridgeA
       pickImportJson: () => invoke(IPC_CHANNELS.dialogPickImportJson),
       saveExportJson: (request) => invoke(IPC_CHANNELS.dialogSaveExportJson, request),
       pickDshCli: () => invoke(IPC_CHANNELS.dialogPickDshCli),
+      pickHermesCli: () => invoke(IPC_CHANNELS.dialogPickHermesCli),
     },
     plugins: {
       listDshProfiles: () => invoke(IPC_CHANNELS.pluginsListDshProfiles),
+      listHermesProfiles: () => invoke(IPC_CHANNELS.pluginsListHermesProfiles),
       install: (request) => invoke(IPC_CHANNELS.pluginsInstall, request),
       uninstall: (request) => invoke(IPC_CHANNELS.pluginsUninstall, request),
       syncPending: () => invoke(IPC_CHANNELS.pluginsSyncPending),

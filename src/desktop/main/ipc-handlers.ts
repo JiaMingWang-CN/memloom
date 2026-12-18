@@ -7,6 +7,7 @@ import path from 'node:path'
 import { z } from 'zod'
 import type { MemoryConfig } from '../../core/config.ts'
 import type { ExportScope, MemoryExport, WorkspaceMapping } from '../../core/exchange.ts'
+import { OperationError } from '../../core/operations.ts'
 import {
   episodeRecordSchema,
   memoryRecordSchema,
@@ -26,7 +27,12 @@ import {
   type MigrationSourceSelection,
   type MultiClientService,
 } from '../multi-service.ts'
-import { isAllowedDshCliBasename, type DesktopPluginManager } from '../plugin-manager.ts'
+import {
+  isAllowedDshCliBasename,
+  isAllowedHermesCliBasename,
+  validateSafeHermesProfileName,
+  type DesktopPluginManager,
+} from '../plugin-manager.ts'
 import type { DesktopPreferences } from '../registry.ts'
 import type { DesktopUpdater } from '../updater.ts'
 
@@ -36,6 +42,7 @@ export interface DialogAdapter {
   pickImportJson(): Promise<{ path: string; content: string } | null>
   saveExportJson(defaultFileName: string, content: string): Promise<string | null>
   pickDshCli(): Promise<string | null>
+  pickHermesCli(): Promise<string | null>
 }
 
 export interface DesktopIpcDeps {
@@ -70,6 +77,21 @@ function normalizePathKey(targetPath: string): string {
 export class AuthorizedPathBook {
   private readonly authorizedFiles = new Set<string>()
   private readonly authorizedDirectories = new Set<string>()
+  private readonly authorizedHermesCliFiles = new Set<string>()
+
+  authorizeHermesCli(filePath: string): string {
+    const resolved = path.resolve(filePath)
+    this.authorizedHermesCliFiles.add(normalizePathKey(resolved))
+    return resolved
+  }
+
+  isHermesCliAuthorized(filePath: string): boolean {
+    return (
+      !hasUnsafePathSegments(filePath) &&
+      path.isAbsolute(filePath) &&
+      this.authorizedHermesCliFiles.has(normalizePathKey(filePath))
+    )
+  }
 
   /** Record a file path selected through an OS dialog. */
   authorizeFile(filePath: string): string {
@@ -111,6 +133,7 @@ export class AuthorizedPathBook {
   clear(): void {
     this.authorizedFiles.clear()
     this.authorizedDirectories.clear()
+    this.authorizedHermesCliFiles.clear()
   }
 }
 
@@ -428,24 +451,35 @@ const updatePreferencesSchema = z
     locale: z.enum(['zh', 'en']).optional(),
     windowBounds: windowBoundsSchema.optional(),
     dshCliPath: z.union([z.string(), z.null()]).optional(),
+    hermesCliPath: z.union([z.string(), z.null()]).optional(),
   })
   .strict()
 
 const pluginsInstallSchema = z
   .object({
-    kind: z.enum(['agy', 'dsh']),
+    kind: z.enum(['agy', 'dsh', 'hermes']),
     profileName: nonEmptyText.optional(),
     source: z.enum(['bundled', 'online']).optional(),
     version: nonEmptyText.optional(),
   })
   .strict()
+  .refine(
+    ({ kind, profileName }) =>
+      kind !== 'hermes' || profileName === undefined || validateSafeHermesProfileName(profileName),
+    { path: ['profileName'], message: 'Invalid Hermes profile name.' },
+  )
 
 const pluginsUninstallSchema = z
   .object({
-    kind: z.enum(['agy', 'dsh']),
+    kind: z.enum(['agy', 'dsh', 'hermes']),
     profileName: nonEmptyText.optional(),
   })
   .strict()
+  .refine(
+    ({ kind, profileName }) =>
+      kind !== 'hermes' || profileName === undefined || validateSafeHermesProfileName(profileName),
+    { path: ['profileName'], message: 'Invalid Hermes profile name.' },
+  )
 
 const openExternalSchema = z
   .object({
@@ -504,6 +538,16 @@ function makeValidatedHandler<S extends z.ZodTypeAny, R>(
 
 function ok<T>(value: T): IpcResult<T> {
   return { ok: true, value }
+}
+
+function invalidHermesCliPath(): IpcResult<never> {
+  return {
+    ok: false,
+    error: {
+      code: 'desktop/invalid-args',
+      message: 'hermesCliPath must point to `hermes`, `hermes.exe`, `hermes.cmd`, or `hermes.bat`.',
+    },
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -648,6 +692,11 @@ export function createDesktopIpcHandlers(
           ),
         ),
     ),
+    [IPC_CHANNELS.aggregateOverview]: makeValidatedHandler(
+      aggregateWorkspacesSchema,
+      async (input) =>
+        ok(await service.aggregateOverview(input === undefined ? {} : stripUndefinedProps(input))),
+    ),
 
     [IPC_CHANNELS.migrationPreview]: makeValidatedHandler(migrationPreviewSchema, async (input) =>
       ok(
@@ -698,12 +747,30 @@ export function createDesktopIpcHandlers(
       if (picked === null) return ok(null)
       return ok(pathBook.authorizeFile(picked))
     }),
+    [IPC_CHANNELS.dialogPickHermesCli]: makeValidatedHandler(noArgsSchema, async () => {
+      const picked = await dialog.pickHermesCli()
+      if (picked === null) return ok(null)
+      if (
+        !path.isAbsolute(picked) ||
+        hasUnsafePathSegments(picked) ||
+        !isAllowedHermesCliBasename(picked)
+      ) {
+        return invalidHermesCliPath()
+      }
+      return ok(pathBook.authorizeHermesCli(picked))
+    }),
 
     [IPC_CHANNELS.pluginsListDshProfiles]: makeValidatedHandler(noArgsSchema, async () => {
       if (deps.pluginManager === undefined) {
         throw new DesktopUnsupportedError('Plugin manager is not available in this runtime.')
       }
       return ok(await deps.pluginManager.listDshProfiles())
+    }),
+    [IPC_CHANNELS.pluginsListHermesProfiles]: makeValidatedHandler(noArgsSchema, async () => {
+      if (deps.pluginManager === undefined) {
+        throw new DesktopUnsupportedError('Plugin manager is not available in this runtime.')
+      }
+      return ok(await deps.pluginManager.listHermesProfiles())
     }),
     [IPC_CHANNELS.pluginsInstall]: makeValidatedHandler(pluginsInstallSchema, async (input) => {
       const source = input.source ?? 'bundled'
@@ -796,6 +863,16 @@ export function createDesktopIpcHandlers(
     [IPC_CHANNELS.appUpdatePreferences]: makeValidatedHandler(
       updatePreferencesSchema,
       async (patch) => {
+        const hermesCliPath = patch.hermesCliPath?.trim()
+        if (hermesCliPath) {
+          if (!isAllowedHermesCliBasename(hermesCliPath)) return invalidHermesCliPath()
+          if (!pathBook.isHermesCliAuthorized(hermesCliPath)) {
+            throw new OperationError(
+              'MEMORY_FORBIDDEN',
+              'hermesCliPath must be selected via the Hermes CLI file dialog.',
+            )
+          }
+        }
         if (typeof patch.dshCliPath === 'string' && patch.dshCliPath.trim().length > 0) {
           const trimmed = patch.dshCliPath.trim()
           if (!isAllowedDshCliBasename(trimmed)) {

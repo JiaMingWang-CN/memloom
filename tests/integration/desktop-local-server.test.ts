@@ -1,12 +1,14 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { IPC_CHANNELS } from '../../src/desktop/ipc-contract.ts'
 import { buildEdgeLaunchArgs } from '../../src/desktop/local-launcher.ts'
 import { startLocalDesktopServer } from '../../src/desktop/local-server.ts'
 import type { DialogAdapter } from '../../src/desktop/main/ipc-handlers.ts'
 import { MultiClientService } from '../../src/desktop/multi-service.ts'
 import type { PlatformAdapter } from '../../src/desktop/platform/types.ts'
+import { DesktopPluginManager } from '../../src/desktop/plugin-manager.ts'
 import { ClientRegistry } from '../../src/desktop/registry.ts'
 import { WriteGuard } from '../../src/desktop/write-guard.ts'
 
@@ -33,6 +35,8 @@ function createStubEnv(): {
   service: MultiClientService
   dialog: DialogAdapter
   pickedPath: string
+  hermesCliPath: string
+  pluginManager: DesktopPluginManager
 } {
   const root = makeTempDir('memloom-local-srv-')
   const rendererDir = join(root, 'renderer')
@@ -51,6 +55,7 @@ function createStubEnv(): {
   const agyPath = join(root, 'agy', 'memory.json')
   const dshPath = join(root, 'dsh', 'storages', 'memory.json')
   const pickedPath = join(root, 'custom', 'memory.json')
+  const hermesCliPath = join(root, 'bin', 'hermes.exe')
 
   const platform: PlatformAdapter = {
     platform: 'win32',
@@ -76,12 +81,97 @@ function createStubEnv(): {
     pickImportJson: async () => null,
     saveExportJson: async () => null,
     pickDshCli: async () => null,
+    pickHermesCli: async () => hermesCliPath,
   }
 
-  return { rendererDir, assetsDir, service, dialog, pickedPath }
+  const pluginManager = new DesktopPluginManager({
+    registry,
+    platform,
+    homeDir: root,
+    env: {},
+    trustedArtifactRoots: [],
+  })
+  return { rendererDir, assetsDir, service, dialog, pickedPath, hermesCliPath, pluginManager }
 }
 
 describe('local desktop server (signed runtime bridge)', () => {
+  it('routes Hermes requests through the authenticated bridge and applies the CLI path gate', async () => {
+    const env = createStubEnv()
+    await env.service.initialize()
+    const value = {
+      kind: 'hermes',
+      profileName: 'work',
+      restartRequired: true,
+      warnings: [],
+      pluginStatus: { state: 'not-installed', installed: false, enabled: null },
+    } as const
+    const list = vi.spyOn(env.pluginManager, 'listHermesProfiles').mockResolvedValue([])
+    const install = vi
+      .spyOn(env.pluginManager, 'installBundled')
+      .mockResolvedValue({ ...value, action: 'install' })
+    const uninstall = vi
+      .spyOn(env.pluginManager, 'uninstall')
+      .mockResolvedValue({ ...value, action: 'uninstall' })
+    const server = await startLocalDesktopServer({
+      ...env,
+      appInfo: {
+        version: '0.2.2',
+        platform: 'win32',
+        runtimeMode: 'local-bridge',
+        bundledPluginsAvailable: true,
+      },
+    })
+    const invoke = async (channel: string, payload?: unknown) => {
+      const response = await fetch(`${server.url}api/invoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Memloom-Token': server.token },
+        body: JSON.stringify({ channel, payload }),
+      })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    try {
+      expect(await invoke(IPC_CHANNELS.aggregateOverview)).toMatchObject({
+        ok: true,
+        value: { counts: { stored: 0 } },
+      })
+      expect(await invoke(IPC_CHANNELS.pluginsListHermesProfiles)).toEqual({ ok: true, value: [] })
+      const input = { kind: 'hermes', profileName: 'work' }
+      expect(await invoke(IPC_CHANNELS.pluginsInstall, input)).toMatchObject({
+        ok: true,
+        value: { action: 'install' },
+      })
+      expect(await invoke(IPC_CHANNELS.pluginsUninstall, input)).toMatchObject({
+        ok: true,
+        value: { action: 'uninstall' },
+      })
+      expect(install).toHaveBeenCalledExactlyOnceWith(input)
+      expect(uninstall).toHaveBeenCalledExactlyOnceWith(input)
+      expect(
+        await invoke(IPC_CHANNELS.appUpdatePreferences, { hermesCliPath: env.pickedPath }),
+      ).toMatchObject({ ok: false, error: { code: 'desktop/invalid-args' } })
+      const patch = { hermesCliPath: env.hermesCliPath }
+      expect(await invoke(IPC_CHANNELS.appUpdatePreferences, patch)).toMatchObject({
+        ok: false,
+        error: { code: 'memory/forbidden' },
+      })
+      expect(await invoke(IPC_CHANNELS.dialogPickHermesCli)).toEqual({
+        ok: true,
+        value: env.hermesCliPath,
+      })
+      expect(await invoke(IPC_CHANNELS.appUpdatePreferences, patch)).toMatchObject({
+        ok: true,
+        value: patch,
+      })
+    } finally {
+      list.mockRestore()
+      install.mockRestore()
+      uninstall.mockRestore()
+      await server.close()
+      await env.service.closeAll()
+    }
+  })
+
   it('injects session token and local-bridge.js in GET / and enforces token + same-origin on /api/invoke', async () => {
     const env = createStubEnv()
     await env.service.initialize()

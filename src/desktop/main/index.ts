@@ -206,6 +206,22 @@ export function createElectronDialogAdapter(
       const first = res.filePaths[0]
       return res.canceled || first === undefined ? null : path.resolve(first)
     },
+
+    async pickHermesCli() {
+      const res = await showOpen({
+        title: 'Select Hermes CLI executable',
+        properties: ['openFile'],
+        filters:
+          process.platform === 'win32'
+            ? [
+                { name: 'Hermes CLI', extensions: ['exe', 'cmd', 'bat'] },
+                { name: 'All Files', extensions: ['*'] },
+              ]
+            : [{ name: 'All Files', extensions: ['*'] }],
+      })
+      const first = res.filePaths[0]
+      return res.canceled || first === undefined ? null : path.resolve(first)
+    },
   }
 }
 

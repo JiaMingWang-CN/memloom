@@ -159,6 +159,18 @@ export function createWindowsPowerShellDialogAdapter(): DialogAdapter {
       ].join('; ')
       return runPowerShellDialog(script)
     },
+
+    async pickHermesCli() {
+      const script = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$d = New-Object System.Windows.Forms.OpenFileDialog',
+        "$d.Title = 'Select Hermes CLI executable'",
+        "$d.Filter = 'Hermes CLI (hermes;hermes.exe;hermes.cmd;hermes.bat)|hermes;hermes.exe;hermes.cmd;hermes.bat|All files (*.*)|*.*'",
+        '$d.CheckFileExists = $true',
+        'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }',
+      ].join('; ')
+      return runPowerShellDialog(script)
+    },
   }
 }
 

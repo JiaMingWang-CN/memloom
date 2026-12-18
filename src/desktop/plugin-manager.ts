@@ -1,5 +1,5 @@
 /**
- * Cross-host plugin lifecycle manager (AGY + DSH) for Memloom Desktop.
+ * Cross-host plugin lifecycle manager for Memloom Desktop.
  *
  * Enforces a single process-wide exclusive lock across plugin mutations and
  * updater tasks, protects AGY symlinks & multi-plugin host JSON configs,
@@ -13,21 +13,37 @@ import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { writeFileAtomic } from '../agy/storage.ts'
+import { readFileWithRetry, writeFileAtomic } from '../agy/storage.ts'
+import { resolveHermesDataPaths, type HermesDataPaths } from '../hermes/paths.ts'
 import {
   isSafeRelativePath,
   verifyBundledAgyFiles,
+  verifyBundledHermesFiles,
+  verifyHermesPluginDirectory,
   type ResolvedBundledPlugins,
 } from './bundled-plugins.ts'
+import {
+  prepareRemoveHermesConfigBlocks,
+  prepareUpsertHermesMcpBlock,
+  probeHermesConfigYaml,
+  writeHermesConfigYamlAtomic,
+} from './hermes-config-yaml.ts'
 import type { HostPluginStatus, PlatformAdapter } from './platform/types.ts'
-import { probeAgyPluginStatus, probeDshPluginStatus } from './platform/win32.ts'
+import {
+  isNamedHermesProfile,
+  probeAgyPluginStatus,
+  probeDshPluginStatus,
+  probeHermesPluginStatus,
+} from './platform/win32.ts'
 import type { ClientRegistry, PendingPluginSyncTarget } from './registry.ts'
 
 const KNOWN_PLUGIN_NAMES = new Set(['memloom', 'dsh-memory'])
 const ALLOWED_DSH_CLI_BASENAMES = new Set(['dsh', 'dsh.exe', 'dsh.cmd'])
+const ALLOWED_HERMES_CLI_BASENAMES = new Set(['hermes', 'hermes.exe', 'hermes.cmd', 'hermes.bat'])
 const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9._-]+$/
 const CMD_METACHAR_RE = /[&|<>^%"\r\n]/
 const DSH_CLI_TIMEOUT_MS = 120_000
+const HERMES_CLI_TIMEOUT_MS = 30_000
 
 export class DesktopBusyError extends Error {
   constructor(message: string) {
@@ -70,8 +86,15 @@ export interface DshProfileSummary {
   readonly pluginStatus: HostPluginStatus
 }
 
+export interface HermesProfileSummary extends DshProfileSummary {
+  readonly hermesHome: string
+  readonly mcpConfigured: boolean
+}
+
+export type ManagedPluginKind = PendingPluginSyncTarget['kind']
+
 export interface PluginOpResult {
-  readonly kind: 'agy' | 'dsh'
+  readonly kind: ManagedPluginKind
   readonly action: 'install' | 'uninstall'
   readonly profileName?: string
   readonly version?: string
@@ -85,6 +108,7 @@ export interface DshExecRunnerOptions {
   readonly windowsVerbatimArguments?: boolean
   readonly windowsHide?: boolean
   readonly timeout?: number
+  readonly env?: NodeJS.ProcessEnv
 }
 
 export interface DesktopPluginManagerOptions {
@@ -116,6 +140,14 @@ export function validateSafeDshProfileName(name: string): boolean {
   return name.length > 0 && name !== '.' && name !== '..' && SAFE_PROFILE_NAME_RE.test(name)
 }
 
+export function isAllowedHermesCliBasename(filePath: string): boolean {
+  return ALLOWED_HERMES_CLI_BASENAMES.has(path.basename(filePath.trim()).toLowerCase())
+}
+
+export function validateSafeHermesProfileName(name: string): boolean {
+  return name === 'default' || isNamedHermesProfile(name)
+}
+
 function defaultExecFileRunner(
   file: string,
   args: readonly string[],
@@ -132,6 +164,7 @@ function defaultExecFileRunner(
           ? { windowsVerbatimArguments: options.windowsVerbatimArguments }
           : {}),
         timeout: options.timeout ?? DSH_CLI_TIMEOUT_MS,
+        ...(options.env === undefined ? {} : { env: options.env }),
         maxBuffer: 4 * 1024 * 1024,
       },
       (error, stdout, stderr) => {
@@ -331,6 +364,24 @@ export class DesktopPluginManager {
     return summaries
   }
 
+  async listHermesProfiles(): Promise<HermesProfileSummary[]> {
+    const profiles = await this.platform.resolveDefaultHermesStores(this.env)
+    return Promise.all(
+      profiles.flatMap((profile) => {
+        const { profileName, hermesHome, pluginStatus } = profile
+        if (profileName === undefined || hermesHome === undefined || pluginStatus === undefined) {
+          return []
+        }
+        return probeHermesConfigYaml(path.join(hermesHome, 'config.yaml')).then((probe) => ({
+          name: profileName,
+          hermesHome,
+          pluginStatus,
+          mcpConfigured: probe.mcpConfigured,
+        }))
+      }),
+    )
+  }
+
   /** Collect all currently installed & enabled host targets for post-restart plugin sync. */
   async collectEnabledInstalledSyncTargets(): Promise<PendingPluginSyncTarget[]> {
     const targets: PendingPluginSyncTarget[] = []
@@ -344,17 +395,22 @@ export class DesktopPluginManager {
       })
     }
 
-    const dshProfiles = await this.listDshProfiles()
-    for (const profile of dshProfiles) {
-      if (profile.pluginStatus.installed && profile.pluginStatus.state === 'enabled') {
-        targets.push({
-          kind: 'dsh',
-          profileName: profile.name,
-          ...(profile.pluginStatus.version !== undefined
-            ? { previousVersion: profile.pluginStatus.version }
-            : {}),
-          status: 'pending',
-        })
+    const profilesByKind = {
+      dsh: await this.listDshProfiles(),
+      hermes: await this.listHermesProfiles(),
+    } as const
+    for (const kind of ['dsh', 'hermes'] as const) {
+      for (const profile of profilesByKind[kind]) {
+        if (profile.pluginStatus.installed && profile.pluginStatus.state === 'enabled') {
+          targets.push({
+            kind,
+            profileName: profile.name,
+            ...(profile.pluginStatus.version !== undefined
+              ? { previousVersion: profile.pluginStatus.version }
+              : {}),
+            status: 'pending',
+          })
+        }
       }
     }
 
@@ -363,7 +419,7 @@ export class DesktopPluginManager {
 
   /** Install or upgrade a host plugin from the bundled plugins payload. */
   async installBundled(req: {
-    readonly kind: 'agy' | 'dsh'
+    readonly kind: ManagedPluginKind
     readonly profileName?: string
   }): Promise<PluginOpResult> {
     return this.runExclusive(`install-bundled:${req.kind}`, async () => {
@@ -379,6 +435,10 @@ export class DesktopPluginManager {
           fileList: files,
         })
       }
+      if (req.kind === 'hermes') {
+        await verifyBundledHermesFiles(bundled)
+        return this.installHermesInternal(req.profileName ?? 'default', bundled.hermesDir)
+      }
 
       return this.installDshInternal({
         profileName: req.profileName ?? 'desktop',
@@ -390,11 +450,13 @@ export class DesktopPluginManager {
 
   /** Install or upgrade a host plugin from a validated local directory or tarball. */
   async installFromLocal(req: {
-    readonly kind: 'agy' | 'dsh'
+    readonly kind: ManagedPluginKind
     readonly profileName?: string
     readonly agySourceDir?: string
     readonly agyFileList?: readonly string[]
     readonly dshTgzPath?: string
+    readonly hermesSourceDir?: string
+    readonly expectedVersion?: string
     readonly preserveDisabledState?: boolean
   }): Promise<PluginOpResult> {
     return this.runExclusive(`install-local:${req.kind}`, async () => {
@@ -410,6 +472,13 @@ export class DesktopPluginManager {
             : {}),
         })
       }
+      if (req.kind === 'hermes') {
+        if (req.hermesSourceDir === undefined || req.expectedVersion === undefined) {
+          throw new DesktopPluginOpError('Missing Hermes source directory or expected version.')
+        }
+        const source = await this.verifyLocalHermesSource(req.hermesSourceDir, req.expectedVersion)
+        return this.installHermesInternal(req.profileName ?? 'default', source)
+      }
 
       if (req.dshTgzPath === undefined || req.dshTgzPath.trim().length === 0) {
         throw new DesktopPluginOpError('Missing dshTgzPath for DSH installation.')
@@ -423,13 +492,14 @@ export class DesktopPluginManager {
 
   /** Uninstall the Memloom / legacy `dsh-memory` plugin from AGY or a DSH profile. */
   async uninstall(req: {
-    readonly kind: 'agy' | 'dsh'
+    readonly kind: ManagedPluginKind
     readonly profileName?: string
   }): Promise<PluginOpResult> {
     return this.runExclusive(`uninstall:${req.kind}`, async () => {
       if (req.kind === 'agy') {
         return this.uninstallAgyInternal()
       }
+      if (req.kind === 'hermes') return this.uninstallHermesInternal(req.profileName ?? 'default')
       return this.uninstallDshInternal(req.profileName ?? 'desktop')
     })
   }
@@ -444,9 +514,14 @@ export class DesktopPluginManager {
   ): Promise<PendingPluginSyncTarget[]> {
     const results: PendingPluginSyncTarget[] = []
     let verifiedAgyFiles: readonly string[] | undefined
+    let hermesResults: PendingPluginSyncTarget[] | undefined
 
     for (const target of targets) {
-      if (target.status === 'succeeded' || target.status === 'skipped-disabled') {
+      if (
+        target.status === 'succeeded' ||
+        target.status === 'skipped-disabled' ||
+        target.status === 'skipped-missing-asset'
+      ) {
         results.push({ ...target })
         continue
       }
@@ -477,6 +552,24 @@ export class DesktopPluginManager {
             errorMessage: err instanceof Error ? err.message : String(err),
           })
         }
+        continue
+      }
+
+      if (target.kind === 'hermes') {
+        if (hermesResults === undefined) {
+          const remaining = targets.filter(
+            (item) =>
+              item.kind === 'hermes' &&
+              ['pending', 'failed', 'blocked-dsh-running'].includes(item.status),
+          )
+          try {
+            await verifyBundledHermesFiles(bundled)
+            hermesResults = await this.syncHermesProfiles(remaining, bundled.hermesDir)
+          } catch (error) {
+            hermesResults = remaining.map((item) => this.hermesSyncFailure(item, error))
+          }
+        }
+        results.push(hermesResults.shift()!)
         continue
       }
 
@@ -549,6 +642,315 @@ export class DesktopPluginManager {
 
     await this.registry.refreshDiscovery()
     return results
+  }
+
+  async syncHermesTargetsFromLocal(options: {
+    readonly targets: readonly PendingPluginSyncTarget[]
+    readonly sourceDir: string
+    readonly expectedVersion: string
+    readonly signal?: AbortSignal
+  }): Promise<PendingPluginSyncTarget[]> {
+    return this.runExclusive('sync-hermes', async () => {
+      const source = await this.verifyLocalHermesSource(options.sourceDir, options.expectedVersion)
+      return this.syncHermesProfiles(options.targets, source, options.signal)
+    })
+  }
+
+  private hermesSyncFailure(
+    target: PendingPluginSyncTarget,
+    error: unknown,
+  ): PendingPluginSyncTarget {
+    return {
+      ...target,
+      status: 'failed',
+      errorCode: 'desktop/plugin-op-failed',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    }
+  }
+
+  private async syncHermesProfiles(
+    targets: readonly PendingPluginSyncTarget[],
+    sourceDir: string,
+    signal?: AbortSignal,
+  ): Promise<PendingPluginSyncTarget[]> {
+    const profiles = await this.listHermesProfiles()
+    let sharedInstalled = false
+    const results: PendingPluginSyncTarget[] = []
+    for (const target of targets) {
+      signal?.throwIfAborted()
+      const name = target.profileName ?? 'default'
+      const pending = {
+        kind: 'hermes' as const,
+        profileName: name,
+        ...(target.previousVersion === undefined
+          ? {}
+          : { previousVersion: target.previousVersion }),
+      }
+      const profile = profiles.find((item) => item.name === name)
+      if (profile?.pluginStatus.state === 'unknown') {
+        results.push(
+          this.hermesSyncFailure(
+            { ...pending, status: 'pending' },
+            profile.pluginStatus.detail ?? 'Hermes Profile status could not be verified.',
+          ),
+        )
+        continue
+      }
+      if (!profile?.mcpConfigured || profile.pluginStatus.state !== 'enabled') {
+        results.push({ ...pending, status: 'skipped-disabled' })
+        continue
+      }
+      try {
+        const result = await this.installHermesInternal(
+          name,
+          sharedInstalled ? undefined : sourceDir,
+          profile,
+        )
+        sharedInstalled = true
+        results.push({
+          ...pending,
+          status: 'succeeded',
+          ...(result.warnings.length === 0 ? {} : { errorMessage: result.warnings.join(' ') }),
+        })
+      } catch (error) {
+        results.push(this.hermesSyncFailure({ ...pending, status: 'pending' }, error))
+      }
+    }
+    await this.registry.refreshDiscovery()
+    return results
+  }
+
+  private async verifyLocalHermesSource(sourceDir: string, version: string): Promise<string> {
+    const source = path.resolve(sourceDir)
+    const realSource = await fs.realpath(source)
+    const roots = (
+      await Promise.all(
+        this.trustedArtifactRoots.map((root) => fs.realpath(root).catch(() => undefined)),
+      )
+    ).filter((root) => root !== undefined)
+    if (!isPathInsideAnyRoot(realSource, roots, this.hostPlatform)) {
+      throw new DesktopPluginOpError(
+        'Hermes plugin source is outside trusted artifact directories.',
+      )
+    }
+    await verifyHermesPluginDirectory(source, version)
+    return source
+  }
+
+  private async resolveHermesProfile(
+    name: string,
+    knownProfile?: HermesProfileSummary,
+  ): Promise<HermesDataPaths> {
+    if (!validateSafeHermesProfileName(name)) {
+      throw new DesktopPluginOpError(`Invalid Hermes Profile name: ${name}`)
+    }
+    const profile =
+      knownProfile ?? (await this.listHermesProfiles()).find((item) => item.name === name)
+    if (profile === undefined) throw new DesktopPluginOpError(`Hermes Profile not found: ${name}`)
+    return resolveHermesDataPaths({ HERMES_HOME: profile.hermesHome })
+  }
+
+  private async readHermesConfig(configPath: string): Promise<string | null> {
+    try {
+      if (!(await fs.lstat(configPath)).isFile()) {
+        throw new DesktopPluginOpError(`Hermes config.yaml is not a regular file: ${configPath}`)
+      }
+      return (await readFileWithRetry(configPath)).toString('utf8')
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) return null
+      throw error
+    }
+  }
+
+  private async replaceHermesPlugin(
+    sourceDir: string,
+    targetDir: string,
+    writeProfileConfig: () => Promise<void>,
+    warnings: string[],
+  ): Promise<void> {
+    const parent = path.dirname(targetDir)
+    await fs.mkdir(parent, { recursive: true })
+    const transactionDir = await fs.mkdtemp(path.join(parent, '.memloom-'))
+    const stagingDir = path.join(transactionDir, 'staging')
+    const backupDir = path.join(transactionDir, 'previous')
+    let previousLink: string | undefined
+    let previousMoved = false
+    let stagingInstalled = false
+    let cleanup = true
+    try {
+      await fs.cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true })
+      const stat = await fs.lstat(targetDir).catch((error) => {
+        if (isErrno(error, 'ENOENT')) return undefined
+        throw error
+      })
+      if (stat?.isSymbolicLink()) {
+        const link = await fs.readlink(targetDir)
+        await fs.unlink(targetDir)
+        previousLink = link
+      } else if (stat !== undefined) {
+        await this.renameImpl(targetDir, backupDir)
+        previousMoved = true
+      }
+      await this.renameImpl(stagingDir, targetDir)
+      stagingInstalled = true
+      await writeProfileConfig()
+      if (previousLink !== undefined) {
+        warnings.push('Replaced a Hermes plugin link. Its source directory was preserved.')
+      }
+    } catch (error) {
+      try {
+        if (stagingInstalled) await this.renameImpl(targetDir, stagingDir)
+        if (previousMoved) await this.renameImpl(backupDir, targetDir)
+        if (previousLink !== undefined) {
+          await fs.symlink(
+            previousLink,
+            targetDir,
+            this.hostPlatform === 'win32' ? 'junction' : 'dir',
+          )
+        }
+      } catch (rollbackError) {
+        cleanup = false
+        throw new DesktopPluginOpError(
+          `Failed to restore the previous Hermes plugin. Close running Hermes processes and recover files from ${transactionDir}: ${String(rollbackError)}`,
+          { cause: String(error) },
+        )
+      }
+      if (isErrno(error, 'EPERM') || isErrno(error, 'EBUSY')) {
+        throw new DesktopPluginOpError(
+          'Could not replace the Hermes plugin. Close running Hermes processes and retry.',
+        )
+      }
+      throw error
+    } finally {
+      if (cleanup) {
+        await fs.rm(transactionDir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+  }
+
+  private async installHermesInternal(
+    profileName: string,
+    sourceDir?: string,
+    knownProfile?: HermesProfileSummary,
+  ): Promise<PluginOpResult> {
+    const paths = await this.resolveHermesProfile(profileName, knownProfile)
+    const installPath = path.join(paths.hermesRoot, 'plugins', 'memloom')
+    const configPath = path.join(paths.hermesHome, 'config.yaml')
+    const original = await this.readHermesConfig(configPath)
+    const { text, changed } = prepareUpsertHermesMcpBlock(
+      original ?? '',
+      {
+        command: 'node',
+        args: [path.join(installPath, 'dist', 'hermes-plugin', 'bin', 'mcp-server.mjs')],
+        env: {
+          HERMES_HOME: paths.hermesHome,
+          MEMLOOM_DATA_DIR: paths.profileDataDir,
+          MEMLOOM_GLOBAL_STORE_PATH: paths.globalStorePath,
+        },
+        timeout: 60,
+      },
+      configPath,
+    )
+    const writeProfileConfig = async () => {
+      if (changed) await writeHermesConfigYamlAtomic(configPath, text, original)
+    }
+    const warnings: string[] = []
+    if (sourceDir !== undefined) {
+      await this.replaceHermesPlugin(sourceDir, installPath, writeProfileConfig, warnings)
+    } else {
+      await writeProfileConfig()
+    }
+    await this.toggleHermesPlugin(paths, 'enable', warnings)
+    if (knownProfile === undefined) await this.registry.refreshDiscovery()
+    const pluginStatus = await probeHermesPluginStatus(
+      paths.hermesRoot,
+      paths.hermesHome,
+      paths.profileStorePath,
+    )
+    return {
+      kind: 'hermes',
+      action: 'install',
+      profileName,
+      installPath,
+      pluginStatus,
+      ...(pluginStatus.version === undefined ? {} : { version: pluginStatus.version }),
+      restartRequired: true,
+      warnings,
+    }
+  }
+
+  private async otherHermesProfilesMayUsePlugin(paths: HermesDataPaths): Promise<boolean> {
+    const profilesDir = path.join(paths.hermesRoot, 'profiles')
+    try {
+      const entries = await fs.readdir(profilesDir, { withFileTypes: true }).catch((error) => {
+        if (isErrno(error, 'ENOENT')) return []
+        throw error
+      })
+      const homes = [
+        paths.hermesRoot,
+        ...entries
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => path.join(profilesDir, entry.name)),
+      ]
+      for (const home of homes) {
+        if (home === paths.hermesHome) continue
+        const probe = await probeHermesConfigYaml(path.join(home, 'config.yaml'))
+        if (probe.mcpConfigured || probe.malformed) return true
+      }
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  private async uninstallHermesInternal(profileName: string): Promise<PluginOpResult> {
+    const paths = await this.resolveHermesProfile(profileName)
+    const installPath = path.join(paths.hermesRoot, 'plugins', 'memloom')
+    const configPath = path.join(paths.hermesHome, 'config.yaml')
+    const original = await this.readHermesConfig(configPath)
+    if (original !== null) {
+      const { text, changed } = prepareRemoveHermesConfigBlocks(original, configPath)
+      if (changed) await writeHermesConfigYamlAtomic(configPath, text, original)
+    }
+    const warnings: string[] = []
+    if (await this.otherHermesProfilesMayUsePlugin(paths)) {
+      warnings.push(
+        'The shared Hermes plugin files were preserved because other Profiles may still use them. ' +
+          `Run "hermes --profile ${profileName} plugins disable memloom/.hermes-plugin" to stop hooks in this Profile.`,
+      )
+    } else {
+      const stat = await fs.lstat(installPath).catch((error) => {
+        if (isErrno(error, 'ENOENT')) return undefined
+        throw error
+      })
+      if (stat !== undefined) {
+        await this.toggleHermesPlugin(paths, 'disable', warnings)
+        try {
+          if (stat.isSymbolicLink()) await fs.unlink(installPath)
+          else await fs.rm(installPath, { recursive: true, force: true })
+        } catch (error) {
+          if (isErrno(error, 'EPERM') || isErrno(error, 'EBUSY')) {
+            throw new DesktopPluginOpError(
+              'Could not remove the Hermes plugin. Close running Hermes processes and retry.',
+            )
+          }
+          throw error
+        }
+      }
+    }
+    await this.registry.refreshDiscovery()
+    return {
+      kind: 'hermes',
+      action: 'uninstall',
+      profileName,
+      pluginStatus: await probeHermesPluginStatus(
+        paths.hermesRoot,
+        paths.hermesHome,
+        paths.profileStorePath,
+      ),
+      restartRequired: true,
+      warnings,
+    }
   }
 
   private async ensureHostJsonReadable(geminiConfigDir: string): Promise<{
@@ -889,21 +1291,34 @@ export class DesktopPluginManager {
   }
 
   private async resolveDshCliPath(): Promise<string> {
-    // 1. User-configured dshCliPath (re-validated after reload)
-    const configured = this.registry.getPreferences().dshCliPath?.trim()
+    const cliPath = await this.findCliPath(
+      this.registry.getPreferences().dshCliPath,
+      isAllowedDshCliBasename,
+      this.hostPlatform === 'win32' ? ['dsh.exe', 'dsh.cmd', 'dsh'] : ['dsh'],
+    )
+    if (cliPath !== undefined) return cliPath
+    throw new DesktopDshCliMissingError(
+      'Could not locate the `dsh` CLI executable. Please select `dsh` / `dsh.cmd` / `dsh.exe` in settings.',
+    )
+  }
+
+  private async findCliPath(
+    preference: string | undefined,
+    allowedBasename: (candidate: string) => boolean,
+    candidates: readonly string[],
+  ): Promise<string | undefined> {
+    const configured = preference?.trim()
     if (configured !== undefined && configured.length > 0) {
       const isAbs =
         path.isAbsolute(configured) ||
         (this.hostPlatform === 'win32' && path.win32.isAbsolute(configured))
-      if (isAbs && isAllowedDshCliBasename(configured) && (await isRegularFile(configured))) {
+      if (isAbs && allowedBasename(configured) && (await isRegularFile(configured))) {
         return configured
       }
     }
 
-    // 2. Search PATH
     const rawPath = this.env.PATH ?? this.env.Path ?? ''
     const delimiter = this.hostPlatform === 'win32' ? ';' : ':'
-    const candidates = this.hostPlatform === 'win32' ? ['dsh.exe', 'dsh.cmd', 'dsh'] : ['dsh']
 
     for (const dir of rawPath.split(delimiter)) {
       const trimmedDir = dir.trim()
@@ -916,12 +1331,49 @@ export class DesktopPluginManager {
       }
     }
 
-    throw new DesktopDshCliMissingError(
-      'Could not locate the `dsh` CLI executable. Please select `dsh` / `dsh.cmd` / `dsh.exe` in settings.',
-    )
+    return undefined
   }
 
   private async invokeDshCli(cliPath: string, args: readonly string[]): Promise<void> {
+    await this.invokeHostCli(cliPath, args, { windowsHide: true, timeout: DSH_CLI_TIMEOUT_MS })
+  }
+
+  private async toggleHermesPlugin(
+    paths: HermesDataPaths,
+    action: 'enable' | 'disable',
+    warnings: string[],
+  ): Promise<void> {
+    const args = ['--profile', paths.profileName, 'plugins', action, 'memloom/.hermes-plugin']
+    const manual = `Run "hermes plugins ${action} memloom/.hermes-plugin" in the ${paths.profileName} Profile, or run "hermes ${args.join(' ')}".`
+    const cliPath = await this.findCliPath(
+      this.registry.getPreferences().hermesCliPath,
+      isAllowedHermesCliBasename,
+      this.hostPlatform === 'win32'
+        ? ['hermes.exe', 'hermes.cmd', 'hermes.bat', 'hermes']
+        : ['hermes'],
+    )
+    if (cliPath === undefined) {
+      warnings.push(`Hermes CLI not found. ${manual}`)
+      return
+    }
+    try {
+      await this.invokeHostCli(cliPath, args, {
+        windowsHide: true,
+        timeout: HERMES_CLI_TIMEOUT_MS,
+        env: { ...this.env, HERMES_HOME: paths.hermesRoot },
+      })
+    } catch (error) {
+      warnings.push(
+        `Hermes CLI could not ${action} the plugin: ${error instanceof Error ? error.message : String(error)}. ${manual}`,
+      )
+    }
+  }
+
+  private async invokeHostCli(
+    cliPath: string,
+    args: readonly string[],
+    options: DshExecRunnerOptions,
+  ): Promise<void> {
     const isWinCmd = this.hostPlatform === 'win32' && /\.(cmd|bat)$/i.test(cliPath)
     if (isWinCmd) {
       if (CMD_METACHAR_RE.test(cliPath)) {
@@ -940,17 +1392,13 @@ export class DesktopPluginManager {
       const cmdLine = `""${cliPath}" ${quotedArgs.join(' ')}"`
       const comSpec = this.env.ComSpec?.trim() || 'cmd.exe'
       await this.execFileRunner(comSpec, ['/d', '/s', '/c', cmdLine], {
+        ...options,
         windowsVerbatimArguments: true,
-        windowsHide: true,
-        timeout: DSH_CLI_TIMEOUT_MS,
       })
       return
     }
 
-    await this.execFileRunner(cliPath, args, {
-      windowsHide: true,
-      timeout: DSH_CLI_TIMEOUT_MS,
-    })
+    await this.execFileRunner(cliPath, args, options)
   }
 
   private async installDshInternal(options: {

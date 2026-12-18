@@ -12,7 +12,9 @@ import {
   DesktopPluginManager,
   DesktopPluginOpError,
   isAllowedDshCliBasename,
+  isAllowedHermesCliBasename,
   validateSafeDshProfileName,
+  validateSafeHermesProfileName,
   type DshExecRunnerOptions,
 } from '../../src/desktop/plugin-manager.ts'
 import { createWin32PlatformAdapter } from '../../src/desktop/platform/win32.ts'
@@ -97,6 +99,7 @@ async function setupEnv(options?: { dshProbeJson?: string; dshProbeThrows?: bool
     HOME: homeDir,
     USERPROFILE: homeDir,
     DSH_HOME: path.join(homeDir, '.dsh'),
+    HERMES_HOME: path.join(homeDir, '.hermes'),
     PATH: '',
   }
   const registry = new ClientRegistry({ statePath, platform, env })
@@ -106,6 +109,212 @@ async function setupEnv(options?: { dshProbeJson?: string; dshProbeThrows?: bool
 }
 
 describe('DesktopPluginManager', () => {
+  it.each(['missing', 'failed'] as const)(
+    'keeps files and YAML when the Hermes CLI is %s',
+    async (scenario) => {
+      const { root, homeDir, platform, env, registry } = await setupEnv()
+      const bundled = await createFakeBundled(root, '0.2.3')
+      const cli = path.join(root, 'hermes.exe')
+      if (scenario === 'failed') {
+        await fs.writeFile(cli, '')
+        await registry.updatePreferences({ hermesCliPath: cli })
+      }
+      const execFileRunner = vi.fn(async () => {
+        throw new Error('CLI failed')
+      })
+      const pm = new DesktopPluginManager({
+        registry,
+        platform,
+        homeDir,
+        env,
+        trustedArtifactRoots: [root],
+        resolveBundled: async () => bundled,
+        execFileRunner,
+      })
+      const result = await pm.installBundled({ kind: 'hermes' })
+      expect(result.warnings.join(' ')).toContain('hermes plugins enable memloom/.hermes-plugin')
+      expect(execFileRunner).toHaveBeenCalledTimes(scenario === 'failed' ? 1 : 0)
+      await fs.access(path.join(result.installPath!, '.hermes-plugin', '__init__.py'))
+      expect(await fs.readFile(path.join(env.HERMES_HOME!, 'config.yaml'), 'utf8')).toContain(
+        'MEMLOOM_GLOBAL_STORE_PATH',
+      )
+    },
+  )
+
+  it('replaces a linked Hermes plugin without modifying its external source', async () => {
+    const { root, homeDir, platform, env, registry } = await setupEnv()
+    const bundled = await createFakeBundled(root, '0.2.3')
+    const external = path.join(root, 'external-source')
+    const installed = path.join(env.HERMES_HOME!, 'plugins', 'memloom')
+    await fs.mkdir(external)
+    await fs.writeFile(path.join(external, 'keep.txt'), 'external file')
+    await fs.mkdir(path.dirname(installed), { recursive: true })
+    await fs.symlink(external, installed, process.platform === 'win32' ? 'junction' : 'dir')
+    const pm = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env,
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+    })
+    const result = await pm.installBundled({ kind: 'hermes' })
+    expect(result.warnings.join(' ')).toMatch(/link.*preserved/i)
+    expect((await fs.lstat(installed)).isSymbolicLink()).toBe(false)
+    expect(await fs.readdir(external)).toEqual(['keep.txt'])
+    expect(await fs.readFile(path.join(external, 'keep.txt'), 'utf8')).toBe('external file')
+  })
+
+  it('restricts Hermes CLI file and Profile names and safely wraps a Windows batch shim', async () => {
+    const { root, homeDir, platform, env, registry } = await setupEnv()
+    expect(
+      ['hermes', 'hermes.exe', 'hermes.cmd', 'hermes.bat'].every(isAllowedHermesCliBasename),
+    ).toBe(true)
+    expect(isAllowedHermesCliBasename('not-hermes.exe')).toBe(false)
+    expect(['default', 'work-bot'].every(validateSafeHermesProfileName)).toBe(true)
+    expect(
+      ['../default', 'Default', 'work.', 'work/team'].some(validateSafeHermesProfileName),
+    ).toBe(false)
+    const bundled = await createFakeBundled(root, '0.2.3')
+    const cliDir = path.join(root, 'CLI folder')
+    await fs.mkdir(cliDir)
+    const cliPath = path.join(cliDir, 'hermes.bat')
+    await fs.writeFile(cliPath, '')
+    await registry.updatePreferences({ hermesCliPath: cliPath })
+    const execFileRunner = vi.fn(async () => ({ stdout: '', stderr: '' }))
+    const pm = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env,
+      hostPlatform: 'win32',
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+      execFileRunner,
+    })
+    await pm.installBundled({ kind: 'hermes' })
+    expect(execFileRunner).toHaveBeenCalledWith(
+      'cmd.exe',
+      ['/d', '/s', '/c', `""${cliPath}" --profile default plugins enable memloom/.hermes-plugin"`],
+      expect.objectContaining({ windowsVerbatimArguments: true }),
+    )
+    const unsafePath = path.join(root, '100%unsafe', 'hermes.bat')
+    await fs.mkdir(path.dirname(unsafePath))
+    await fs.writeFile(unsafePath, '')
+    await registry.updatePreferences({ hermesCliPath: unsafePath })
+    const result = await pm.installBundled({ kind: 'hermes' })
+    expect(result.warnings.join(' ')).toContain('unsafe path characters')
+    expect(execFileRunner).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['EPERM', 'EBUSY'])(
+    'restores the former Hermes plugin after a %s swap failure',
+    async (code) => {
+      const { root, homeDir, platform, env, registry } = await setupEnv()
+      const bundled = await createFakeBundled(root, '0.2.3')
+      const installed = path.join(env.HERMES_HOME!, 'plugins', 'memloom')
+      await fs.mkdir(installed, { recursive: true })
+      await fs.writeFile(path.join(installed, 'keep.txt'), 'previous plugin file')
+      const configPath = path.join(env.HERMES_HOME!, 'config.yaml')
+      await fs.writeFile(configPath, 'model: "original"\n')
+      const renameImpl = vi.fn(async (from: string, to: string) => {
+        if (path.basename(from) === 'staging')
+          throw Object.assign(new Error('file locked'), { code })
+        await fs.rename(from, to)
+      })
+      const pm = new DesktopPluginManager({
+        registry,
+        platform,
+        homeDir,
+        env,
+        trustedArtifactRoots: [root],
+        resolveBundled: async () => bundled,
+        renameImpl,
+      })
+      await expect(pm.installBundled({ kind: 'hermes' })).rejects.toMatchObject({
+        name: 'DesktopPluginOpError',
+        message: expect.stringContaining('Close running Hermes'),
+      })
+      expect(renameImpl).toHaveBeenCalledTimes(3)
+      expect(await fs.readFile(path.join(installed, 'keep.txt'), 'utf8')).toBe(
+        'previous plugin file',
+      )
+      expect(await fs.readFile(configPath, 'utf8')).toBe('model: "original"\n')
+    },
+  )
+
+  it('installs into the selected Hermes Profile and preserves shared and private data on uninstall', async () => {
+    const { root, homeDir, platform, env, registry } = await setupEnv()
+    const hermesRoot = env.HERMES_HOME!
+    const workHome = path.join(hermesRoot, 'profiles', 'work')
+    const workYaml = path.join(workHome, 'config.yaml')
+    const defaultYaml = path.join(hermesRoot, 'config.yaml')
+    const installed = path.join(hermesRoot, 'plugins', 'memloom')
+    for (const home of [hermesRoot, workHome]) {
+      await fs.mkdir(path.join(home, 'memloom', 'backups'), { recursive: true })
+      await fs.writeFile(path.join(home, 'memloom', 'config.json'), '{"enabled":true}')
+      await fs.writeFile(path.join(home, 'memloom', 'memory.json'), '{"keep":true}')
+    }
+    await fs.writeFile(path.join(hermesRoot, 'memloom', 'global.json'), '{"keep":true}')
+    await fs.writeFile(defaultYaml, '# default\nmcp_servers: {}\n')
+    await fs.writeFile(workYaml, 'auxiliary:\n  memloom_dream:\n    model: "local"\n')
+    const cliPath = path.join(root, 'hermes.exe')
+    await fs.writeFile(cliPath, '')
+    await registry.updatePreferences({ hermesCliPath: cliPath })
+    const bundled = await createFakeBundled(root, '0.2.3')
+    const execFileRunner = vi.fn(async () => ({ stdout: '', stderr: '' }))
+    const pm = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env,
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+      execFileRunner,
+    })
+
+    const work = await pm.installBundled({ kind: 'hermes', profileName: 'work' })
+    expect(work).toMatchObject({ restartRequired: true, profileName: 'work', version: '0.2.3' })
+    expect(await fs.readFile(defaultYaml, 'utf8')).toBe('# default\nmcp_servers: {}\n')
+    expect(await fs.readFile(workYaml, 'utf8')).toContain('MEMLOOM_DATA_DIR')
+    expect(execFileRunner).toHaveBeenCalledWith(
+      cliPath,
+      ['--profile', 'work', 'plugins', 'enable', 'memloom/.hermes-plugin'],
+      expect.objectContaining({ env: expect.objectContaining({ HERMES_HOME: hermesRoot }) }),
+    )
+    await fs.access(path.join(installed, '.hermes-plugin', '__init__.py'))
+    await pm.installBundled({ kind: 'hermes' })
+    expect(await pm.collectEnabledInstalledSyncTargets()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'hermes', profileName: 'default', status: 'pending' }),
+        expect.objectContaining({ kind: 'hermes', profileName: 'work', status: 'pending' }),
+      ]),
+    )
+    const removedWork = await pm.uninstall({ kind: 'hermes', profileName: 'work' })
+    expect(removedWork.warnings.join(' ')).toMatch(/shared.*preserved/i)
+    expect(await fs.readFile(workYaml, 'utf8')).not.toMatch(/memloom/)
+    await fs.access(path.join(installed, '.hermes-plugin', '__init__.py'))
+    await pm.uninstall({ kind: 'hermes' })
+    expect(execFileRunner).toHaveBeenLastCalledWith(
+      cliPath,
+      ['--profile', 'default', 'plugins', 'disable', 'memloom/.hermes-plugin'],
+      expect.anything(),
+    )
+    await expect(fs.lstat(installed)).rejects.toMatchObject({ code: 'ENOENT' })
+    for (const home of [hermesRoot, workHome]) {
+      expect(await fs.readFile(path.join(home, 'memloom', 'config.json'), 'utf8')).toBe(
+        '{"enabled":true}',
+      )
+      expect(await fs.readFile(path.join(home, 'memloom', 'memory.json'), 'utf8')).toBe(
+        '{"keep":true}',
+      )
+      await fs.access(path.join(home, 'memloom', 'backups'))
+    }
+    expect(await fs.readFile(path.join(hermesRoot, 'memloom', 'global.json'), 'utf8')).toBe(
+      '{"keep":true}',
+    )
+  })
+
   it('installs, upgrades (preserving disabled state), and uninstalls AGY without touching plugin-data', async () => {
     const { root, homeDir, platform, env, registry } = await setupEnv()
     const bundledV1 = await createFakeBundled(root, '0.2.2')
