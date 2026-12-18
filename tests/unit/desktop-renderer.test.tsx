@@ -44,6 +44,19 @@ function fail<T = never>(code: IpcErrorCode, message: string): Promise<IpcResult
   return Promise.resolve({ ok: false, error: { code, message } })
 }
 
+function enabledButton(name: string): HTMLButtonElement {
+  const button = screen.getByRole<HTMLButtonElement>('button', { name })
+  expect(button.disabled).toBe(false)
+  return button
+}
+
+async function clickEnabledButton(name: string): Promise<void> {
+  // A host refresh can replace the controls between resolving waitFor and clicking.
+  await waitFor(() => {
+    fireEvent.click(enabledButton(name))
+  })
+}
+
 function createFakeBridge(options?: {
   legacyCandidate?: string | null
   initialLocale?: 'zh' | 'en'
@@ -733,13 +746,14 @@ describe('Hermes Desktop profiles', () => {
         source: 'bundled',
       }),
     )
-    fireEvent.click(await screen.findByRole('button', { name: /卸载插件/ }))
+    await clickEnabledButton('卸载插件')
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认卸载' }))
     await waitFor(() =>
       expect(uninstall).toHaveBeenCalledWith({ kind: 'hermes', profileName: 'work' }),
     )
+    await waitFor(() => enabledButton('卸载插件'))
 
-    fireEvent.click(await screen.findByRole('button', { name: '推理强度' }))
+    await clickEnabledButton('推理强度')
     expect(screen.getAllByRole('menuitemradio')).toHaveLength(9)
     fireEvent.click(screen.getByRole('menuitemradio', { name: 'ultra' }))
     fireEvent.click(screen.getByRole('button', { name: /保存/ }))
@@ -756,7 +770,7 @@ describe('Hermes Desktop profiles', () => {
     expect(screen.getByRole('textbox', { name: '每次 Dream 最多处理会话数' })).toBeTruthy()
     expect(config.mock.calls[0]![0].patch).toEqual({ dreamReasoningEffort: 'ultra' })
 
-    fireEvent.click(screen.getByRole('button', { name: '推理强度' }))
+    await clickEnabledButton('推理强度')
     fireEvent.click(screen.getByRole('menuitemradio', { name: '清空并使用默认值' }))
     fireEvent.click(screen.getByRole('button', { name: /保存/ }))
     await waitFor(() => {
@@ -767,8 +781,8 @@ describe('Hermes Desktop profiles', () => {
     })
 
     const openPurge = async () => {
-      fireEvent.click(await screen.findByRole('button', { name: '清空当前库' }))
-      return within(screen.getByRole('dialog'))
+      await clickEnabledButton('清空当前库')
+      return within(await screen.findByRole('dialog', { name: '清空当前库' }))
     }
     let modal = await openPurge()
     const confirm = modal.getByRole('button', { name: '确认' }) as HTMLButtonElement
@@ -776,7 +790,9 @@ describe('Hermes Desktop profiles', () => {
     fireEvent.change(modal.getByPlaceholderText('PURGE bot:work'), {
       target: { value: 'PURGE bot:work' },
     })
-    fireEvent.click(confirm)
+    await act(async () => {
+      fireEvent.click(confirm)
+    })
     await waitFor(() =>
       expect(purge).toHaveBeenCalledWith({
         clientId: 'hermes-profile-work',
@@ -787,7 +803,9 @@ describe('Hermes Desktop profiles', () => {
     modal = await openPurge()
     fireEvent.click(modal.getByRole('switch', { name: '包含共享域' }))
     fireEvent.change(modal.getByPlaceholderText('PURGE all'), { target: { value: 'PURGE all' } })
-    fireEvent.click(modal.getByRole('button', { name: '确认' }))
+    await act(async () => {
+      fireEvent.click(modal.getByRole('button', { name: '确认' }))
+    })
     await waitFor(() =>
       expect(purge).toHaveBeenCalledWith({
         clientId: 'hermes-profile-work',
@@ -795,8 +813,9 @@ describe('Hermes Desktop profiles', () => {
         confirmText: 'PURGE all',
       }),
     )
-    fireEvent.click(await screen.findByRole('button', { name: '重建派生缓存' }))
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认' }))
+    await clickEnabledButton('重建派生缓存')
+    const rebuildModal = await screen.findByRole('dialog', { name: '重建派生缓存' })
+    fireEvent.click(within(rebuildModal).getByRole('button', { name: '确认' }))
     await waitFor(() =>
       expect(rebuild).toHaveBeenCalledWith({
         clientId: 'hermes-profile-work',
@@ -1559,13 +1578,13 @@ describe('theme.css & desktopErrorText contracts', () => {
         onNotify: () => undefined,
       }),
     )
-    const uninstallBtn = await screen.findByRole('button', { name: /卸载插件/ })
-    fireEvent.click(uninstallBtn)
+    await clickEnabledButton('卸载插件')
     expect(await screen.findByText(/不会删除/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /确认卸载/ }))
     await waitFor(() =>
       expect(uninstallSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: 'agy' })),
     )
+    await waitFor(() => enabledButton('卸载插件'))
 
     // 3. Switch to DSH tab: default desktop profile v0.2.1 < v0.2.2 shows sync button, disabled when DSH running
     rerender(
