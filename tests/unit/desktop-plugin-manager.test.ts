@@ -165,6 +165,78 @@ describe('DesktopPluginManager', () => {
     expect(await fs.readFile(path.join(external, 'keep.txt'), 'utf8')).toBe('external file')
   })
 
+  it.each(['Work', 'work.bot', '_work', 'w'.repeat(65), 'sudo'])(
+    'updates only the selected Hermes config when the CLI cannot select Profile %s verbatim',
+    async (profileName) => {
+      const { root, homeDir, platform, env, registry } = await setupEnv()
+      const hermesRoot = env.HERMES_HOME!
+      const profileHome = path.join(hermesRoot, 'profiles', profileName)
+      const yaml = path.join(profileHome, 'config.yaml')
+      const defaultYaml = path.join(hermesRoot, 'config.yaml')
+      const defaultConfig = '# default\nmcp_servers: {}\n'
+      await fs.mkdir(profileHome, { recursive: true })
+      await fs.writeFile(defaultYaml, defaultConfig)
+      const cli = path.join(root, 'hermes.exe')
+      await fs.writeFile(cli, '')
+      await registry.updatePreferences({ hermesCliPath: cli })
+      const bundled = await createFakeBundled(root, '0.2.3')
+      const execFileRunner = vi.fn(async () => ({ stdout: '', stderr: '' }))
+      const pm = new DesktopPluginManager({
+        registry,
+        platform,
+        homeDir,
+        env,
+        trustedArtifactRoots: [root],
+        resolveBundled: async () => bundled,
+        execFileRunner,
+      })
+
+      const result = await pm.installBundled({ kind: 'hermes', profileName })
+      expect(execFileRunner).not.toHaveBeenCalled()
+      expect(result.warnings.join(' ')).toContain(`Hermes CLI cannot select Profile ${profileName}`)
+      expect(await fs.readFile(yaml, 'utf8')).toContain('MEMLOOM_DATA_DIR')
+
+      const removed = await pm.uninstall({ kind: 'hermes', profileName })
+      expect(execFileRunner).not.toHaveBeenCalled()
+      expect(removed.warnings.join(' ')).toContain(
+        `Hermes CLI cannot select Profile ${profileName}`,
+      )
+      expect(await fs.readFile(yaml, 'utf8')).not.toContain('memloom')
+      expect(await fs.readFile(defaultYaml, 'utf8')).toBe(defaultConfig)
+      await expect(fs.lstat(result.installPath!)).rejects.toMatchObject({ code: 'ENOENT' })
+    },
+  )
+
+  it('keeps a literal Hermes root when the CLI would expand the path', async () => {
+    const { root, homeDir, platform, env, registry } = await setupEnv()
+    const hermesRoot = path.join(homeDir, '$HERMES_FOLDER')
+    const otherRoot = path.join(homeDir, 'other')
+    const otherYaml = path.join(otherRoot, 'config.yaml')
+    const otherConfig = '# other Hermes root\nmcp_servers: {}\n'
+    await fs.mkdir(otherRoot, { recursive: true })
+    await fs.writeFile(otherYaml, otherConfig)
+    const cli = path.join(root, 'hermes.exe')
+    await fs.writeFile(cli, '')
+    await registry.updatePreferences({ hermesCliPath: cli })
+    const bundled = await createFakeBundled(root, '0.2.3')
+    const execFileRunner = vi.fn(async () => ({ stdout: '', stderr: '' }))
+    const pm = new DesktopPluginManager({
+      registry,
+      platform,
+      homeDir,
+      env: { ...env, HERMES_HOME: hermesRoot, HERMES_FOLDER: 'other' },
+      trustedArtifactRoots: [root],
+      resolveBundled: async () => bundled,
+      execFileRunner,
+    })
+
+    const result = await pm.installBundled({ kind: 'hermes' })
+    expect(result.warnings.join(' ')).toContain('Hermes CLI may reinterpret HERMES_HOME')
+    expect(execFileRunner).not.toHaveBeenCalled()
+    expect(await fs.readFile(path.join(hermesRoot, 'config.yaml'), 'utf8')).toContain('memloom')
+    expect(await fs.readFile(otherYaml, 'utf8')).toBe(otherConfig)
+  })
+
   it('restricts Hermes CLI file and Profile names and safely wraps a Windows batch shim', async () => {
     const { root, homeDir, platform, env, registry } = await setupEnv()
     expect(
@@ -267,7 +339,7 @@ describe('DesktopPluginManager', () => {
       registry,
       platform,
       homeDir,
-      env,
+      env: { ...env, SUDO_USER: 'other-user' },
       trustedArtifactRoots: [root],
       resolveBundled: async () => bundled,
       execFileRunner,
@@ -280,7 +352,7 @@ describe('DesktopPluginManager', () => {
     expect(execFileRunner).toHaveBeenCalledWith(
       cliPath,
       ['--profile', 'work', 'plugins', 'enable', 'memloom/.hermes-plugin'],
-      expect.objectContaining({ env: expect.objectContaining({ HERMES_HOME: hermesRoot }) }),
+      expect.objectContaining({ env: { ...env, HERMES_HOME: hermesRoot } }),
     )
     await fs.access(path.join(installed, '.hermes-plugin', '__init__.py'))
     await pm.installBundled({ kind: 'hermes' })
@@ -292,6 +364,7 @@ describe('DesktopPluginManager', () => {
     )
     const removedWork = await pm.uninstall({ kind: 'hermes', profileName: 'work' })
     expect(removedWork.warnings.join(' ')).toMatch(/shared.*preserved/i)
+    expect(execFileRunner).toHaveBeenCalledTimes(2)
     expect(await fs.readFile(workYaml, 'utf8')).not.toMatch(/memloom/)
     await fs.access(path.join(installed, '.hermes-plugin', '__init__.py'))
     await pm.uninstall({ kind: 'hermes' })

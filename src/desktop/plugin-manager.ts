@@ -40,6 +40,8 @@ import type { ClientRegistry, PendingPluginSyncTarget } from './registry.ts'
 const KNOWN_PLUGIN_NAMES = new Set(['memloom', 'dsh-memory'])
 const ALLOWED_DSH_CLI_BASENAMES = new Set(['dsh', 'dsh.exe', 'dsh.cmd'])
 const ALLOWED_HERMES_CLI_BASENAMES = new Set(['hermes', 'hermes.exe', 'hermes.cmd', 'hermes.bat'])
+const HERMES_CLI_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const HERMES_CLI_RESERVED_PROFILE_IDS = new Set(['hermes', 'test', 'tmp', 'root', 'sudo'])
 const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9._-]+$/
 const CMD_METACHAR_RE = /[&|<>^%"\r\n]/
 const DSH_CLI_TIMEOUT_MS = 120_000
@@ -916,7 +918,7 @@ export class DesktopPluginManager {
     if (await this.otherHermesProfilesMayUsePlugin(paths)) {
       warnings.push(
         'The shared Hermes plugin files were preserved because other Profiles may still use them. ' +
-          `Run "hermes --profile ${profileName} plugins disable memloom/.hermes-plugin" to stop hooks in this Profile.`,
+          `To stop hooks in this Profile, add memloom/.hermes-plugin to plugins.disabled in ${configPath}.`,
       )
     } else {
       const stat = await fs.lstat(installPath).catch((error) => {
@@ -1343,8 +1345,31 @@ export class DesktopPluginManager {
     action: 'enable' | 'disable',
     warnings: string[],
   ): Promise<void> {
-    const args = ['--profile', paths.profileName, 'plugins', action, 'memloom/.hermes-plugin']
-    const manual = `Run "hermes plugins ${action} memloom/.hermes-plugin" in the ${paths.profileName} Profile, or run "hermes ${args.join(' ')}".`
+    const { hermesHome, hermesRoot, profileName } = paths
+    // Hermes normalizes the selector before resolving it; a mixed-case name may target a sibling.
+    if (
+      !HERMES_CLI_PROFILE_ID_RE.test(profileName) ||
+      HERMES_CLI_RESERVED_PROFILE_IDS.has(profileName)
+    ) {
+      warnings.push(
+        `Hermes CLI cannot select Profile ${profileName} by its exact name. Manage plugin activation in ${path.join(hermesHome, 'config.yaml')}.`,
+      )
+      return
+    }
+    // CLI startup expands environment references and strips a named-profile suffix from HERMES_HOME.
+    if (
+      hermesRoot !== hermesRoot.trim() ||
+      /\$(?:[\w-]|\{)/.test(hermesRoot) ||
+      (this.hostPlatform === 'win32' && /%[^%]+%/.test(hermesRoot)) ||
+      path.basename(path.dirname(hermesRoot)) === 'profiles'
+    ) {
+      warnings.push(
+        `Hermes CLI may reinterpret HERMES_HOME. Manage plugin activation in ${path.join(hermesHome, 'config.yaml')}.`,
+      )
+      return
+    }
+    const args = ['--profile', profileName, 'plugins', action, 'memloom/.hermes-plugin']
+    const manual = `Run "hermes plugins ${action} memloom/.hermes-plugin" in the ${profileName} Profile.`
     const cliPath = await this.findCliPath(
       this.registry.getPreferences().hermesCliPath,
       isAllowedHermesCliBasename,
@@ -1357,10 +1382,13 @@ export class DesktopPluginManager {
       return
     }
     try {
+      const env: NodeJS.ProcessEnv = { ...this.env, HERMES_HOME: hermesRoot }
+      // A missing named Profile can otherwise fall back to the sudo invoker's Hermes root.
+      delete env.SUDO_USER
       await this.invokeHostCli(cliPath, args, {
         windowsHide: true,
         timeout: HERMES_CLI_TIMEOUT_MS,
-        env: { ...this.env, HERMES_HOME: paths.hermesRoot },
+        env,
       })
     } catch (error) {
       warnings.push(
