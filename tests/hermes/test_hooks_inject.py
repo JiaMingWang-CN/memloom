@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -139,7 +140,7 @@ class TestHermesHooksInject(unittest.TestCase):
             sessions_dir = hermes_home / "memloom" / "sessions"
             sessions_dir.mkdir(parents=True, exist_ok=True)
             (sessions_dir / "s-switch.json").write_text(
-                f'{{"conversationId": "s-switch", "workspaceRoot": "{str(repo_a.resolve()).replace(chr(92), chr(92)*2)}"}}',
+                json.dumps({"conversationId": "s-switch", "workspaceRoot": str(repo_a)}),
                 encoding="utf-8",
             )
 
@@ -163,7 +164,7 @@ class TestHermesHooksInject(unittest.TestCase):
                     self.assertEqual(res_b, {"context": "<system-reminder>reset B</system-reminder>"})
                     mock_invoke.assert_called_once()
                     self.assertEqual(mock_invoke.call_args[0][0], "pre-llm")
-                    self.assertEqual(mock_invoke.call_args[0][1]["cwd"], str(repo_b.resolve()))
+                    self.assertEqual(mock_invoke.call_args[0][1]["cwd"], str(repo_b))
 
                 # Exit A -> None -> MUST call Node pre-llm with cwd=None
                 with mock.patch.object(

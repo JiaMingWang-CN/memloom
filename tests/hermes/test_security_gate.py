@@ -330,8 +330,8 @@ class TestHermesSecurityGate(unittest.TestCase):
                             host_ctx = search_res["args"]["__hermesHostContext"]
                             self.assertEqual(host_ctx["profileName"], "bot-b")
                             self.assertEqual(host_ctx["botKey"], "bot-b")
-                            self.assertEqual(host_ctx["profileDataDir"], str((bot_home / "memloom").resolve()))
-                            self.assertEqual(host_ctx["workspaceRoot"], str(repo_dir.resolve()))
+                            self.assertEqual(host_ctx["profileDataDir"], str(bot_home / "memloom"))
+                            self.assertEqual(host_ctx["workspaceRoot"], str(repo_dir))
 
                             review_res = simulate_pre_tool_call_chain(
                                 hooks,

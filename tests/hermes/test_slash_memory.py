@@ -186,7 +186,7 @@ class TestSlashMemoryCommand(unittest.TestCase):
                         )
                         self.assertIn("Updated config 'dreamProvider'", set_out)
                         mock_sync.assert_called_once_with(
-                            str(hermes_home.resolve()),
+                            str(hermes_home),
                             mode="fixed",
                             provider="openai",
                             model="gpt-5",
@@ -250,8 +250,8 @@ class TestSlashMemoryCommand(unittest.TestCase):
 
             self.assertEqual(len(captured), 1)
             payload, used_home = captured[0]
-            self.assertEqual(used_home, str(bot_home.resolve()))
-            self.assertEqual(payload.get("cwd"), str(repo_dir.resolve()))
+            self.assertEqual(used_home, str(bot_home))
+            self.assertEqual(payload.get("cwd"), str(repo_dir))
 
     def test_slash_memory_falls_back_to_anchor_then_process_cwd(self) -> None:
         cmd_mod = load_plugin_module("memloom_slash_anchor", PLUGIN_DIR / "commands.py")
@@ -286,13 +286,13 @@ class TestSlashMemoryCommand(unittest.TestCase):
                 )
                 with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
                     cmd_mod.handle_slash_memory(ctx, "status", session_key="s-anchor")
-                self.assertEqual(captured[-1].get("cwd"), str(anchor_ws.resolve()))
+                self.assertEqual(captured[-1].get("cwd"), str(anchor_ws))
 
                 # 2) No anchor for the session: the CLI process cwd (--in chdir) is used.
                 with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
                     with mock.patch.object(cmd_mod.os, "getcwd", return_value=str(repo_dir)):
                         cmd_mod.handle_slash_memory(ctx, "status", session_key="s-no-anchor")
-                self.assertEqual(captured[-1].get("cwd"), str(repo_dir.resolve()))
+                self.assertEqual(captured[-1].get("cwd"), str(repo_dir))
 
                 # 3) A process cwd inside HERMES_HOME is not an effective workspace.
                 with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
