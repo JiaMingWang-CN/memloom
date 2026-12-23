@@ -31,5 +31,5 @@ description: >-
 
 1. **写入前先检索**：创建前先用 `memory_search` 确认无重复；发现旧记录需修正时，先 `memory_read` 读取最新 `contentRevision` 再调用 `memory_write` 更新。
 2. **严守内容边界**：不写入密钥、文件源码、命令输出或已自动加载的仓库文档；若遇密钥，仅记录配置位置。
-3. **尊重作用域与门禁**：`type: "profile"`（用户画像）固定归属 `global`；`global` 仅允许 `profile` 与 `preference`。DSH/AGY 未绑定有效工作区时仅允许读写 `global`（`profile`/`preference`）；Hermes 支持 `global`、`bot`（当前 Bot 专属记忆，无工作区时默认归属）与 `workspace`（跨 Bot 共享项目记忆，可通过 `/memloom workspace <abs-path>` 显式绑定）。`/memloom import-user-md` 会把 `USER.md` 全文直接写为共享的全局画像，源文件不变。提醒用户先检查内容是否适合跨 Bot 共享。切勿伪造路径或尝试绕过 AGY `PreToolUse` / Hermes `pre_tool_call` 确认门禁。当 Hermes 处于 `approvals.mode: off` 或 `--yolo` 并拦截高危操作时，直接提示用户改用 `/memloom` 人工命令。
+3. **尊重作用域与门禁**：`type: "profile"`（用户画像）固定归属 `global`；`global` 仅允许 `profile` 与 `preference`。DSH/AGY 未绑定有效工作区时仅允许读写 `global`（`profile`/`preference`）；Hermes 支持 `global`、`bot`（当前 Bot 专属记忆，无工作区时默认归属）与 `workspace`（跨 Bot 共享项目记忆，可通过 `/memloom workspace <abs-path>` 按物理 `session_id` 显式绑定）。Hermes 动态召回支持 `recallMode`（默认 `turn`，CLI 可经 `hermes memloom config set --recall-mode baseline` 回退）。`/memloom import-user-md` 会把 `USER.md` 全文直接写为共享的全局画像，源文件不变。提醒用户先检查内容是否适合跨 Bot 共享。切勿伪造路径或尝试绕过 AGY `PreToolUse` / Hermes `pre_tool_call` 确认门禁。当 Hermes 处于 `approvals.mode: off` 或 `--yolo` 并拦截高危操作时，直接提示用户改用 `/memloom` 人工命令。
 4. **整理与审阅跳转**：若用户希望从近期会话提炼提案或合并重复记忆，切换至 `memory-dream` 技能；若要逐条审阅 `pending` 提案，切换至 `memory-review` 技能。

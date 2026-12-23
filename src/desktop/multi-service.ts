@@ -7,9 +7,28 @@
  * guarded direct client-to-client migration.
  * @module memloom/desktop/multi-service
  */
+import { runSummaryJob } from '../shared/summary-worker.ts'
+import { dispatchLocalSummary } from './local-summary.ts'
 import { unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { AgyConfigStore } from '../agy/config-store.ts'
+import {
+  clearScopeDiagnostics,
+  invalidateExportScopeSummaries,
+  invalidateSummariesSafe,
+  saveSummaryCandidates,
+  readSummaryEpoch,
+  SUMMARY_RULES_VERSION,
+  reconcileReviewedSummary,
+  summaryScopeKey,
+} from '../shared/summary-cache.ts'
+import {
+  SummaryConsentError,
+  getConsentStatus,
+  setConsent,
+  type Route as SummaryRoute,
+  type SummaryConsentStatus,
+} from '../shared/summary-consent.ts'
 import { readFileWithRetry, writeFileAtomic } from '../agy/storage.ts'
 import type { AuditListResult } from '../core/audit.ts'
 import {
@@ -50,15 +69,18 @@ import {
   normalizeWorkspaceKey,
   parseBotScopeKey,
 } from '../core/workspace.ts'
-import type {
-  DreamRun,
-  MemoryRecord,
-  MemorySourceRef,
-  MemoryStatus,
-  MemoryType,
+import {
+  DreamId,
+  MemoryId,
+  type DreamRun,
+  type MemoryRecord,
+  type MemorySourceRef,
+  type MemoryStatus,
+  type MemoryType,
 } from '../shared/types.ts'
 import {
   HERMES_REASONING_EFFORTS,
+  readLocalDreamEndpoint,
   prepareSyncHermesDreamAuxBlock,
   writeHermesConfigYamlAtomic,
 } from './hermes-config-yaml.ts'
@@ -210,6 +232,7 @@ export interface MultiClientServiceOptions {
   readonly writeGuard: WriteGuard
   readonly now?: () => Date
   readonly logger?: { warn?: (message: string) => void }
+  readonly consentRoot?: string
 }
 
 interface CachedEngineEntry {
@@ -219,6 +242,51 @@ interface CachedEngineEntry {
   readonly engine: MemoryEngine
   readonly configStore: AgyConfigStore | undefined
   recovered: boolean
+}
+
+function summaryDomain(client: RegisteredClient): string {
+  return client.kind === 'hermes' ? 'hermes:' + (client.profileName ?? 'default') : client.kind
+}
+
+function normalizeFsPath(raw: string): string {
+  const resolved = path.resolve(raw)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function assertRouteMatchesClient(client: RegisteredClient, route: SummaryRoute): void {
+  const routeHost = route.host.trim().toLowerCase()
+  const clientHost = client.kind.toLowerCase()
+  if (routeHost !== clientHost) {
+    throw new SummaryConsentError(
+      'FORBIDDEN',
+      `Summary consent route host "${route.host}" does not match client "${client.id}" (${client.kind}).`,
+    )
+  }
+  const routeProfile = route.profile.trim().toLowerCase()
+  const clientProfile = (client.profileName ?? 'default').trim().toLowerCase()
+  if (routeProfile !== clientProfile) {
+    throw new SummaryConsentError(
+      'FORBIDDEN',
+      `Summary consent route profile "${route.profile}" does not match client "${client.id}" (${client.profileName ?? 'default'}).`,
+    )
+  }
+  const routeRoot = normalizeFsPath(route.root)
+  const expectedRoot = normalizeFsPath(path.dirname(client.storePath))
+  const expectedStorePath = normalizeFsPath(client.storePath)
+  if (routeRoot !== expectedRoot && routeRoot !== expectedStorePath) {
+    throw new SummaryConsentError(
+      'FORBIDDEN',
+      `Summary consent route root "${route.root}" does not match client "${client.id}" store root.`,
+    )
+  }
+}
+
+function allScopeKeysOf(handle: DesktopStoreHandle): string[] {
+  const keys = new Set<string>(['global'])
+  for (const [, record] of handle.domain.table('memories').entries()) {
+    keys.add(summaryScopeKey(record.scope))
+  }
+  return [...keys]
 }
 
 const DEFAULT_AGGREGATE_LIMIT = 20
@@ -342,6 +410,7 @@ export class MultiClientService {
   private readonly writeGuard: WriteGuard
   private readonly now: () => Date
   private readonly logger: { warn?: (message: string) => void } | undefined
+  private readonly consentRoot: string | undefined
 
   private readonly engines = new Map<string, CachedEngineEntry>()
   private readonly opening = new Map<string, Promise<CachedEngineEntry>>()
@@ -351,6 +420,7 @@ export class MultiClientService {
   constructor(options: MultiClientServiceOptions) {
     this.registry = options.registry
     this.writeGuard = options.writeGuard
+    this.consentRoot = options.consentRoot
     this.now = options.now ?? (() => new Date())
     this.logger = options.logger
   }
@@ -435,6 +505,7 @@ export class MultiClientService {
       }
 
       const profile = client.profileName ?? 'default'
+      const summaryRoot = path.dirname(client.storePath)
       const engine = new MemoryEngine({
         domain: handle.domain,
         ...(initialConfig !== undefined ? { config: initialConfig } : {}),
@@ -443,6 +514,20 @@ export class MultiClientService {
           : {}),
         now: this.now,
         ...(this.logger !== undefined ? { logger: this.logger } : {}),
+        onSummaryCandidates: async (candidates) => {
+          const verified = candidates.filter((candidate) => {
+            const current = handle.domain.table('memories').get(MemoryId(candidate.id))
+            return (
+              current !== undefined &&
+              current.status !== 'archived' &&
+              current.contentRevision === candidate.revision &&
+              current.contentHash === candidate.hash
+            )
+          })
+          if (verified.length > 0) {
+            await saveSummaryCandidates(summaryRoot, summaryDomain(client), verified)
+          }
+        },
       })
 
       const entry: CachedEngineEntry = {
@@ -670,30 +755,165 @@ export class MultiClientService {
     return entry.engine.view(id)
   }
 
-  create(clientId: string, input: ManageCreateInput): Promise<MemoryRecord> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.manageCreate(input))
+  private async resolveSummaryRoute(client: RegisteredClient): Promise<SummaryRoute> {
+    const identity = {
+      host: client.kind,
+      profile: client.profileName ?? 'default',
+      root: client.storePath,
+    }
+    const unavailable = { ...identity, provider: '', model: '', destination: '' }
+    if (client.kind !== 'hermes' || !client.hermesHome) return unavailable
+    try {
+      const config = await new AgyConfigStore(
+        path.join(path.dirname(client.storePath), 'config.json'),
+      ).load()
+      const provider = config.dreamProvider?.trim().toLowerCase()
+      const model = config.dreamModel?.trim()
+      if (!config.enabled || config.dreamModelMode !== 'fixed' || !provider || !model)
+        return unavailable
+      const file = path.join(client.hermesHome, 'config.yaml')
+      const destination = readLocalDreamEndpoint(
+        (await readFileWithRetry(file)).toString('utf8'),
+        file,
+        provider,
+        model,
+      )
+      if (destination) return { ...identity, provider, model, destination }
+    } catch {
+      // Discovery is optional. Invalid or unreadable routes never authorize dispatch.
+    }
+    return unavailable
   }
 
-  update(clientId: string, input: ManageUpdateInput): Promise<MemoryRecord> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.manageUpdate(input))
+  private readonly summaryAbort = new AbortController()
+
+  private async queueSummary(
+    clientId: string,
+    record: MemoryRecord,
+    source: 'write' | 'edit',
+  ): Promise<void> {
+    const client = this.requireClient(clientId)
+    if (client.kind !== 'hermes' || record.status !== 'active') return
+    const root = path.dirname(client.storePath)
+    const scope = summaryScopeKey(record.scope)
+    const epoch = await readSummaryEpoch(root, scope)
+    const route = await this.resolveSummaryRoute(client)
+    if (!route.destination) return
+    const key = {
+      domain: summaryDomain(client),
+      scope,
+      id: record.id,
+      revision: record.contentRevision,
+      hash: record.contentHash,
+      rules: SUMMARY_RULES_VERSION,
+      epoch,
+    }
+    const withCurrent = async (save?: () => Promise<boolean>) =>
+      this.runClientWrite(clientId, async (entry) => {
+        const current = entry.handle.domain.table('memories').get(record.id)
+        if (
+          current?.status !== 'active' ||
+          current.contentRevision !== key.revision ||
+          current.contentHash !== key.hash ||
+          summaryScopeKey(current.scope) !== scope ||
+          (current.expiresAt && Date.parse(current.expiresAt) <= this.now().getTime())
+        )
+          return false
+        if ((await readSummaryEpoch(root, scope)) !== epoch) return false
+        const actual = await this.resolveSummaryRoute(this.requireClient(clientId))
+        if (JSON.stringify(actual) !== JSON.stringify(route)) return false
+        return save ? save() : true
+      })
+    await runSummaryJob(key, route, {
+      root,
+      source,
+      record,
+      isolatedContext: true,
+      signal: this.summaryAbort.signal,
+      ...(this.consentRoot ? { consentRoot: this.consentRoot } : {}),
+      isCurrentRecord: () => withCurrent(),
+      commitIfCurrent: withCurrent,
+      dispatch: dispatchLocalSummary,
+    })
+  }
+
+  async create(clientId: string, input: ManageCreateInput): Promise<MemoryRecord> {
+    const record = await this.runClientWrite(clientId, async (entry) => {
+      const created = await entry.engine.manageCreate(input)
+      await invalidateSummariesSafe(
+        path.dirname(this.requireClient(clientId).storePath),
+        summaryScopeKey(created.scope),
+        [created.id],
+      )
+      return created
+    })
+    void this.queueSummary(clientId, record, 'write').catch(() => undefined)
+    return record
+  }
+
+  async update(clientId: string, input: ManageUpdateInput): Promise<MemoryRecord> {
+    const result = await this.runClientWrite(clientId, async (entry) => {
+      const previous = entry.handle.domain.table('memories').get(MemoryId(input.id))
+      const body = previous?.body
+      const record = await entry.engine.manageUpdate(input)
+      const root = path.dirname(this.requireClient(clientId).storePath)
+      if (previous && summaryScopeKey(previous.scope) !== summaryScopeKey(record.scope))
+        await invalidateSummariesSafe(root, summaryScopeKey(previous.scope), [record.id])
+      await invalidateSummariesSafe(root, summaryScopeKey(record.scope), [record.id])
+      return { record, changed: input.body !== undefined && body !== record.body }
+    })
+    if (result.changed)
+      void this.queueSummary(clientId, result.record, 'edit').catch(() => undefined)
+    return result.record
   }
 
   delete(
     clientId: string,
     input: ManageDeleteInput,
   ): Promise<{ deleted: boolean; record: MemoryRecord | null }> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.manageDelete(input))
+    return this.runClientWrite(clientId, async (entry) => {
+      const before = entry.handle.domain.table('memories').get(MemoryId(input.id))
+      const result = await entry.engine.manageDelete(input)
+      const target = result.record ?? before
+      if (target !== undefined) {
+        await invalidateSummariesSafe(
+          path.dirname(this.requireClient(clientId).storePath),
+          summaryScopeKey(target.scope),
+          [target.id],
+        )
+      }
+      return result
+    })
   }
 
   restore(clientId: string, id: string): Promise<MemoryRecord> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.manageRestore(id))
+    return this.runClientWrite(clientId, async (entry) => {
+      const record = await entry.engine.manageRestore(id)
+      await invalidateSummariesSafe(
+        path.dirname(this.requireClient(clientId).storePath),
+        summaryScopeKey(record.scope),
+        [record.id],
+      )
+      return record
+    })
   }
 
   review(
     clientId: string,
     input: { id: string; action: 'accept' | 'reject' },
   ): Promise<MemoryRecord> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.manageReview(input))
+    return this.runClientWrite(clientId, async (entry) => {
+      const before = entry.handle.domain.table('memories').get(MemoryId(input.id))
+      const record = await entry.engine.manageReview(input)
+      const client = this.requireClient(clientId)
+      await reconcileReviewedSummary(
+        path.dirname(client.storePath),
+        summaryDomain(client),
+        before,
+        record,
+      )
+      return record
+    })
   }
 
   async listDreams(clientId: string, limit?: number): Promise<DreamRun[]> {
@@ -702,7 +922,23 @@ export class MultiClientService {
   }
 
   undoDream(clientId: string, dreamId: string): Promise<DreamUndoReport> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.undoDream(dreamId))
+    return this.runClientWrite(clientId, async (entry) => {
+      const dream = entry.handle.domain.table('dreams').get(DreamId(dreamId))
+      const report = await entry.engine.undoDream(dreamId)
+      const summaryRoot = path.dirname(this.requireClient(clientId).storePath)
+      const ids = report.details
+        .map((detail) => detail.memoryId)
+        .filter((value): value is string => value !== undefined && value.length > 0)
+      if (dream !== undefined) {
+        await clearScopeDiagnostics(summaryRoot, dream.scopeKey)
+        await invalidateSummariesSafe(summaryRoot, dream.scopeKey, ids.length > 0 ? ids : undefined)
+      } else {
+        for (const scopeKey of allScopeKeysOf(entry.handle)) {
+          await invalidateSummariesSafe(summaryRoot, scopeKey, ids.length > 0 ? ids : undefined)
+        }
+      }
+      return report
+    })
   }
 
   async listAudit(clientId: string, query?: MemoryAuditQuery): Promise<AuditListResult> {
@@ -722,15 +958,45 @@ export class MultiClientService {
   }
 
   import(clientId: string, payload: MemoryExport, options?: ImportOptions): Promise<ImportReport> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.import(payload, options))
+    return this.runClientWrite(clientId, async (entry) => {
+      const beforeScopes = allScopeKeysOf(entry.handle)
+      const report = await entry.engine.import(payload, options)
+      if (options?.mode === 'replace') {
+        const afterScopes = allScopeKeysOf(entry.handle)
+        await invalidateExportScopeSummaries(
+          path.dirname(this.requireClient(clientId).storePath),
+          options.targetScope ?? 'all',
+          [...new Set([...beforeScopes, ...afterScopes])],
+        )
+      }
+      return report
+    })
   }
 
   rebuild(clientId: string, request: RebuildRequest): Promise<RebuildReport> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.rebuild(request))
+    return this.runClientWrite(clientId, async (entry) => {
+      const beforeScopes = allScopeKeysOf(entry.handle)
+      const report = await entry.engine.rebuild(request)
+      await invalidateExportScopeSummaries(
+        path.dirname(this.requireClient(clientId).storePath),
+        request.scope,
+        beforeScopes,
+      )
+      return report
+    })
   }
 
   purgeAll(clientId: string, request: PurgeRequest): Promise<PurgeReport> {
-    return this.runClientWrite(clientId, (entry) => entry.engine.purgeAll(request))
+    return this.runClientWrite(clientId, async (entry) => {
+      const beforeScopes = allScopeKeysOf(entry.handle)
+      const report = await entry.engine.purgeAll(request)
+      await invalidateExportScopeSummaries(
+        path.dirname(this.requireClient(clientId).storePath),
+        request.scope,
+        beforeScopes,
+      )
+      return report
+    })
   }
 
   async getConfig(clientId: string): Promise<DesktopClientConfigResult> {
@@ -1224,19 +1490,61 @@ export class MultiClientService {
       }
     }
 
-    return this.runClientWrite(request.targetClientId, (targetEntry) =>
-      targetEntry.engine.import(payload, {
-        mode: request.mode,
-        mapping,
-        botMapping,
-        ...(request.confirm !== undefined ? { confirm: request.confirm } : {}),
-        ...(request.targetScope !== undefined ? { targetScope: request.targetScope } : {}),
-      }),
-    )
+    return this.import(request.targetClientId, payload, {
+      mode: request.mode,
+      mapping,
+      botMapping,
+      ...(request.confirm !== undefined ? { confirm: request.confirm } : {}),
+      ...(request.targetScope !== undefined ? { targetScope: request.targetScope } : {}),
+    })
+  }
+
+  async getSummaryConsentStatus(
+    clientId: string,
+    route: SummaryRoute,
+  ): Promise<SummaryConsentStatus> {
+    const client = this.requireClient(clientId)
+    assertRouteMatchesClient(client, route)
+    const actual = await this.resolveSummaryRoute(client)
+    return getConsentStatus(actual, {
+      ...(this.consentRoot !== undefined ? { consentRoot: this.consentRoot } : {}),
+    })
+  }
+
+  async setSummaryConsent(
+    clientId: string,
+    route: SummaryRoute,
+    enabled: boolean,
+  ): Promise<SummaryConsentStatus> {
+    const client = this.requireClient(clientId)
+    assertRouteMatchesClient(client, route)
+    const consentOptions = {
+      actor: 'desktop-local-ui',
+      ...(this.consentRoot !== undefined ? { consentRoot: this.consentRoot } : {}),
+      now: this.now,
+    }
+    const actual = await this.resolveSummaryRoute(client)
+    if (
+      enabled &&
+      (!actual.destination ||
+        route.provider !== actual.provider ||
+        route.model !== actual.model ||
+        route.destination !== actual.destination)
+    ) {
+      throw new SummaryConsentError(
+        'UNVERIFIABLE_ROUTE',
+        'Saved local model route does not match the requested destination.',
+      )
+    }
+    await setConsent(actual, enabled, consentOptions)
+    return getConsentStatus(actual, {
+      ...(this.consentRoot !== undefined ? { consentRoot: this.consentRoot } : {}),
+    })
   }
 
   /** Close all cached store handles and release in-memory state. */
   async closeAll(): Promise<void> {
+    this.summaryAbort.abort()
     const inflight = [...this.opening.values()]
     if (inflight.length > 0) {
       await Promise.allSettled(inflight)

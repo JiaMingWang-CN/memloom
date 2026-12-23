@@ -131,6 +131,28 @@ describe('Hermes hook-cli ensure-nonce and cli-cmd human commands', () => {
     )
     expect(statusRes.ok).toBe(true)
     expect(statusRes.workspaceKey).toBe(repoKey)
+    expect(
+      (statusRes.status as { health?: { backup: { code: string }; overdue: boolean } }).health,
+    ).toBeDefined()
+    expect(
+      (statusRes.status as { health?: { backup: { code: string } } }).health?.backup.code,
+    ).toBe('workspace_and_global')
+
+    const botOnlyStatus = await runHermesHookCommand(
+      'cli-cmd',
+      { action: 'status', args: {}, approvedByHuman: true },
+      env,
+    )
+    expect(
+      (botOnlyStatus.status as { health?: { backup: { code: string } } }).health?.backup.code,
+    ).toBe('bot_only')
+
+    const dreamStatusRes = await runHermesHookCommand(
+      'cli-cmd',
+      { action: 'dream-status', args: {}, cwd: repoPath, approvedByHuman: true },
+      env,
+    )
+    expect((dreamStatusRes as { health?: { overdue: boolean } }).health).toBeDefined()
 
     const pendingRes = await runHermesHookCommand(
       'cli-cmd',
@@ -261,5 +283,42 @@ describe('Hermes hook-cli ensure-nonce and cli-cmd human commands', () => {
     expect(cfgSet.ok).toBe(true)
     expect((cfgSet.config as Record<string, unknown>).dreamProvider).toBe('openai')
     expect((cfgSet.config as Record<string, unknown>).dreamReasoningEffort).toBe('low')
+
+    // 7. recallMode config show/set/validate and enabled toggle epoch rotation
+    const recallShow = await runHermesHookCommand(
+      'cli-cmd',
+      {
+        action: 'config',
+        args: { op: 'show' },
+        approvedByHuman: true,
+      },
+      env,
+    )
+    expect((recallShow.config as Record<string, unknown>).recallMode).toBe('turn')
+    expect(recallShow.editableFields as string[]).toContain('recallMode')
+
+    const recallSet = await runHermesHookCommand(
+      'cli-cmd',
+      {
+        action: 'config',
+        args: { op: 'set', patch: { recallMode: 'baseline' } },
+        approvedByHuman: true,
+      },
+      env,
+    )
+    expect(recallSet.ok).toBe(true)
+    expect((recallSet.config as Record<string, unknown>).recallMode).toBe('baseline')
+
+    await expect(
+      runHermesHookCommand(
+        'cli-cmd',
+        {
+          action: 'config',
+          args: { op: 'set', patch: { recallMode: 'bogus' } },
+          approvedByHuman: true,
+        },
+        env,
+      ),
+    ).rejects.toThrow()
   })
 })

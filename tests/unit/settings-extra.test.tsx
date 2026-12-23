@@ -266,4 +266,25 @@ describe('config fields', () => {
     expect(screen.getByText('config.dreamModelRequired')).toBeTruthy()
     expect(onSave).not.toHaveBeenCalled()
   })
+
+  it('defaults recallMode to turn, saves baseline, and notes no automatic model authorization', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(h(ConfigPanel, { config: {}, onSave }))
+
+    expect(screen.getByText('config.recallModeHint')).toBeTruthy()
+    const select = screen.getByLabelText('config.recallMode')
+    expect(select.textContent).toContain('config.recallModeTurn')
+
+    fireEvent.click(select)
+    fireEvent.click(screen.getByText('config.recallModeBaseline'))
+    fireEvent.click(screen.getByText('common.save'))
+
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recallMode: 'baseline',
+        }),
+      ),
+    )
+  })
 })

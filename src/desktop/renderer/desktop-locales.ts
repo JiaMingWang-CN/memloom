@@ -417,6 +417,29 @@ const desktopExtraZh: LocaleDict = {
   'desktop.updater.syncBannerFailed': '部分宿主插件同步未完成（{details}），请关闭 DSH 后重试。',
   'desktop.updater.retrySync': '重试同步',
   'desktop.updater.dismissSync': '忽略',
+
+  'desktop.summaryConsent.title': '后台摘要',
+  'desktop.summaryConsent.desc':
+    '默认仅使用本地提取与 Dream 同次生成。开启后，Desktop 为当前 Hermes Profile 新建单条记忆或修改正文时，会向已核实的本机端点发送脱敏标题、正文和固定指令。批量导入、合并与自动捕获继续本地提取。',
+  'desktop.summaryConsent.targetLabel': '目标身份',
+  'desktop.summaryConsent.routeLabel': '固定路由',
+  'desktop.summaryConsent.fieldsLabel': '出站字段',
+  'desktop.summaryConsent.fieldsValue':
+    '仅已脱敏标题、正文与固定任务说明（不含其他记忆、路径或凭据）',
+  'desktop.summaryConsent.costLabel': '费用与范围',
+  'desktop.summaryConsent.costValue': '按目标模型计费，仅限单条写入和编辑；无自动重试。',
+  'desktop.summaryConsent.unverifiable':
+    '当前宿主无法核实固定供应商、实际接收端点或隔离上下文，已禁用开启（可随时撤销）。',
+  'desktop.summaryConsent.statusOn': '已授权',
+  'desktop.summaryConsent.statusOff': '未授权（仅本地提取）',
+  'desktop.summaryConsent.enableBtn': '开启后台摘要',
+  'desktop.summaryConsent.revokeBtn': '撤销授权',
+  'desktop.summaryConsent.confirmTitle': '确认开启后台摘要',
+  'desktop.summaryConsent.confirmBody':
+    '确认允许向 {destination} 发送已脱敏的单条记忆标题与正文以生成一句话摘要？变更路由或数据根后授权自动失效。',
+  'desktop.summaryConsent.confirmEnable': '确认开启',
+  'desktop.summaryConsent.enabledToast': '已开启后台摘要授权。',
+  'desktop.summaryConsent.revokedToast': '已撤销后台摘要授权。',
 }
 
 const desktopExtraEn: LocaleDict = {
@@ -855,6 +878,30 @@ const desktopExtraEn: LocaleDict = {
     'Some host plugins failed to sync ({details}). Close DSH and retry.',
   'desktop.updater.retrySync': 'Retry Sync',
   'desktop.updater.dismissSync': 'Dismiss',
+
+  'desktop.summaryConsent.title': 'Background Summaries',
+  'desktop.summaryConsent.desc':
+    'Local extraction and Dream co-generation are used by default. When enabled, Desktop sends a redacted title, body and fixed instruction to the verified loopback endpoint for new individual records and body edits in this Hermes profile. Imports, merges and auto-capture stay local.',
+  'desktop.summaryConsent.targetLabel': 'Target Identity',
+  'desktop.summaryConsent.routeLabel': 'Pinned Route',
+  'desktop.summaryConsent.fieldsLabel': 'Outbound Fields',
+  'desktop.summaryConsent.fieldsValue':
+    'Redacted title, body, and fixed instruction only (no other memories, paths, or credentials)',
+  'desktop.summaryConsent.costLabel': 'Cost & Scope',
+  'desktop.summaryConsent.costValue':
+    'Billed by the target model; single writes and edits only; no automatic retries.',
+  'desktop.summaryConsent.unverifiable':
+    'Cannot verify a fixed provider, destination endpoint, or isolated context for this host; enabling is disabled (revocation remains available).',
+  'desktop.summaryConsent.statusOn': 'Authorized',
+  'desktop.summaryConsent.statusOff': 'Off (local extraction only)',
+  'desktop.summaryConsent.enableBtn': 'Enable Background Summaries',
+  'desktop.summaryConsent.revokeBtn': 'Revoke Consent',
+  'desktop.summaryConsent.confirmTitle': 'Confirm Background Summaries',
+  'desktop.summaryConsent.confirmBody':
+    'Allow sending redacted single-record titles and bodies to {destination} for one-line summary generation? Any route or data-root change invalidates this consent.',
+  'desktop.summaryConsent.confirmEnable': 'Confirm Enable',
+  'desktop.summaryConsent.enabledToast': 'Background summary consent enabled.',
+  'desktop.summaryConsent.revokedToast': 'Background summary consent revoked.',
 }
 
 export const desktopZh: LocaleDict = {

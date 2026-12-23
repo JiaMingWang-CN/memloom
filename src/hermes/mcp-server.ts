@@ -7,6 +7,8 @@
  * global preferences + isolated workspace storage.
  * @module memloom/hermes/mcp-server
  */
+import { saveSummaryCandidates } from '../shared/summary-cache.ts'
+import { MemoryId } from '../shared/types.ts'
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -24,7 +26,7 @@ import { resolveHermesDataPaths } from './paths.ts'
 import { SplitFileMemoryDomain } from './split-storage.ts'
 
 const SERVER_NAME = 'memloom'
-const SERVER_VERSION = '0.5.0'
+const SERVER_VERSION = '0.6.0'
 const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000
 const SESSION_RETENTION_DAYS = 30
 
@@ -91,6 +93,18 @@ export async function startHermesMcpServer(
   const engine = new MemoryEngine({
     domain,
     config: initialConfig,
+    onSummaryCandidates: async (candidates) => {
+      const verified = candidates.filter((c) => {
+        const record = domain.table('memories').get(MemoryId(c.id))
+        return (
+          record !== undefined &&
+          record.status !== 'archived' &&
+          record.contentHash === c.hash &&
+          record.contentRevision === c.revision
+        )
+      })
+      await saveSummaryCandidates(paths.profileDataDir, 'hermes:' + paths.profileName, verified)
+    },
     logger: { warn: logStderr },
     bot,
   })

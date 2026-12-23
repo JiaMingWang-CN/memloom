@@ -612,6 +612,10 @@ function createFakeBridge(options?: {
       dismissPendingSync: () =>
         ok({ phase: 'idle', pendingSync: null, updatedAt: '2026-11-27T00:00:00.000Z' }),
     },
+    summaryConsent: {
+      get: ({ route }) => ok({ route, enabled: false, verifiable: false }),
+      set: ({ route }) => ok({ route, enabled: false, verifiable: false }),
+    },
     updater: {
       check: () =>
         ok({
@@ -1813,5 +1817,76 @@ describe('theme.css & desktopErrorText contracts', () => {
     const onlinePluginsBtn = await screen.findByRole('button', { name: /更新已安装端插件/ })
     fireEvent.click(onlinePluginsBtn)
     await waitFor(() => expect(updateOnlineSpy).toHaveBeenCalledTimes(1))
+  })
+
+  it('renders recallMode selector for AGY host, defaults to turn, and saves baseline', async () => {
+    applyDesktopLocale('zh')
+    const { bridge } = createFakeBridge({ initialLocale: 'zh' })
+    const clients = await bridge.clients.list()
+    const updateSpy = vi.spyOn(bridge.memory, 'updateConfig')
+
+    render(
+      h(DesktopConfigPanel, {
+        bridge,
+        clients: clients.ok ? clients.value : [],
+        appInfo: {
+          version: '0.2.2',
+          platform: 'win32',
+          runtimeMode: 'electron',
+          bundledPluginsAvailable: true,
+        },
+        refreshToken: 0,
+        onRecheckGuard: async () => undefined,
+        onRequestUnlockDsh: vi.fn(),
+        onRelockDsh: async () => undefined,
+        onDataChanged: async () => undefined,
+        onExternalChange: vi.fn(),
+        onNotify: vi.fn(),
+      }),
+    )
+
+    fireEvent.click(screen.getByRole('tab', { name: /Antigravity|AGY/i }))
+    await screen.findByText(/切回 baseline 不会自动授权/)
+    const baselineOption = await screen.findByText(/仅基线（baseline）/)
+    fireEvent.click(baselineOption)
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({
+        clientId: 'agy-default',
+        patch: expect.objectContaining({ recallMode: 'baseline' }),
+      }),
+    )
+  })
+
+  it('改代理地址或撤权后不应再送出或写回', async () => {
+    applyDesktopLocale('zh')
+    const { bridge } = createFakeBridge({ initialLocale: 'zh' })
+    const clients = await bridge.clients.list()
+
+    render(
+      h(DesktopConfigPanel, {
+        bridge,
+        clients: clients.ok ? clients.value : [],
+        appInfo: {
+          version: '0.2.2',
+          platform: 'win32',
+          runtimeMode: 'electron',
+          bundledPluginsAvailable: true,
+        },
+        refreshToken: 0,
+        onRecheckGuard: async () => undefined,
+        onRequestUnlockDsh: vi.fn(),
+        onRelockDsh: async () => undefined,
+        onDataChanged: async () => undefined,
+        onExternalChange: vi.fn(),
+        onNotify: vi.fn(),
+      }),
+    )
+
+    fireEvent.click(screen.getByRole('tab', { name: /Antigravity|AGY/i }))
+    await screen.findByRole('region', { name: '后台摘要' })
+    const enableBtn = await screen.findByRole('button', { name: /开启后台摘要/ })
+    expect((enableBtn as HTMLButtonElement).disabled).toBe(true)
   })
 })

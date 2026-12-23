@@ -586,4 +586,42 @@ describe('startup cold-session reconciliation', () => {
       await domain.close()
     }
   })
+
+  it('startup pending check ignores episodes outside the lookback window', async () => {
+    const createdAt = Date.now() - 60_000
+    const session: ColdSessionRecord = { header: { id: 'recent-empty', cwd: 'C:/ws/a', createdAt } }
+    const source = coldSessionSource(session, [])
+    const expiredId = EpisodeId('ep-startup-expired')
+    const expiredAt = new Date(Date.now() - 9 * 86_400_000).toISOString()
+    const facility = await seedFacility(async (domain) => {
+      await domain.table('episodes').put(expiredId, {
+        id: expiredId,
+        sessionId: 'session-expired',
+        workspaceKey: WORKSPACE,
+        workspaceRoot: 'C:/ws/a',
+        kind: 'turn',
+        status: 'new',
+        attempts: 0,
+        turn: 1,
+        sourceSeqs: [1],
+        prompt: 'expired episode',
+        files: [],
+        createdAt: expiredAt,
+      })
+    })
+    const llm = episodeAwareLlm()
+    const host = await openService({
+      facility,
+      config: { autoDream: true, dreamLookbackDays: 7 },
+      sessionQuery: source,
+      llm,
+    })
+    try {
+      await host.service.flush()
+      expect(host.service.dreamRuns()).toHaveLength(0)
+      expect(llm.calls).toHaveLength(0)
+    } finally {
+      await host.dispose()
+    }
+  })
 })

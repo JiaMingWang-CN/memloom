@@ -130,4 +130,149 @@ describe('index refresh on', () => {
       await host.dispose()
     }
   })
+
+  it('历史 release 不应遮住本轮 layout', async () => {
+    const host = await openService({
+      config: { refreshIndexOnChange: true, refreshMinIntervalMs: 0 },
+    })
+    try {
+      await runTool(host.tools, 'memory_write', {
+        type: 'wiki',
+        title: 'release',
+        body: 'release pipeline checklist for publishing bundles.',
+        importance: 0.5,
+      })
+      await runTool(host.tools, 'memory_write', {
+        type: 'wiki',
+        title: 'layout',
+        body: 'desktop layout spacing guide for sidebars.',
+        importance: 0.5,
+      })
+      const injector = new MemoryIndexInjector({
+        ctx: host.ctx,
+        service: host.service,
+        config: { refreshIndexOnChange: true, refreshMinIntervalMs: 0 },
+      })
+      const fake = makeFakeAgent()
+
+      const firstReq = humanMessage('release')
+      const first = await injector.handlePreStep(
+        { agent: fake.agent, messages: [firstReq], step: 1 },
+        async () => enter([firstReq]),
+      )
+      if (first.kind !== 'enter') throw new Error('expected enter')
+      expect(first.messages).toHaveLength(2)
+      const baseline = first.messages[1]!
+      fake.session.messages.push(firstReq, baseline)
+
+      const secondReq = humanMessage('layout')
+      const second = await injector.handlePreStep(
+        { agent: fake.agent, messages: [secondReq], step: 2 },
+        async () => enter([secondReq]),
+      )
+      if (second.kind !== 'enter') throw new Error('expected enter')
+      const hitTitles = second.messages
+        .filter((msg) => msg.source.kind === 'memloom')
+        .flatMap((msg) =>
+          msg.content.filter((block) => block.type === 'text').map((block) => block.text),
+        )
+        .join('\n')
+      expect(hitTitles).toContain('layout')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('bypasses refresh cooldown for new topic query in turn mode while deferring unrelated rules', async () => {
+    let clock = Date.parse('2026-12-19T12:00:00.000Z')
+    const host = await openService({
+      config: {
+        refreshIndexOnChange: true,
+        refreshMinIntervalMs: 60_000,
+        recallMode: 'turn',
+      },
+    })
+    try {
+      await runTool(host.tools, 'memory_write', {
+        type: 'wiki',
+        title: 'release',
+        body: 'release checklist for bundling.',
+        importance: 0.5,
+      })
+      const layout = await runTool(host.tools, 'memory_write', {
+        type: 'wiki',
+        title: 'layout',
+        body: 'desktop layout spacing guide.',
+        importance: 0.5,
+      })
+      const injector = new MemoryIndexInjector({
+        ctx: host.ctx,
+        service: host.service,
+        now: () => new Date(clock),
+        config: {
+          refreshIndexOnChange: true,
+          refreshMinIntervalMs: 60_000,
+          recallMode: 'turn',
+        },
+      })
+      const fake = makeFakeAgent()
+
+      const req1 = humanMessage('release')
+      const first = await injector.handlePreStep(
+        { agent: fake.agent, messages: [req1], step: 1 },
+        async () => enter([req1]),
+      )
+      if (first.kind !== 'enter') throw new Error('expected enter')
+      fake.session.messages.push(req1, first.messages[1]!)
+
+      // Trigger one ordinary delta so we enter the 60s cooldown window
+      clock += 1000
+      await runTool(host.tools, 'memory_write', {
+        type: 'lesson',
+        title: 'rule-1',
+        body: 'unrelated high priority rule one.',
+        importance: 0.9,
+      })
+      const req2 = humanMessage('好的')
+      const second = await injector.handlePreStep(
+        { agent: fake.agent, messages: [req2], step: 2 },
+        async () => enter([req2]),
+      )
+      if (second.kind !== 'enter') throw new Error('expected enter')
+      expect(second.messages).toHaveLength(2)
+      fake.session.messages.push(req2, second.messages[1]!)
+
+      // Inside cooldown, a brand-new topic ("layout") must still be delivered
+      clock += 5000
+      const req3 = humanMessage('layout')
+      const third = await injector.handlePreStep(
+        { agent: fake.agent, messages: [req3], step: 3 },
+        async () => enter([req3]),
+      )
+      if (third.kind !== 'enter') throw new Error('expected enter')
+      expect(third.messages).toHaveLength(2)
+      const thirdMem = third.messages[1]!
+      if (thirdMem.source.kind !== 'memloom') throw new Error('expected memloom source')
+      expect(thirdMem.source.changes.map((c) => c.memoryId)).toContain(layout.id)
+      fake.session.messages.push(req3, thirdMem)
+
+      // Inside cooldown, another unrelated rule with an ack query is deferred
+      clock += 5000
+      await runTool(host.tools, 'memory_write', {
+        type: 'lesson',
+        title: 'rule-2',
+        body: 'unrelated high priority rule two.',
+        importance: 0.9,
+      })
+      const req4 = humanMessage('好的')
+      const fourth = await injector.handlePreStep(
+        { agent: fake.agent, messages: [req4], step: 4 },
+        async () => enter([req4]),
+      )
+      if (fourth.kind !== 'enter') throw new Error('expected enter')
+      expect(fourth.messages).toHaveLength(1)
+    } finally {
+      await host.dispose()
+    }
+  })
 })

@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import { readSummaryEpoch, loadSummarySnapshot } from '../../src/shared/summary-cache.ts'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
@@ -166,7 +168,12 @@ function setupHarness(options: { initialRunning: boolean; homeDir?: string }) {
   const clock = createFixedClock()
   const registry = new ClientRegistry({ statePath, platform, env: {}, now: clock })
   const writeGuard = new WriteGuard(platform, clock)
-  const service = new MultiClientService({ registry, writeGuard, now: clock })
+  const service = new MultiClientService({
+    registry,
+    writeGuard,
+    now: clock,
+    consentRoot: join(root, 'consent'),
+  })
 
   return {
     root,
@@ -814,6 +821,8 @@ describe('MultiClientService integration', () => {
     expect(sha256File(replaceTargetPath)).toBe(targetShaBeforeBlockedReplace)
 
     // 5. Valid replace succeeds, keeps outside scope intact, and writes import audit on target
+    const cacheRoot = path.dirname(replaceTargetClient.storePath)
+    const previousEpoch = await readSummaryEpoch(cacheRoot, 'c:/ws/target')
     const replaceReport = await service.executeMigration({
       sourceClientId: 'dsh-default',
       targetClientId: replaceTargetClient.id,
@@ -826,6 +835,8 @@ describe('MultiClientService integration', () => {
       targetScope: { workspaceKey: 'c:/ws/target' },
       confirm: true,
     })
+    expect(await readSummaryEpoch(cacheRoot, 'c:/ws/target')).not.toBe(previousEpoch)
+    expect(await readSummaryEpoch(cacheRoot, 'c:/ws/keep')).toBe('0')
     expect(replaceReport.replaced).toBe(1) // rep-old-1 replaced
     expect(replaceReport.created).toBe(2)
     expect(replaceReport.unmapped).toEqual([])
@@ -1125,12 +1136,13 @@ describe('Hermes multi-profile dual-domain, aggregate dedup & config sync', () =
     try {
       const empty = await service.getConfig(clientId)
       expect(empty).toMatchObject({ editable: true })
-      expect(empty.editableFields).toHaveLength(30)
+      expect(empty.editableFields).toHaveLength(31)
       expect(empty.editableFields).toEqual(
         expect.arrayContaining([
           'dreamReasoningEffort',
           'dreamMaxTokens',
           'dreamMaxSessionsPerRun',
+          'recallMode',
         ]),
       )
       await expect(
@@ -1193,6 +1205,218 @@ describe('Hermes multi-profile dual-domain, aggregate dedup & config sync', () =
         'dreamReasoningEffort',
       )
       expect(readFileSync(yamlPath, 'utf8')).not.toContain('reasoning_effort:')
+    } finally {
+      await service.closeAll()
+    }
+  })
+
+  it('only summarizes a new single record on an approved fixed Hermes loopback route', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    const endpoint = createServer()
+    const requests: string[] = []
+    endpoint.on('request', (req, res) => {
+      let payload = ''
+      req.on('data', (chunk) => {
+        payload += String(chunk)
+      })
+      req.on('end', () => {
+        requests.push(payload)
+        res.end(
+          JSON.stringify({ choices: [{ message: { content: 'Check builds before delivery.' } }] }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => endpoint.listen(0, '127.0.0.1', resolve))
+    const addr = endpoint.address()
+    if (!addr || typeof addr === 'string') throw new Error('missing address')
+    const url = 'http://127.0.0.1:' + addr.port + '/v1'
+    const clientId = 'hermes-default'
+    const root = join(homeDir, '.hermes', 'memloom')
+    const yaml = join(homeDir, '.hermes', 'config.yaml')
+    const route = {
+      host: 'hermes',
+      profile: 'default',
+      root: join(root, 'memory.json'),
+      provider: 'vllm',
+      model: 'demo',
+      destination: '',
+    }
+    const configure = (value: string) =>
+      writeFileSync(
+        yaml,
+        [
+          'auxiliary:',
+          '  memloom_dream:',
+          '    provider: vllm',
+          '    model: demo',
+          '    base_url: ' + value,
+          '',
+        ].join('\n'),
+      )
+    try {
+      await service.initialize()
+      await service.updateConfig(clientId, {
+        dreamModelMode: 'fixed',
+        dreamProvider: 'vllm',
+        dreamModel: 'demo',
+      })
+      configure(url)
+      const status = await service.getSummaryConsentStatus(clientId, route)
+      expect(status.verifiable).toBe(true)
+      expect(status.route.destination).toBe(url + '/chat/completions')
+      await expect(
+        service.setSummaryConsent(
+          clientId,
+          { ...route, destination: 'https://elsewhere.invalid' },
+          true,
+        ),
+      ).rejects.toThrow()
+      await service.setSummaryConsent(clientId, status.route, true)
+      const rec = await service.create(clientId, {
+        type: 'preference',
+        scope: 'global',
+        title: 'Build workflow',
+        body: 'Verify builds prior to each release.',
+      })
+      await vi.waitFor(async () =>
+        expect((await loadSummarySnapshot(root, 'hermes:default', [rec])).get(rec.id)).toBe(
+          'Check builds before delivery.',
+        ),
+      )
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).not.toContain(homeDir)
+      expect(JSON.parse(requests[0]!).messages).toHaveLength(2)
+      configure('https://example.invalid/v1')
+      expect((await service.getSummaryConsentStatus(clientId, route)).verifiable).toBe(false)
+      await service.setSummaryConsent(clientId, route, false)
+      configure(url)
+      expect((await service.getSummaryConsentStatus(clientId, route)).enabled).toBe(false)
+    } finally {
+      endpoint.close()
+      await service.closeAll()
+    }
+  })
+
+  it('改代理地址或撤权后不应再送出或写回', async () => {
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    try {
+      const agyDir = join(homeDir, '.gemini', 'memory')
+      const agyStorePath = join(agyDir, 'memory.json')
+      writeAgyFlatFile(agyStorePath, { memories: {} })
+      await service.refreshAll()
+      const agyClient = service.listClients().find((c) => c.kind === 'agy')
+      expect(agyClient).toBeDefined()
+
+      // Ordinary config updates must never enable background summary consent
+      await expect(
+        service.updateConfig(agyClient!.id, {
+          summaryConsent: true,
+        } as Record<string, unknown>),
+      ).rejects.toMatchObject({ code: 'MEMORY_INVALID_CONFIG' })
+
+      const route = {
+        host: 'agy',
+        profile: 'default',
+        root: agyClient!.storePath,
+        provider: 'inherit',
+        model: 'flash',
+        destination: 'auto',
+      }
+      await expect(
+        service.getSummaryConsentStatus(agyClient!.id, {
+          ...route,
+          root: join(homeDir, 'other-store'),
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      const status = await service.getSummaryConsentStatus(agyClient!.id, route)
+      expect(status.enabled).toBe(false)
+      expect(status.verifiable).toBe(false)
+
+      // Route identity mismatch must be rejected on setSummaryConsent
+      const validRoute = {
+        host: 'agy',
+        profile: 'default',
+        root: agyClient!.storePath,
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        destination: 'https://api.openai.com/v1',
+      }
+      await expect(
+        service.setSummaryConsent(agyClient!.id, { ...validRoute, host: 'dsh' }, true),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      await expect(
+        service.setSummaryConsent(agyClient!.id, { ...validRoute, profile: 'other' }, true),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      await expect(
+        service.setSummaryConsent(
+          agyClient!.id,
+          { ...validRoute, root: join(homeDir, 'other-store') },
+          true,
+        ),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    } finally {
+      await service.closeAll()
+    }
+  })
+
+  it('invalidates cached summaries on update and delete', async () => {
+    const { putSummary, readSummary, readSummaryEpoch, SUMMARY_RULES_VERSION, summaryScopeKey } =
+      await import('../../src/shared/summary-cache.ts')
+    const { homeDir, service } = setupHarness({ initialRunning: false })
+    try {
+      const agyDir = join(homeDir, '.gemini', 'memory')
+      const agyStorePath = join(agyDir, 'memory.json')
+      writeAgyFlatFile(agyStorePath, { memories: {} })
+      await service.refreshAll()
+      const agyClient = service.listClients().find((c) => c.kind === 'agy')
+      expect(agyClient).toBeDefined()
+      const agyRoot = path.dirname(agyClient!.storePath)
+
+      const created = await service.create(agyClient!.id, {
+        type: 'preference',
+        scope: 'global',
+        title: 'Summary cache test',
+        body: 'Always run typecheck before commit.',
+      })
+      const scope = summaryScopeKey(created.scope)
+      const epoch = await readSummaryEpoch(agyRoot, scope)
+      const key = {
+        domain: agyClient!.id,
+        scope,
+        id: created.id,
+        revision: created.contentRevision,
+        hash: created.contentHash,
+        rules: SUMMARY_RULES_VERSION,
+        epoch,
+      }
+      const saved = await putSummary(agyRoot, key, 'Always run typecheck before commit.')
+      expect(saved).toBe(true)
+      expect(await readSummary(agyRoot, key)).toBe('Always run typecheck before commit.')
+
+      const updated = await service.update(agyClient!.id, {
+        id: created.id,
+        body: 'Always run typecheck and lint before commit.',
+        expectedContentRevision: created.contentRevision,
+      })
+      expect(await readSummary(agyRoot, key)).toBeUndefined()
+
+      const key2 = {
+        ...key,
+        revision: updated.contentRevision,
+        hash: updated.contentHash,
+        epoch: await readSummaryEpoch(agyRoot, scope),
+      }
+      expect(await putSummary(agyRoot, key2, 'Always run typecheck and lint before commit.')).toBe(
+        true,
+      )
+      expect(await readSummary(agyRoot, key2)).toBe('Always run typecheck and lint before commit.')
+
+      await service.delete(agyClient!.id, {
+        id: updated.id,
+        permanent: true,
+        confirm: true,
+      })
+      expect(await readSummary(agyRoot, key2)).toBeUndefined()
     } finally {
       await service.closeAll()
     }

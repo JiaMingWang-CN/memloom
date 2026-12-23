@@ -267,4 +267,51 @@ describe('profile index section and static/workspace split index modes', () => {
     expect(resetANull).toContain(`${wsA.record.id} (rev: ${wsA.record.contentRevision})`)
     expect(resetANull).toContain('已退出工作区')
   })
+
+  it('deduplicates covered turn worklogs and omits pure-greeting worklogs in workspace index', async () => {
+    const domain = createInMemoryDomain()
+    const engine = new MemoryEngine({ domain, bot: { key: 'ops', name: 'Ops' } })
+    await engine.recover()
+
+    const ws = { key: '/repo/a', root: '/repo/a' }
+    await engine.write(
+      {
+        type: 'worklog',
+        title: '你好',
+        body: '谢谢',
+        scope: 'workspace',
+      },
+      ws,
+    )
+    const daily = await engine.write(
+      {
+        type: 'worklog',
+        title: '汇总日报',
+        body: '已完成迁移，状态为待批准。',
+        scope: 'workspace',
+        sourceRefs: [{ sessionId: 's1', eventSeq: 10 }],
+      },
+      ws,
+    )
+    const turnTable = domain.table('memories')
+    const dailyRecord = structuredClone(daily.record)
+    dailyRecord.worklogKind = 'daily'
+    await turnTable.put(dailyRecord.id, dailyRecord)
+    const turnRecord = structuredClone(daily.record)
+    turnRecord.id = 'turn-covered' as never
+    turnRecord.worklogKind = 'turn'
+    turnRecord.title = '被覆盖的轮次'
+    turnRecord.sourceRefs = [{ sessionId: 's1', eventSeq: 10 }]
+    await turnTable.put(turnRecord.id, turnRecord)
+
+    const snap = composeWorkspaceMemoryIndex({
+      service: engine,
+      workspaceKey: '/repo/a',
+      queryText: '进度',
+    })
+    const ids = snap.entries.map((e) => e.memoryId)
+    expect(ids).toContain(daily.record.id)
+    expect(ids).not.toContain('turn-covered')
+    expect(snap.entries.some((e) => e.title === '你好')).toBe(false)
+  })
 })

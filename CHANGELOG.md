@@ -9,6 +9,48 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+本版为 0.x 开发版本。DSH、AGY 和 Hermes 默认按当前用户问题召回记忆。升级后如需恢复原有召回频率，可将 `recallMode` 设置为 `baseline`。现有记忆库无需重建。额外模型调用默认关闭。
+
+### Added
+
+- Hermes 支持精简静态安全规则与按域轮次召回（`recallMode`，默认 `turn`，CLI 支持 `hermes memloom config set --recall-mode <turn|baseline>`）：压缩 `MEMORY_RULES.md` 并保留全部关键安全语义（不可信数据与冲突处理、授权原文读取、主动检索与显式写入、脱敏、三层作用域、审批门禁及 `/memloom` 人工边界），文件缺失、超 4000 码点或缺少安全语义时回退内置精简安全规则（不机械截断）；`pre-llm` 接受可选 `turnId` 并在 `turn` 模式下按 `global`、当前 `bot` 与精确 `workspace` 动态召回（跳过纯确认与同轮重入，受 500 ms 查询软预算与 5 轮补发/64 ID 组重置约束，静态回调不永久压制动态命中）；会话状态与工作区绑定严格按物理 `session_id` 隔离，不再仅凭共享 `conversation_id` 继承其他物理会话索引或绑定。
+- AGY 支持按轮召回模式（`recallMode`，默认 `turn`，可经 `memory_config` 切换回 `baseline`）：使用规范化请求指纹（不保存用户原文）、`Stop` 完成标记与 30 秒重入窗口区分新请求与同轮重入，按轮差达到 5 允许再次命中补发，超过 64 个不同 ID 按组重置；就绪后的候选查询与排序受 500 ms 软预算约束（冷启动打开记忆库不计入超时），超时丢弃慢返回并单独记录而不作废已有可见组；读库损坏或校验失败时同代仅作废一次并在恢复后重建一次，换区时即使新库不可用也会优先失效旧组，且保留独立 `autoDream` 提醒。
+- DSH 支持按轮召回模式（`recallMode`，默认 `turn`，可回退为 `baseline`）：保留仍有效的历史可见条目，仅按本轮获准的直接用户文本执行本地 BM25 检索（先过滤作用域/有效期再取前 20 候选，最多补 5 条新命中），跳过空白与纯确认输入且不重复注入同一修订；`refreshIndexOnChange=false` 时仍响应新问题命中、压缩恢复与紧急失效，而不触发无关库变更刷新，同时普通冷却不拦截新问题命中。普通增量预算上限收敛为 `min(indexMaxBytes, refreshMaxBytes)`，并在 `visible.refreshBytes + deltaBytes >= refreshResetBytes`（含 0 阈值与相等边界）时触发完整重置。
+
+### Changed
+
+- 三端作用域健康诊断：在 DSH `memory/overview`、AGY/Hermes `memory_status` 与 Hermes `/memloom status`、`dream status` 中新增可选只读 `health` 字段，按授权域输出接入、捕获、整理、召回与备份五阶段状态码、最后成功时间（`lastSuccessAt`）、实际输出字节（`sentBytes`）、当前域计数（`scopeCounts`）、24 小时积压告警（`overdue`）及最近整理细分统计（`outcome`），无观测证据时统一返回 `unknown` / 空映射 / `null`，且不向模型端暴露其他项目路径或统计；同步区分默认导出范围（AGY 无工作区为 `global_only`，Hermes 默认 Bot 为 `bot_only`）。诊断缓存独立存放于可丢弃的 `<root>/health-cache/`，损坏或清理不影响业务与严格存储格式。
+
+- 整理结果细分统计与边界收紧：在独立的可丢弃缓存 `<root>/dream-outcomes/` 中按域保存最近一次整理的新建、更新、重复、未引用、空提案、待审与已激活计数（严格在业务提交后写入，不修改 `MemoryRecord`、`DreamRun`、审计快照或交换格式；丢失或损坏时显示未知，不驱动冷却）。同时收紧 DSH `Organize` 边界使其不借用 Dream 的 `autoAcceptProposals`，在 Dream 提示词中明确禁止将项目约束、临时进展、寒暄或第三方引用写入 `profile`，并拒绝数组根节点及非数组 `memories` / `wikiUpdates` 的非法顶层响应（缺字段与旧 `wikiUpdates` 入口仍保持兼容）。
+
+- Desktop 人工授权与单条后台摘要门禁：新增独立本地授权记录与单条后台摘要任务队列，仅允许 Memloom Desktop 本地可信窗口变更授权（拒绝模型、CLI、MCP 与普通配置入口），并绑定规范化宿主、Profile、数据根、固定供应商、模型与不含认证信息的实际接收端点及代理链。默认关闭；仅授权后新发生的单条写入与正文编辑可派发，批量导入、合并与自动捕获始终本地提取。派发前与回写前均复核授权代次与作用域代次，按 Profile 串行去重，单次超时后回退本地且不自动重试；无法核实固定路由或隔离上下文时（含 AGY 档位提示）禁用开启并仅本地提取。
+
+- Dream 同次派生摘要与可丢弃缓存：Dream 提案请求（含 DSH `wikiUpdates` 兼容项与严格 MCP `memory_dream_commit`）支持每条可选的 `summary` 字段；Organize 保持不变（严格 MCP 继续拒绝额外字段）。候选摘要经本地安全校验后写入独立于 `MemoryRecord`、`DreamRun`、审计快照与交换格式的 `<root>/summary-cache/` 缓存，按 `domain`/`scope`/`id`/`revision`/`hash`/`rules`/`epoch` 精确匹配；编辑、拒绝、撤销、删除、清空或全量失效时原子轮换代次并丢弃迟到写入，缺失、冲突或缓存损坏时自动回退本地安全摘要提取，不为摘要额外重跑模型。
+
+- 本地安全摘要与工作日志去重：索引摘要按本地规则提取并校验（含中日韩 120 码点、其余 240 码点上限，先脱敏并拒绝危险标记与未在原文出现的受保护信息，优先完整保留含数字/版本/百分比/比较符/否定禁令/“待批准”状态的原句，超长退回标题与 `memory_read` 读取指引）；摘要指纹基于实际输出计算，统计与搜索片段保持不变；工作日志去除独立应答前缀（如“明白”“已收到”）与重复日期、跳过纯寒暄，并仅在同作用域 `daily.sourceEpisodeIds` 完整覆盖或双方非空完整来源坐标集合完全一致时抑制重复 `turn` 展示。
+
+- 设置面板与启停代次：在 DSH 设置面板、Memloom Desktop 宿主配置页、AGY `memory_config`、Hermes `/memloom config set recallMode` 及 CLI `--recall-mode` 统一暴露 `recallMode`（`turn` / `baseline`，默认 `turn`，下轮生效，并提示切回 `baseline` 不会自动授权后台模型调用）；通过数据根下独立 `.recall-epoch.json` 状态文件与变更中标志在 `enabled` 切换时轮换启停代次，确保禁用期间无 Hook 运行或写入中断时重新启用后仍保守重建会话基线，禁用期 Hook 零写入。
+
+### Fixed
+
+- 修复 AGY 与 Hermes 的 `memory_status` 跨工作区元数据泄露。同域已有 Dream 运行时再次准备返回 `MEMORY_CONFLICT`，其他域不受影响。
+- 修复 Hermes 补充条目超限误登记、失效遗漏及换区旧请求回写，修复 DSH 与 AGY 跳过失效核验的问题。补充真实捕获与召回诊断。
+- 接通 Dream 摘要写入、审阅和召回，拒绝否定对象及数值条件被交换的摘要。Desktop 后台摘要限明确授权的 Hermes 本机固定端点，以及通过 Desktop 发起的单条新建和正文编辑。
+- 修复性能测试继承用户数据目录、Hermes 请求未命中及计时口径问题。回退测试使用冻结的 0.5.0 契约，可在浅克隆和源码归档中执行。
+- 修复旧 Dream 认领在超时回收或重新认领后迟到结算可能覆盖新任务归属的问题：在标记片段为 `processed` / `skipped` 或释放回 `failed-retryable` 时均校验当前状态仍为 `processing` 且 `dreamId` 匹配当前任务，并统一让两阶段空提案提交复用同一守卫；同时补齐三端写失败游标回退、同文不同轮、同轮重放、并发认领抢占取消、无有效工作区不伪造成功及 DSH 防抖取消/卸载后不再入队的回归测试。
+- 修复 AGY 开启 `autoDream` 后无法发现开启前或其他会话已捕获积压的问题：提醒时间与待检查标志改为按数据根与工作区独立持久化并跨进程串行认领（不与记忆库锁或会话锁嵌套），提醒本身不清空队列，未认领且跨过 `autoDreamMinIntervalMs` 后下一次符合条件的 `PreInvocation` 会重新提醒一次；资格判定复用统一 `dreamLookbackDays` 时间窗，冷却排除 `organize`、`queued`、`cancelled` 及 `episodes === 0` 的完成运行。同时保持 `enabled=false` 时 `Stop` 完全早退不写状态，`enabled=true` 但关闭捕获时仍记录轮次完成标志，并保留 AGY 无工作区门禁。
+- 修复 DSH 自动 Dream 空预检占用冷却与持久化空队列项的问题：将自动候选核验（统一使用 `dreamLookbackDays`，默认 7 天，有显式 `since` 时取较晚者）前移至入队与写冷却之前，并在启动积压检查与实际执行时复用同一时间窗；空批不再持久化 `queued` 记录、不再创建运行操作也不推进冷却，冷却仅在实际认领片段后起算并保留实领 `episodes`（含失败终态）。排队后失去候选或重启恢复的过期自动 `queued` 项直接取消且不调用模型，认领竞争输家结清运行操作并取消，不遗留 `planned` 记录；手动、rebuild 与冷回填原范围保持不变。
+- 统一 Hermes 自动 Dream 的回看窗口、认领与冷却判定：预检与认领共用 `dreamLookbackDays`（默认 7 天，含边界时刻 `createdAt === cutoff`），仅计入同域 `new`/`failed-retryable` 片段且先过滤再截断批量上限；自动请求传入更早的 `since` 时收敛到窗口起点，公开 MCP `trigger=auto` 的空批次兼容返回保持不变。Hermes 内部自动 `dream-prepare` 在域锁内复核同域运行中任务与有效候选，无候选或已有运行任务时直接返回 `{ ok: true, reason: "no_candidates" | "already_running" }`，Python 端在读取 `dreamId` 前识别并跳过空提交与模型调用；冷却计算排除 `organize`、`queued`、`cancelled` 及 `episodes === 0` 的完成运行，保留失败退避。
+- 修复 Hermes 双组投递与捕获结束汇合问题：静态、项目与非项目补充索引在会话状态中分别维护，切换工作区仅重置 `workspace` 组；`render-system-prompt` 与 `pre-llm` 先登记待投递意图并返回票据，仅在 Python 最外层校验最终输出后调用 `confirm-delivery` 确认（失败或未确认时下轮重放重置）；`post_llm_call` 与 `on_session_end` 优先按物理 `session_id`（不以可继承的 `conversation_id` 替代）、Profile 与 `turn_id` 有界汇合且支持乱序/重复去重，缺少稳定轮次标识时跳过捕获并记录 `missing_turn_identity`（不再以时间戳兜底）；`turn-capture` 改用跨进程会话锁按字段合并写入。
+- 修复 AGY 短进程并发写入会话状态时相互覆盖工作区、捕获轮次或待整理标志的问题：按会话加跨进程互斥锁并原子合并更新（不与记忆库锁嵌套），并改为在 Hook 输出流成功刷新后才确认本次投递票据；旧票据会被拒绝，未确认或管道写入失败时下一轮自动按重置重建。
+- 修复 DSH 在 `pre-step` 中使用历史首问而非本轮获准直接用户文本检索的问题，避免旧话题遮住当前查询且空批不再复活旧查询。
+- 修复 AGY 索引候选二次读取拒绝合法 `global/profile` 记录的问题，统一按共享全局类型校验与工作区隔离检查。
+- 修复 Hermes 普通增量刷新忽略 `refreshMinIntervalMs` 冷却，以及普通预算重置将 `urgent` 固定为 `true` 并在折叠时丢失 `refreshedAt` 导致绕过冷却间隔的问题。
+- 修复 DSH、AGY 和 Hermes 在索引重置时可能超出字节预算或把被裁剪条目误记为已可见的问题。重置渲染现在先转义再计量 UTF-8 字节（上限 `min(indexMaxBytes, 4096)`），优先保留失效信息并在清单超限时改用按组标识的整组失效声明，单条过长退化为标题与 ID，持久化来源仅记录实际交付的条目。
+- 修复 Hermes 在静态提示词超过 4000 个字符时跳过整段规则和记忆索引的问题。会话只记录预算内的完整索引条目。
+
 ## [0.5.0] - 2026-12-18
 
 ### Added
@@ -265,7 +307,8 @@ The project is in 0.x development and has not published a stable release.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.2.4...v0.3.0

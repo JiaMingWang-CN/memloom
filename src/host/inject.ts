@@ -14,10 +14,12 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { MemoryConfig } from './config.ts'
 import {
+  DEFAULT_INDEX_MAX_BYTES,
   IndexComposer,
   PROTOCOL_VERSION,
+  currentUserQuery,
+  fitReset,
   renderBaseline,
-  renderReset,
   type MemoryIndexSnapshot,
   type MemoryIndexSourceService,
 } from './indexing.ts'
@@ -29,6 +31,7 @@ import {
   isMemoryIndexSourceKind,
   type MemoryIndexSource,
 } from '../shared/types.ts'
+import type { RecallMode } from '../core/turn-recall.ts'
 
 export type { MemoryIndexMessage }
 
@@ -47,6 +50,7 @@ export interface InjectSettings {
   refreshMaxBytes: number
   refreshResetBytes: number
   refreshMinIntervalMs: number
+  recallMode: RecallMode
 }
 
 /** Options for {@link MemoryIndexInjector}. */
@@ -66,6 +70,7 @@ export function resolveInjectSettings(config?: Partial<MemoryConfig> | null): In
     refreshMaxBytes: config?.refreshMaxBytes ?? 2048,
     refreshResetBytes: config?.refreshResetBytes ?? 8192,
     refreshMinIntervalMs: config?.refreshMinIntervalMs ?? 60_000,
+    recallMode: config?.recallMode ?? 'turn',
   }
 }
 
@@ -136,6 +141,7 @@ export class MemoryIndexInjector {
         refreshResetBytes: this.settings.refreshResetBytes,
         refreshMinIntervalMs: this.settings.refreshMinIntervalMs,
       },
+      indexMaxBytes: this.settings.indexMaxBytes,
       now,
     })
   }
@@ -201,6 +207,25 @@ export class MemoryIndexInjector {
       return await this.admit(payload.agent, payload.step, decision)
     } catch (error) {
       this.logFailure(error)
+      if (
+        decision.messages.length &&
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'MEMORY_UNAVAILABLE'
+      ) {
+        const visible = foldVisibleState([
+          ...surfaceUserMessages(payload.agent),
+          ...decision.messages,
+        ])
+        if (visible?.entries.size)
+          return this.injectReset(
+            payload.agent,
+            decision,
+            { scopeKey: visible.scopeKey, baselineId: 'unavailable', entries: [] },
+            visible,
+          )
+      }
       return decision
     }
   }
@@ -231,7 +256,7 @@ export class MemoryIndexInjector {
 
     if (visible === undefined) {
       if (!hasSurfaceMemory && step === 1) {
-        const built = await this.buildBaselineMessage(agent, history)
+        const built = await this.buildBaselineMessage(agent, decision.messages)
         if (built !== undefined) {
           rememberInjected()
           return { ...decision, messages: [...decision.messages, built.message] }
@@ -245,7 +270,10 @@ export class MemoryIndexInjector {
       }
       // A surface carries memory messages we cannot fold, or compaction wiped
       // a previously injected baseline: never guess, reset.
-      const expected = await this.composer.composeIndex(agent, history)
+      const expected =
+        this.settings.recallMode === 'turn'
+          ? (await this.composer.composeTurnIndex(agent, decision.messages, new Map())).snapshot
+          : await this.composer.composeIndex(agent, decision.messages)
       if (!hasSurfaceMemory && expected === undefined) return decision
       if (expected !== undefined) rememberInjected()
       return this.injectReset(agent, decision, expected, undefined)
@@ -257,13 +285,56 @@ export class MemoryIndexInjector {
     // freshness preference.
     const identity = await this.composer.emptySnapshot(agent)
     if (identity.scopeKey !== visible.scopeKey || identity.baselineId !== visible.baselineId) {
-      const expected = await this.composer.composeIndex(agent, history)
+      let expected: MemoryIndexSnapshot | undefined
+      try {
+        expected = await this.composer.composeIndex(agent, decision.messages)
+      } catch (error) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'MEMORY_STOPPED'
+        )
+          return decision
+        this.logFailure(error)
+        // Do not emit the same reset on every retry while storage is unavailable.
+        if (
+          visible.scopeKey === identity.scopeKey &&
+          visible.baselineId === 'unavailable' &&
+          !visible.entries.size
+        )
+          return decision
+        expected = { ...identity, baselineId: 'unavailable' }
+      }
       return this.injectReset(agent, decision, expected, visible)
     }
 
-    if (!this.settings.refreshIndexOnChange) return decision
-    const expected = await this.composer.composeIndex(agent, history)
-    return this.refresh(decision, expected, visible)
+    if (this.settings.recallMode === 'baseline') {
+      if (!this.settings.refreshIndexOnChange || currentUserQuery(decision.messages) === '') {
+        // Suppress new matches, never safety invalidations.
+        const { snapshot } = await this.composer.composeTurnIndex(agent, [], visible.entries, {
+          includeBaselineUpdates: false,
+        })
+        const target = snapshot ?? identity
+        if (resetInvalidations(visible, target).length > 0)
+          return this.injectReset(agent, decision, target, visible)
+        return decision
+      }
+      const expected = await this.composer.composeIndex(agent, decision.messages)
+      return this.refresh(decision, expected, visible)
+    }
+
+    const { snapshot, matchedIds } = await this.composer.composeTurnIndex(
+      agent,
+      decision.messages,
+      visible.entries,
+      { includeBaselineUpdates: this.settings.refreshIndexOnChange },
+    )
+    const outcome = this.refresher.plan(snapshot, visible)
+    if (outcome.messages.length === 0) return decision
+    const hasTopicHit = matchedIds.size > 0
+    if (!outcome.urgent && !hasTopicHit && outcome.withinInterval) return decision
+    return { ...decision, messages: [...decision.messages, ...outcome.messages] }
   }
 
   /** Admit a due delta/reset; non-urgent changes inside the interval wait for a later request. */
@@ -287,15 +358,16 @@ export class MemoryIndexInjector {
   ): Promise<PreStepDecision> {
     const target = expected ?? (await this.composer.emptySnapshot(agent))
     const invalidations = visible === undefined ? [] : resetInvalidations(visible, target)
-    const text = renderReset(target, invalidations)
+    const resetMaxBytes = Math.min(this.settings.indexMaxBytes, DEFAULT_INDEX_MAX_BYTES)
+    const fitted = fitReset(target, resetMaxBytes, invalidations, 'all')
     const source: MemoryIndexSource = {
       kind: MEMORY_INDEX_SOURCE_KIND,
       form: 'memory-index',
       mode: 'reset',
       protocolVersion: PROTOCOL_VERSION,
-      baselineId: target.baselineId,
-      scopeKey: target.scopeKey,
-      changes: target.entries.map((entry) => ({
+      baselineId: fitted.kept.baselineId,
+      scopeKey: fitted.kept.scopeKey,
+      changes: fitted.kept.entries.map((entry) => ({
         action: 'add' as const,
         memoryId: entry.memoryId,
         contentRevision: entry.contentRevision,
@@ -303,7 +375,7 @@ export class MemoryIndexInjector {
       })),
       invalidations,
     }
-    const message = createUserMessage({ content: [{ type: 'text', text }], source })
+    const message = createUserMessage({ content: [{ type: 'text', text: fitted.text }], source })
     return { ...decision, messages: [...decision.messages, message] }
   }
 

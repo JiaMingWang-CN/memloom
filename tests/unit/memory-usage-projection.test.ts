@@ -141,4 +141,44 @@ describe('memoryUsage projection', () => {
       memoryUsageDefinition.init(),
     )
   })
+
+  it('deduplicates replayed and reset index sources by unique memory id', () => {
+    const resetSource: MemoryIndexSource = {
+      kind: 'memloom',
+      form: 'memory-index',
+      mode: 'reset',
+      protocolVersion: 1,
+      baselineId: 'base-1',
+      scopeKey: 'ws-a',
+      changes: [
+        { action: 'add', memoryId: 'release', contentRevision: 1, digest: 'd1' },
+        { action: 'add', memoryId: 'layout', contentRevision: 1, digest: 'd2' },
+      ],
+      invalidations: [],
+    }
+    const deltaSource: MemoryIndexSource = {
+      kind: 'memloom',
+      form: 'memory-index',
+      mode: 'delta',
+      protocolVersion: 1,
+      baselineId: 'base-1',
+      scopeKey: 'ws-a',
+      changes: [
+        { action: 'add', memoryId: 'layout', contentRevision: 1, digest: 'd2' },
+        { action: 'remove', memoryId: 'old', contentRevision: 1 },
+      ],
+      invalidations: [],
+    }
+    const state = fold([
+      turnStart(1, 1),
+      indexMessage(2, baseline('release')),
+      turnStart(3, 2),
+      indexMessage(4, deltaSource),
+      turnStart(5, 3),
+      indexMessage(6, resetSource),
+      indexMessage(7, baseline('release')),
+    ])
+    const replayed = viewMemoryUsage(state)
+    expect(replayed.totalInjected).toBe(2)
+  })
 })

@@ -9,9 +9,17 @@
  * @module memloom/core/indexing
  */
 import { createHash } from 'node:crypto'
-import type { MemoryIndexChange, MemoryRecord, MemoryType } from '../shared/types.ts'
+import type {
+  MemoryIndexChange,
+  MemoryIndexSource,
+  MemoryRecord,
+  MemoryType,
+} from '../shared/types.ts'
 import type { SearchRequest, SearchResult } from './search.ts'
+import { coversWorklog, isPureGreeting, summarize } from './summary.ts'
 import { botScopeKey, normalizeBotKey } from './workspace.ts'
+
+export { coversWorklog, summarize }
 
 /** Wire protocol version of the memory index source. */
 export const PROTOCOL_VERSION = 1 as const
@@ -82,6 +90,16 @@ export interface MemoryIndexSnapshot {
   entries: IndexEntry[]
 }
 
+/** Named index group used when a whole-group invalidation must be emitted. */
+export type IndexGroup = 'all' | 'workspace' | 'static' | 'shared'
+
+/** Output of {@link fitReset}: rendered text, kept snapshot, and whole-group flag. */
+export interface FitResetResult {
+  text: string
+  kept: MemoryIndexSnapshot
+  wholeGroup: boolean
+}
+
 /** The memory reads the index composer needs. */
 export interface MemoryIndexSourceService {
   activeInScope(workspaceKey: string | null, botKey?: string | null): MemoryRecord[]
@@ -96,15 +114,21 @@ export interface ComposeMemoryIndexInput {
   queryText: string
   indexMaxBytes?: number
   now?: () => Date
+  /** Optional pre-loaded `memoryId -> summary` cache snapshot (no disk I/O in core). */
+  summaries?: ReadonlyMap<string, string>
 }
 
 /** Input accepted by {@link composeStaticMemoryIndex} (global + bot frozen channel). */
 export interface ComposeStaticIndexInput {
+  /** Host limit in Unicode code points, in addition to the UTF-8 byte budget. */
+  indexMaxChars?: number
   service: MemoryIndexSourceService
   botKey: string | null
   queryText: string
   indexMaxBytes?: number
   now?: () => Date
+  /** Optional pre-loaded `memoryId -> summary` cache snapshot (no disk I/O in core). */
+  summaries?: ReadonlyMap<string, string>
 }
 
 /** Input accepted by {@link composeWorkspaceMemoryIndex} (dynamic workspace channel). */
@@ -114,6 +138,8 @@ export interface ComposeWorkspaceIndexInput {
   queryText: string
   indexMaxBytes?: number
   now?: () => Date
+  /** Optional pre-loaded `memoryId -> summary` cache snapshot (no disk I/O in core). */
+  summaries?: ReadonlyMap<string, string>
 }
 
 /**
@@ -161,9 +187,14 @@ export function baselineIdOf(scopeKey: string, indexMaxBytes: number): string {
     .digest('hex')
 }
 
-function entryOf(record: MemoryRecord, priority: number): IndexEntry {
+export function entryOf(
+  record: MemoryRecord,
+  priority: number,
+  summaries?: ReadonlyMap<string, string>,
+): IndexEntry {
   const isWorklog = record.type === 'worklog'
-  const summary = isWorklog ? '' : summaryOf(record.body)
+  const cached = summaries?.get(record.id)?.trim()
+  const summary = summarize(record, cached)
   return {
     memoryId: record.id,
     type: record.type,
@@ -182,17 +213,61 @@ function entryOf(record: MemoryRecord, priority: number): IndexEntry {
   }
 }
 
+/** Whether a worklog carries no substantive title or body (pure greeting/ack). */
+function isEmptyGreetingWorklog(record: MemoryRecord): boolean {
+  return isPureGreeting(record.title) && summarize(record) === ''
+}
+
+/**
+ * Select recent worklogs for the index tail, preferring `daily` over `turn`,
+ * skipping pure-greeting worklogs, and suppressing `turn` worklogs covered by
+ * an active `daily` worklog in the same scope.
+ */
+export function selectRecentWorklogs(
+  candidates: readonly MemoryRecord[],
+  nowMs: number,
+  limit: number,
+): MemoryRecord[] {
+  const worklogs = candidates.filter(
+    (record) => record.type === 'worklog' && !isEmptyGreetingWorklog(record),
+  )
+  const allDailies = worklogs.filter((record) => record.worklogKind === 'daily').sort(byRecentWork)
+  const recent = allDailies.slice(0, limit)
+  if (recent.length < limit) {
+    const turnCutoff = nowMs - RECENT_TURN_WINDOW_DAYS * 86_400_000
+    const recentTurns = worklogs
+      .filter(
+        (record) =>
+          record.worklogKind === 'turn' &&
+          Date.parse(record.createdAt) >= turnCutoff &&
+          !allDailies.some((daily) => coversWorklog(daily, record)),
+      )
+      .sort(byRecentWork)
+      .slice(0, limit - recent.length)
+    recent.push(...recentTurns)
+  }
+  return recent
+}
+
 /** Render one entry's model-visible fields without its list prefix. */
 function entryLine(entry: IndexEntry): string {
   const memoryId = escapeInjection(entry.memoryId)
   const title = escapeInjection(entry.title.replace(/\s+/g, ' ').trim())
+  const summary = escapeInjection(entry.summary)
   if (entry.type === 'worklog') {
-    return `[worklog] ${title} (id: ${memoryId}, rev: ${entry.contentRevision}, date: ${escapeInjection(entry.date ?? '')})`
+    const date = escapeInjection(entry.date ?? '')
+    if (summary === '') {
+      return `[worklog] ${title} (id: ${memoryId}, rev: ${entry.contentRevision}, date: ${date})`
+    }
+    return `[worklog] ${title} (id: ${memoryId}, rev: ${entry.contentRevision}, date: ${date}): ${summary}`
   }
-  return `[${entry.type}] ${title} (id: ${memoryId}, rev: ${entry.contentRevision}): ${escapeInjection(entry.summary)}`
+  if (summary === '') {
+    return `[${entry.type}] ${title} (id: ${memoryId}, rev: ${entry.contentRevision})`
+  }
+  return `[${entry.type}] ${title} (id: ${memoryId}, rev: ${entry.contentRevision}): ${summary}`
 }
 
-function byPreference(left: MemoryRecord, right: MemoryRecord): number {
+export function byPreference(left: MemoryRecord, right: MemoryRecord): number {
   return (
     right.importance - left.importance ||
     right.updatedAt.localeCompare(left.updatedAt) ||
@@ -200,11 +275,11 @@ function byPreference(left: MemoryRecord, right: MemoryRecord): number {
   )
 }
 
-function byRecentWork(left: MemoryRecord, right: MemoryRecord): number {
+export function byRecentWork(left: MemoryRecord, right: MemoryRecord): number {
   return right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id)
 }
 
-function isCurrentWorkspace(record: MemoryRecord, workspaceKey: string | null): boolean {
+export function isCurrentWorkspace(record: MemoryRecord, workspaceKey: string | null): boolean {
   return (
     workspaceKey !== null && record.scope.kind === 'workspace' && record.scope.key === workspaceKey
   )
@@ -244,7 +319,7 @@ function renderBody(entries: readonly IndexEntry[]): string[] {
   return lines
 }
 
-function dropLowestPriorityEntry(entries: readonly IndexEntry[]): IndexEntry[] {
+export function dropLowestPriorityEntry(entries: readonly IndexEntry[]): IndexEntry[] {
   let dropIndex = 0
   let lowest = Number.POSITIVE_INFINITY
   entries.forEach((entry, index) => {
@@ -265,7 +340,7 @@ function renderBaselineRaw(entries: readonly IndexEntry[]): string {
 function renderResetRaw(
   entries: readonly IndexEntry[],
   invalidations: readonly { memoryId: string; contentRevision: number }[],
-  options?: { exitedWorkspace?: boolean },
+  options?: { exitedWorkspace?: boolean; wholeGroup?: IndexGroup },
 ): string {
   const bodyLines = renderBody(entries)
   const parts = ['<system-reminder>', RESET_PREAMBLE]
@@ -275,7 +350,13 @@ function renderResetRaw(
   if (bodyLines.length > 0) {
     parts.push('', ...bodyLines)
   }
-  if (invalidations.length > 0) {
+  if (options?.wholeGroup !== undefined) {
+    parts.push(
+      '',
+      `## 整组失效（组：${options.wholeGroup}）`,
+      `- 此前的 ${options.wholeGroup} 组记忆索引已全部失效，请勿继续依赖旧条目。`,
+    )
+  } else if (invalidations.length > 0) {
     parts.push('', '## 已失效（请勿继续依赖）')
     for (const item of invalidations) {
       parts.push(`- ${escapeInjection(item.memoryId)} (rev: ${item.contentRevision})`)
@@ -285,16 +366,90 @@ function renderResetRaw(
   return parts.join('\n')
 }
 
+/**
+ * Fit a full reset inside `maxBytes` (UTF-8, after escaping).
+ *
+ * Invalidations and frame text always take priority. If the per-entry
+ * invalidation list itself cannot fit, a fixed-length whole-group invalidation
+ * declaration naming `group` replaces it and `wholeGroup` is returned as `true`.
+ * Entries are then added in priority order; if an entry exceeds remaining space
+ * it degrades to title + id (empty summary), and is omitted if it still does
+ * not fit. `kept.entries` contains strictly the entries rendered in `text`.
+ */
+export function fitReset(
+  target: MemoryIndexSnapshot,
+  maxBytes: number,
+  invalidations: MemoryIndexSource['invalidations'],
+  group: IndexGroup,
+  options?: { exitedWorkspace?: boolean },
+): FitResetResult {
+  const baseOptions = options?.exitedWorkspace === true ? { exitedWorkspace: true as const } : {}
+  const emptyWithInvalidations = renderResetRaw([], invalidations, baseOptions)
+  const wholeGroup =
+    invalidations.length > 0 && Buffer.byteLength(emptyWithInvalidations, 'utf8') > maxBytes
+  const renderOptions = wholeGroup ? { ...baseOptions, wholeGroup: group } : baseOptions
+  const render = (entries: readonly IndexEntry[]): string =>
+    renderResetRaw(entries, invalidations, renderOptions)
+
+  const indexed = target.entries.map((entry, index) => ({ entry, index }))
+  // Highest priority first; preserve original order on ties.
+  indexed.sort(
+    (left, right) => right.entry.priority - left.entry.priority || left.index - right.index,
+  )
+
+  const selected = new Map<number, IndexEntry>()
+  const buildOrdered = (): IndexEntry[] =>
+    indexed
+      .filter(({ index }) => selected.has(index))
+      .sort((left, right) => left.index - right.index)
+      .map(({ index }) => selected.get(index)!)
+
+  for (const { entry, index } of indexed) {
+    selected.set(index, entry)
+    if (Buffer.byteLength(render(buildOrdered()), 'utf8') <= maxBytes) {
+      continue
+    }
+    if (entry.summary !== '') {
+      const degraded: IndexEntry = { ...entry, summary: '' }
+      selected.set(index, degraded)
+      if (Buffer.byteLength(render(buildOrdered()), 'utf8') <= maxBytes) {
+        continue
+      }
+    }
+    selected.delete(index)
+  }
+
+  const keptEntries = buildOrdered()
+  return {
+    text: render(keptEntries),
+    kept: {
+      baselineId: target.baselineId,
+      scopeKey: target.scopeKey,
+      entries: keptEntries,
+    },
+    wholeGroup,
+  }
+}
+
 /** Render a complete baseline inside the fixed reminder frame, optionally fitting `maxBytes`. */
 export function renderBaseline(snapshot: MemoryIndexSnapshot, maxBytes?: number): string {
+  return maxBytes === undefined
+    ? renderBaselineRaw(snapshot.entries)
+    : fitBaseline(snapshot, maxBytes).text
+}
+
+/** Return the exact snapshot represented by the budgeted baseline. */
+export function fitBaseline(
+  snapshot: MemoryIndexSnapshot,
+  maxBytes: number,
+): { text: string; kept: MemoryIndexSnapshot } {
   let entries = snapshot.entries
   let text = renderBaselineRaw(entries)
-  if (maxBytes === undefined) return text
   while (entries.length > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
     entries = dropLowestPriorityEntry(entries)
     text = renderBaselineRaw(entries)
   }
-  return text
+  return { text, kept: { ...snapshot, entries } }
 }
 
 /** Render a full reset, listing the invalidated previous versions and optionally fitting `maxBytes`. */
@@ -304,14 +459,8 @@ export function renderReset(
   invalidations: readonly { memoryId: string; contentRevision: number }[] = [],
   options?: { exitedWorkspace?: boolean },
 ): string {
-  let entries = snapshot.entries
-  let text = renderResetRaw(entries, invalidations, options)
-  if (maxBytes === undefined) return text
-  while (entries.length > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
-    entries = dropLowestPriorityEntry(entries)
-    text = renderResetRaw(entries, invalidations, options)
-  }
-  return text
+  if (maxBytes === undefined) return renderResetRaw(snapshot.entries, invalidations, options)
+  return fitReset(snapshot, maxBytes, [...invalidations], 'all', options).text
 }
 
 /** Render a delta message from changes and snapshot entries indexed by memory id. */
@@ -394,14 +543,14 @@ export function composeMemoryIndex(input: ComposeMemoryIndexInput): MemoryIndexS
     .filter((record) => record.scope.kind === 'global' && record.type === 'profile')
     .sort(byPreference)
     .slice(0, HIGH_PROFILE_LIMIT)
-  for (const record of profiles) chosen.set(record.id, entryOf(record, 105))
+  for (const record of profiles) chosen.set(record.id, entryOf(record, 105, input.summaries))
 
   const preferences = active
     .filter((record) => record.scope.kind === 'global' && record.type === 'preference')
     .sort(byPreference)
     .slice(0, HIGH_PREFERENCE_LIMIT)
   for (const record of preferences) {
-    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 100))
+    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 100, input.summaries))
   }
 
   const lessons = active
@@ -414,7 +563,7 @@ export function composeMemoryIndex(input: ComposeMemoryIndexInput): MemoryIndexS
     .sort(byPreference)
     .slice(0, HIGH_LESSON_LIMIT)
   for (const record of lessons) {
-    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 95))
+    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 95, input.summaries))
   }
 
   const query = input.queryText.trim()
@@ -437,36 +586,18 @@ export function composeMemoryIndex(input: ComposeMemoryIndexInput): MemoryIndexS
       }
       if (record.status !== 'active') continue
       if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= nowMs) continue
-      chosen.set(record.id, entryOf(record, 50))
+      chosen.set(record.id, entryOf(record, 50, input.summaries))
       related += 1
     }
   }
 
-  const recent = active
-    .filter(
-      (record) =>
-        record.type === 'worklog' &&
-        record.worklogKind === 'daily' &&
-        isCurrentWorkspace(record, workspaceKey),
-    )
-    .sort(byRecentWork)
-    .slice(0, RECENT_TURN_LIMIT)
-  if (recent.length < RECENT_TURN_LIMIT) {
-    const turnCutoff = nowMs - RECENT_TURN_WINDOW_DAYS * 86_400_000
-    const recentTurns = active
-      .filter(
-        (record) =>
-          record.type === 'worklog' &&
-          record.worklogKind === 'turn' &&
-          isCurrentWorkspace(record, workspaceKey) &&
-          Date.parse(record.createdAt) >= turnCutoff,
-      )
-      .sort(byRecentWork)
-      .slice(0, RECENT_TURN_LIMIT - recent.length)
-    recent.push(...recentTurns)
-  }
+  const recent = selectRecentWorklogs(
+    active.filter((record) => isCurrentWorkspace(record, workspaceKey)),
+    nowMs,
+    RECENT_TURN_LIMIT,
+  )
   for (const record of recent) {
-    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30))
+    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30, input.summaries))
   }
 
   let entries = [...chosen.values()]
@@ -512,7 +643,7 @@ export function composeStaticMemoryIndex(input: ComposeStaticIndexInput): Memory
     .filter((record) => record.scope.kind === 'global' && record.type === 'profile')
     .sort(byPreference)
     .slice(0, HIGH_PROFILE_LIMIT)
-  for (const record of profiles) chosen.set(record.id, entryOf(record, 105))
+  for (const record of profiles) chosen.set(record.id, entryOf(record, 105, input.summaries))
 
   // 2. Global preference (priority 100, max 5)
   const preferences = active
@@ -520,7 +651,7 @@ export function composeStaticMemoryIndex(input: ComposeStaticIndexInput): Memory
     .sort(byPreference)
     .slice(0, HIGH_PREFERENCE_LIMIT)
   for (const record of preferences) {
-    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 100))
+    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 100, input.summaries))
   }
 
   // 3. Current bot memories
@@ -533,7 +664,7 @@ export function composeStaticMemoryIndex(input: ComposeStaticIndexInput): Memory
       .sort(byPreference)
       .slice(0, BOT_HIGH_RULE_LIMIT)
     for (const record of botHighRules) {
-      if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 92))
+      if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 92, input.summaries))
     }
 
     const query = input.queryText.trim()
@@ -559,7 +690,7 @@ export function composeStaticMemoryIndex(input: ComposeStaticIndexInput): Memory
         if (record.scope.kind !== 'bot' || record.scope.key !== normalizedBotKey) continue
         if (record.status !== 'active') continue
         if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= nowMs) continue
-        chosen.set(record.id, entryOf(record, 50))
+        chosen.set(record.id, entryOf(record, 50, input.summaries))
         relatedCount += 1
       }
     }
@@ -572,37 +703,24 @@ export function composeStaticMemoryIndex(input: ComposeStaticIndexInput): Memory
         )
         .sort(byPreference)
         .slice(0, BOT_RELATED_LIMIT - relatedCount)
-      for (const record of remainingBot) chosen.set(record.id, entryOf(record, 50))
+      for (const record of remainingBot) chosen.set(record.id, entryOf(record, 50, input.summaries))
     }
 
-    const botRecent = botActive
-      .filter((record) => record.type === 'worklog' && record.worklogKind === 'daily')
-      .sort(byRecentWork)
-      .slice(0, BOT_RECENT_WORKLOG_LIMIT)
-    if (botRecent.length < BOT_RECENT_WORKLOG_LIMIT) {
-      const turnCutoff = nowMs - RECENT_TURN_WINDOW_DAYS * 86_400_000
-      const botTurns = botActive
-        .filter(
-          (record) =>
-            record.type === 'worklog' &&
-            record.worklogKind === 'turn' &&
-            Date.parse(record.createdAt) >= turnCutoff,
-        )
-        .sort(byRecentWork)
-        .slice(0, BOT_RECENT_WORKLOG_LIMIT - botRecent.length)
-      botRecent.push(...botTurns)
-    }
+    const botRecent = selectRecentWorklogs(botActive, nowMs, BOT_RECENT_WORKLOG_LIMIT)
     for (const record of botRecent) {
-      if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30))
+      if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30, input.summaries))
     }
   }
 
   let entries = [...chosen.values()]
   const snapshot: MemoryIndexSnapshot = { baselineId, scopeKey, entries }
-  while (
-    entries.length > 0 &&
-    Buffer.byteLength(renderBaseline(snapshot), 'utf8') > indexMaxBytes
-  ) {
+  while (entries.length > 0) {
+    const text = renderBaseline(snapshot)
+    if (
+      Buffer.byteLength(text, 'utf8') <= indexMaxBytes &&
+      (input.indexMaxChars === undefined || Array.from(text).length <= input.indexMaxChars)
+    )
+      break
     entries = dropLowestPriorityEntry(entries)
     snapshot.entries = entries
   }
@@ -643,7 +761,7 @@ export function composeWorkspaceMemoryIndex(
     .filter((record) => record.type === 'lesson' && (record.pinned || record.importance >= 0.8))
     .sort(byPreference)
     .slice(0, WORKSPACE_HIGH_LESSON_LIMIT)
-  for (const record of lessons) chosen.set(record.id, entryOf(record, 95))
+  for (const record of lessons) chosen.set(record.id, entryOf(record, 95, input.summaries))
 
   // 2. Request-relevant workspace lesson/wiki (priority 50, max 5)
   const query = input.queryText.trim()
@@ -669,31 +787,15 @@ export function composeWorkspaceMemoryIndex(
       if (!isCurrentWorkspace(record, workspaceKey)) continue
       if (record.status !== 'active') continue
       if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= nowMs) continue
-      chosen.set(record.id, entryOf(record, 50))
+      chosen.set(record.id, entryOf(record, 50, input.summaries))
       related += 1
     }
   }
 
   // 3. Recent workspace worklogs (priority 30, max 3)
-  const recent = active
-    .filter((record) => record.type === 'worklog' && record.worklogKind === 'daily')
-    .sort(byRecentWork)
-    .slice(0, RECENT_TURN_LIMIT)
-  if (recent.length < RECENT_TURN_LIMIT) {
-    const turnCutoff = nowMs - RECENT_TURN_WINDOW_DAYS * 86_400_000
-    const recentTurns = active
-      .filter(
-        (record) =>
-          record.type === 'worklog' &&
-          record.worklogKind === 'turn' &&
-          Date.parse(record.createdAt) >= turnCutoff,
-      )
-      .sort(byRecentWork)
-      .slice(0, RECENT_TURN_LIMIT - recent.length)
-    recent.push(...recentTurns)
-  }
+  const recent = selectRecentWorklogs(active, nowMs, RECENT_TURN_LIMIT)
   for (const record of recent) {
-    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30))
+    if (!chosen.has(record.id)) chosen.set(record.id, entryOf(record, 30, input.summaries))
   }
 
   let entries = [...chosen.values()]

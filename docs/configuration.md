@@ -27,9 +27,10 @@ memloom 的配置项及其默认值定义在共享内核 `src/core/config.ts` �
 | `requestDedupeTtlMs` | `86400000` | 请求级去重 TTL（毫秒，约 24 小时）。 |
 | `dreamProcessingTimeoutMs` | `600000` | 处理中 episode 的崩溃遗留超时（毫秒，10 分钟）。 |
 | `refreshIndexOnChange` | `false` | 会话中记忆变化时是否增量刷新索引；默认关闭。 |
-| `refreshMinIntervalMs` | `60000` | 非紧急索引增量的最小间隔（毫秒）。 |
+| `refreshMinIntervalMs` | `60000` | 非紧急索引增量与普通预算重置的最小间隔（毫秒）；移除/失效类变更不受此冷却限制。 |
 | `refreshMaxBytes` | `2048` | 单条索引增量的字节预算。 |
 | `refreshResetBytes` | `8192` | 同一基线周期累计增量达到后改用完整 reset 的字节阈值。 |
+| `recallMode` | `turn` | 召回模式：`turn`（默认，按本轮获准用户请求补充新命中并保留仍有效历史，下轮生效）或 `baseline`（仅保留原基线与可选库变更刷新）。已在 DSH 设置、Memloom Desktop 宿主配置、AGY `memory_config`、Hermes `/memloom config set recallMode` 与 `hermes memloom config set --recall-mode` 暴露；切回 `baseline` 不会自动授权后台模型调用。 |
 | `worklogCapture` | `significant` | worklog 捕获策略：`significant` 只在有文件变更、交付、用户纠正或明确完成结果时生成 `worklog(turn)`（子代理不生成）；`off` 同时停止 `worklog(turn)` 捕获与 Dream 阶段产出 `worklog` 提案。 |
 | `worklogRetentionDays` | `90` | `worklog(turn)` 保留天数，到期转 `archived`。 |
 | `episodeRetentionDays` | `30` | 已处理 episode 保留天数，之后物理删除。 |

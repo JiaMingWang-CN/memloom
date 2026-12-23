@@ -30,16 +30,19 @@ export interface RefreshOutcome {
 /** Options for {@link IndexRefresher}. */
 export interface IndexRefresherOptions {
   budget: IndexBudget
+  indexMaxBytes?: number
   now?: () => Date
 }
 
 /** Plan and track delta/reset injections for one session. */
 export class IndexRefresher {
   private readonly budget: IndexBudget
+  private readonly indexMaxBytes: number | undefined
   private readonly now: () => Date
 
   constructor(options: IndexRefresherOptions) {
     this.budget = options.budget
+    this.indexMaxBytes = options.indexMaxBytes
     this.now = options.now ?? (() => new Date())
   }
 
@@ -60,6 +63,7 @@ export class IndexRefresher {
       target,
       budget: this.budget,
       now: this.now(),
+      ...(this.indexMaxBytes === undefined ? {} : { indexMaxBytes: this.indexMaxBytes }),
     })
     if (planned.mode === 'none' || planned.source === undefined) {
       return {

@@ -366,6 +366,32 @@ const updateConfigSchema = z
   })
   .strict()
 
+const summaryRouteSchema = z
+  .object({
+    host: z.string(),
+    profile: z.string(),
+    root: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    destination: z.string(),
+  })
+  .strict()
+
+const summaryConsentGetSchema = z
+  .object({
+    clientId: nonEmptyId,
+    route: summaryRouteSchema,
+  })
+  .strict()
+
+const summaryConsentSetSchema = z
+  .object({
+    clientId: nonEmptyId,
+    route: summaryRouteSchema,
+    enabled: z.boolean(),
+  })
+  .strict()
+
 const aggregateSearchSchema = z
   .object({
     query: z.string().optional(),
@@ -677,6 +703,12 @@ export function createDesktopIpcHandlers(
     ),
     [IPC_CHANNELS.memoryUpdateConfig]: makeValidatedHandler(updateConfigSchema, async (input) =>
       ok(await service.updateConfig(input.clientId, input.patch as Partial<MemoryConfig>)),
+    ),
+    [IPC_CHANNELS.summaryConsentGet]: makeValidatedHandler(summaryConsentGetSchema, async (input) =>
+      ok(await service.getSummaryConsentStatus(input.clientId, input.route)),
+    ),
+    [IPC_CHANNELS.summaryConsentSet]: makeValidatedHandler(summaryConsentSetSchema, async (input) =>
+      ok(await service.setSummaryConsent(input.clientId, input.route, input.enabled)),
     ),
 
     [IPC_CHANNELS.aggregateSearch]: makeValidatedHandler(aggregateSearchSchema, async (input) => {

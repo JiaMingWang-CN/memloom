@@ -25,7 +25,7 @@ Memloom MCP 采用 `prepare → 提炼 → commit` 两阶段整理。Dream 提�
    - 仔细阅读返回的 `systemPrompt` 与 `userPrompt`，仅依据本次提供的 `episodes` 提炼长期知识，严禁引入外部臆测或未验证细节。
    - **宁缺毋滥**：若片段仅包含常规执行、一次性状态快照、瞬时工具报错/重试（`UNKNOWN`、`FS_NOT_FOUND`、`FS_EDIT_NOT_FOUND`、`SEARCH_FAILED`、`WEB_PROVIDER_ERROR` 等）、已中止/未完成任务、未验证猜想，或与 `## Related memories`（含 `pending` 提案）重复，直接输出空数组 `memories: []`。
    - 当配置 `worklogCapture: "off"` 时，`systemPrompt` 与 `outputSchema` 会禁止 `worklog` 类型，严禁输出 `worklog` 提案。
-   - 每条提案必须包含 `type`（允许集合内，含 `profile`）、简短 `title`、精炼 Markdown `body`、`confidence`（0–1）、`importance`（0–1）以及完整的 `sourceEpisodeIds`（不可截断 ID）。在 Hermes 多作用域模式下，可按内容语义附带 `scope`（`global` 仅限 `profile`/`preference`，`bot` 为当前 Bot 专属，`workspace` 为跨 Bot 共享项目知识），严禁跨作用域 `supersedes`。
+   - 每条提案必须包含 `type`（允许集合内，含 `profile`）、简短 `title`、精炼 Markdown `body`、`confidence`（0–1）、`importance`（0–1）以及完整的 `sourceEpisodeIds`（不可截断 ID）。可附带可选的简短单句 `summary`（保留关键条件、数字与禁止事项；不确定时省略，切勿臆造）。在 Hermes 多作用域模式下，可按内容语义附带 `scope`（`global` 仅限 `profile`/`preference`，`bot` 为当前 Bot 专属，`workspace` 为跨 Bot 共享项目知识），严禁跨作用域 `supersedes`。
    - 严禁输出密钥、密码、Token、源码大段粘贴或已自动加载的 `AGENTS.md` / `README` 内容。
 3. **提交阶段**：调用 `memory_dream_commit` 传入 `dreamId` 与 `memories`：
    - 若返回强密钥或字段校验错误，`dreamId` 仍保持 `running` 状态，可修正脱敏后原地重新调用 `memory_dream_commit` 重试。
@@ -40,7 +40,7 @@ Memloom MCP 采用 `prepare → 提炼 → commit` 两阶段整理。Dream 提�
 
 ## 自动整理（`autoDream`）与定时自动化
 
-- **AGY**：当 `autoDream: true` 时，`Stop` Hook 捕获到新片段后会标记待整理状态；满足冷却间隔 `autoDreamMinIntervalMs` 后，下次 `PreInvocation` 会注入 `<system-reminder>` 提醒主代理派生指定 `dreamSubagentModel` 档位的后台子代理运行流程 A；也可结合 AGY 原生 `/automation` 定时触发本技能。
+- **AGY**：当 `autoDream: true` 时，`Stop` Hook 捕获到新片段后会标记对应域待检查；即使片段是在开启 `autoDream` 前或其他会话中捕获的，下一次符合条件的 `PreInvocation` 也会核对当前工作区存量（按数据根与工作区串行去重提醒），满足冷却间隔 `autoDreamMinIntervalMs` 后未认领积压会重新提醒并注入 `<system-reminder>`，指导主代理派生指定 `dreamSubagentModel` 档位的后台子代理运行流程 A；也可结合 AGY 原生 `/automation` 定时触发本技能。
 - **Hermes**：当 `autoDream: true` 时，插件会在主会话正常结束（`on_session_end`）后通过 `ctx.llm`（`auxiliary.memloom_dream`）在后台自动运行两阶段整理（无工作区时自动以当前 `bot` 作用域运行）；也可由用户通过 `/memloom dream run [--scope bot|workspace]` 手动触发，并通过 `hermes memloom config` 或 `/memloom config` 调整模型与思考强度。
 
 ## 撤销提示

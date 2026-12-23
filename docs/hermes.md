@@ -10,6 +10,8 @@ memloom 的 Hermes Agent 适配采用「薄原生插件 + 复用共享内核 Std
 - **不抢占 `memory.provider` 槽位**：一期以通用插件形式运行，可与 Hermes 内置 `MEMORY.md` / `USER.md` 或其它外部记忆插件共存。
 - **Python 插件层**：`.hermes-plugin/` 基于 Python 3.11+，无必装的第三方 pip 依赖（配置流程优先使用已安装的 PyYAML，缺失时使用标准库回退），负责注册生命周期钩子、安全门禁、`/memloom` 斜杠命令、`hermes memloom` CLI 命令、共享 Skills 与 `memloom_dream` 辅助任务槽位。
 
+Hermes 对单个静态提示词区段设有 4000 字符上限。Memloom 先为规则和分隔符预留空间，再按优先级保留同时满足剩余字符数及 `indexMaxBytes` 字节限制的完整索引条目。若没有条目能放入，则只注入规则。省略的记忆仍可通过 `memory_search` 检索。
+
 ## 多 Profile（Bot）三层作用域与双域存储
 
 Hermes 支持多 Profile（Bots）并行协作。memloom 在 Hermes 上提供 `global` / `bot` / `workspace` 三层作用域，并采用两库双域存储策略：
@@ -29,13 +31,13 @@ Hermes 支持多 Profile（Bots）并行协作。memloom 在 Hermes 上提供 `g
 
 ### 通过 Memloom Desktop 安装
 
-安装 Memloom Desktop 0.5.0 后，在「宿主配置」选择 Hermes 默认或命名 Profile，再选择「安装」。Desktop 将插件本体安装到 `<HERMES_ROOT>/plugins/memloom`，并在选中的 Profile 中配置 MCP。若 Hermes CLI 无法精确定位 Profile，或只搜索 Profile 自己的插件目录而找不到共享插件，请根据操作提示核对所选 Profile 的钩子和 `/memloom` 命令是否已启用。MCP 配置仍可写入。
+安装 Memloom Desktop 0.6.0 后，在「宿主配置」选择 Hermes 默认或命名 Profile，再选择「安装」。Desktop 将插件本体安装到 `<HERMES_ROOT>/plugins/memloom`，并在选中的 Profile 中配置 MCP。若 Hermes CLI 无法精确定位 Profile，或只搜索 Profile 自己的插件目录而找不到共享插件，请根据操作提示核对所选 Profile 的钩子和 `/memloom` 命令是否已启用。MCP 配置仍可写入。
 
 使用 Desktop 管理旧版 Hermes 库前，先在对应 Hermes Profile 启动双域版本的 memloom 完成备份和迁移。逐个处理仍使用旧库存储的 Profile。Desktop 显示的是自动发现的双域文件，请先与 Hermes 实际使用的路径核对。已发布的 `v0.4.0` 缺少独立 Hermes ZIP，Desktop 的在线批量更新会跳过该目标。详见 [桌面端指南](desktop.md)。
 
 ### 1. 下载或构建 Hermes 插件产物
 
-下载 [memloom-hermes-plugin-0.5.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/memloom-hermes-plugin-0.5.0.zip)，将压缩包中的 `.hermes-plugin/` 和 `dist/` 解压到目标 Profile 的 `plugins/memloom/` 下，即可跳过源码构建和目录挂载，继续启用和配置插件。
+下载 [memloom-hermes-plugin-0.6.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-hermes-plugin-0.6.0.zip)，将压缩包中的 `.hermes-plugin/` 和 `dist/` 解压到目标 Profile 的 `plugins/memloom/` 下，即可跳过源码构建和目录挂载，继续启用和配置插件。
 
 手动安装时，先在仓库根目录执行以下命令。当前源码构建需要 Node.js `^24.22.3 || >=26.13.1`，Hermes 原生插件运行需要 Python `>=3.11`。
 
@@ -124,20 +126,23 @@ memloom 在 Hermes 中按严格顺序注册了两个 `pre_tool_call` 钩子（�
 
 > **导入前检查共享范围**。命令行等价用法为 `hermes memloom import-user-md [--path <abs-path>]`。两个入口均不接受 `--scope`。新记录标题固定为 `User Profile (USER.md)`，成功写入后立即生效，同一共享库中的其他 Bot 也可召回。文件不会被拆成待审提案。重复执行可能返回已有记录，不会持续同步源文件。
 
+模型调用 `memory_status` 仅获得当前域的计数和脱敏状态。人工诊断与模型响应分开。自动整理在同一作用域已有运行任务时不重复认领。动态补充索引只登记实际放入预算的条目，在纯确认或没有新增命中的轮次也检查旧条目失效。
+
 ## 动静分离注入、异步捕获与多作用域后台 `autoDream`
 
-- **动静分离上下文注入（保护 KV Prompt Cache）**：
-  - **静态层**。`register_system_prompt_section` 调用 `render-system-prompt`，冻结规则、全局画像与偏好（各最多 5 条）、当前 Bot 的高优规则（最多 4 条）、相关记忆（最多 4 条）和最近工作（最多 2 条）。条数受字节预算约束。
-  - **动态层**。`pre_llm_call` 仅注入当前工作区的高优 Lesson（最多 4 条）、相关 Lesson 与 Wiki（最多 5 条）及最近工作（最多 3 条）。切换或离开工作区时，即使 `refreshIndexOnChange=false` 也会作废旧索引。新工作区使用新基线。
-- **后台异步捕获（支持无工作区 `bot` 捕获）**：`post_llm_call` 在后台线程中异步捕获主会话轮次并脱敏写入 `episodes` 与条件 `worklog(turn)`；存在有效工作区时写入 `workspace` 作用域，无工作区会话自动写入当前 `bot` 作用域；严格白名单提取工具名/成败/错误码/涉及文件（绝不提取 `thinking` 或原始工具大文本），过滤 `mcp__memloom__*` 自身调用、子代理、cron、中断轮次与纯瞬态报错，并通过 `session_cursors` 按 `(sessionId, turnId)` 去重。缺少稳定轮次 ID 时使用时间戳，不能保证重复回调自动合并。
+- **动静分离注入与双组投递确认（保护 KV Prompt Cache）**：
+  - **静态层**。`register_system_prompt_section` 调用 `render-system-prompt`，使用精简安全规则（目标约 500 码点；文件缺失、超 4000 码点或缺少安全语义时回退内置精简安全规则，不机械截断），并冻结全局画像与偏好（各最多 5 条）、当前 Bot 的高优规则（最多 4 条）、相关记忆（最多 4 条）和最近工作（最多 2 条）。条数按 Unicode 码点与 `indexMaxBytes` 双重预算约束；仅当最终拼接内容未超过 4000 码点且包含索引时，Python 侧才调用 `confirm-delivery` 确认静态票据。
+  - **动态层**。`pre_llm_call` 默认使用按轮召回（`recallMode: "turn"`，可通过 `hermes memloom config set --recall-mode baseline` 切换回旧触发频率），接受可选 `turn_id` / `turnId`，严格按物理 `session_id`（不凭共享 `conversation_id` 继承其他物理会话的索引或工作区绑定）隔离会话状态。静态、项目（`workspace`）与非项目补充（`supplemental`，含动态命中的 `global` 与当前 `bot`）三组独立保存与折叠：纯确认、空白消息和同轮重入跳过普通查询，受 500 ms 软查询预算、5 轮补发与单组 64 ID 重置约束，静态回调不永久压制当轮动态命中；切换或离开工作区时，即使 `refreshIndexOnChange=false` 也仅作废 `workspace` 组而不重写静态层或补充组。重置按 `min(indexMaxBytes, 4096)` 字节上限先转义再计量，优先保留失效信息（超限时改用 `workspace` 组整体失效声明），单条过长退化为标题与 ID；仅在 Python 校验输出非空后调用 `confirm-delivery` 确认，失败或未确认时下轮重放重置。
+- **后台异步捕获与单次汇合（支持无工作区 `bot` 捕获）**：`post_llm_call` 在后台线程中异步捕获主会话轮次并脱敏写入 `episodes` 与条件 `worklog(turn)`；存在有效工作区时写入 `workspace` 作用域，无工作区会话自动写入当前 `bot` 作用域；严格白名单提取工具名/成败/错误码/涉及文件（绝不提取 `thinking` 或原始工具大文本），过滤 `mcp__memloom__*` 自身调用、子代理、cron、中断轮次与纯瞬态报错，并通过 `session_cursors` 按 `(sessionId, turnId)` 去重。轮次标识仅接受 `turn_id`/`turnId` 或稳定的 `message_id`/`source_seq`/`event_seq`（不再使用时间戳兜底或单独依赖 `task_id`），缺失时跳过捕获并记录 `missing_turn_identity`。`post_llm_call` 与 `on_session_end` 按规范化 Profile、物理 `session_id`（不优先使用可继承的 `conversation_id`）和 `turn_id` 有界汇合且支持乱序到达、重复去重；无 `turn_id` 的中断/失败关停不配对触发，合格的仅会话结束事件只等待该会话已登记的在途捕获后核对持久积压。会话元数据通过跨进程会话锁按字段合并写入。
 - **后台两阶段多作用域 Dream（`ctx.llm` + `auxiliary.memloom_dream`）**：
   - 插件注册自有辅助任务槽位 `memloom_dream`，由 `on_session_end`（仅 `completed && !failed && !interrupted` 的主会话）或 `/memloom dream run` 在后台线程异步执行。
   - `dream-check` / `dream-prepare` / `dream-commit` 支持同时分流 `bot` 与 `workspace` 作用域，画像只写入 `global`，偏好可写入 `global` 或 `bot`，并按 `(hermes_home, scope_key)` 持有非阻塞单飞锁与独立冷却窗口，防止同作用域并发重入或跨 Bot 互相阻塞。
+  - 自动整理预检与认领共用 `dreamLookbackDays`（默认 7 天，含 `createdAt === cutoff` 边界）与 `new`/`failed-retryable` 资格谓词，先过滤再按批量上限截取，首批默认阈值 3 条。内部自动 `dream-prepare` 在域锁内复核同域运行中任务与候选，无候选或已有运行中任务时直接返回 `no_candidates` / `already_running`，Python 端在读取 `dreamId` 前短路跳过空提交与模型调用；公开 MCP `trigger=auto` 的空批次兼容约定保持不变。冷却计算排除 `organize`、`queued`、`cancelled` 及 `episodes === 0` 的完成空运行，并保留失败退避。
   - Dream 默认生成待审提案。开启 `autoAcceptProposals` 时会尝试自动接受，仍处于 `pending` 的记录可用 `/memloom review` 审阅。MCP Organize 仍需人工审阅。后台模型调用失败时会尝试通过 `dream-fail` 释放认领的片段。
 
 ### 配置后台 Dream 的模型、提供商与思考强度
 
-`hermes memloom config set` 接受 `--auto-dream`、`--dream-mode`、`--dream-provider`、`--dream-model` 和 `--dream-reasoning-effort`。其他可编辑项使用 `/memloom config set <key> <value>` 或 MCP `memory_config`（后台每次调用 `ctx.llm` 前会自动检测 `config.json` 与 `config.yaml` 的差异并同步）：
+`hermes memloom config set` 接受 `--auto-dream`、`--dream-mode`、`--dream-provider`、`--dream-model`、`--dream-reasoning-effort` 和 `--recall-mode`（`turn` / `baseline`）。其他可编辑项使用 `/memloom config set <key> <value>` 或 MCP `memory_config`（后台每次调用 `ctx.llm` 前会自动检测 `config.json` 与 `config.yaml` 的差异并同步）：
 
 ```bash
 # 查看当前 Dream 与 auxiliary.memloom_dream 配置

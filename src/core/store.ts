@@ -1727,7 +1727,13 @@ export class MemoryStore {
       const nowIso = this.nowIso()
       for (const id of ids) {
         const current = this.episodes.get(id)
-        if (current === undefined) continue
+        if (
+          current === undefined ||
+          current.status !== 'processing' ||
+          current.dreamId !== dreamId
+        ) {
+          continue
+        }
         await this.episodes.put(id, {
           ...current,
           status: 'processed',
@@ -1745,7 +1751,13 @@ export class MemoryStore {
       const nowIso = this.nowIso()
       for (const id of ids) {
         const current = this.episodes.get(id)
-        if (current === undefined) continue
+        if (
+          current === undefined ||
+          current.status !== 'processing' ||
+          current.dreamId !== dreamId
+        ) {
+          continue
+        }
         await this.episodes.put(id, {
           ...current,
           status: 'skipped',
@@ -1762,7 +1774,13 @@ export class MemoryStore {
       this.assertReady()
       for (const id of ids) {
         const current = this.episodes.get(id)
-        if (current === undefined || current.status !== 'processing') continue
+        if (
+          current === undefined ||
+          current.status !== 'processing' ||
+          current.dreamId !== dreamId
+        ) {
+          continue
+        }
         await this.episodes.put(id, {
           ...current,
           status: 'failed-retryable',

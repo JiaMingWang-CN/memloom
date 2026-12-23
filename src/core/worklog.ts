@@ -10,7 +10,10 @@
 import type { MemoryConfig } from './config.ts'
 import { redactSecrets } from './redact.ts'
 import type { MemoryStore } from './store.ts'
+import { coversWorklog, stripAckPrefix } from './summary.ts'
 import type { EpisodeKind, EpisodeRecord, MemoryRecord, MemoryScope } from '../shared/types.ts'
+
+export { coversWorklog }
 
 /**
  * Episode summary handed to the worklog builder and the dream queue. It carries
@@ -127,13 +130,13 @@ function splitSentencePieces(line: string): string[] {
   return pieces
 }
 
-/** Remove common lead-in labels such as `已完成：` or `结论：`. */
+/** Remove common lead-in labels and standalone acknowledgement prefixes. */
 function stripLeadIn(text: string): string {
-  let candidate = text.trim()
+  let candidate = stripAckPrefix(text)
   candidate = candidate.replace(/^已完成\s*[：:]?\s*/, '')
   candidate = candidate.replace(/^(?:结论|总结|摘要|结果|完成情况)\s*[：:]\s*/, '')
   candidate = candidate.replace(/^(?:summary|result|conclusion)\s*[：:]\s*/i, '')
-  return candidate.trim()
+  return stripAckPrefix(candidate)
 }
 
 /** Collapse whitespace and drop trailing commas/colons from a title. */

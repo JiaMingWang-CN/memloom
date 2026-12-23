@@ -5,15 +5,84 @@
  * and workspace anchor metadata across short-lived AGY Hook processes.
  * @module memloom/agy/session-state
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import type { Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { normalizeWorkspaceKey } from '../core/workspace.ts'
 import type { MemoryIndexSource } from '../shared/types.ts'
-import { readFileWithRetry, writeFileAtomic } from './storage.ts'
+import { readFileWithRetry, sha256Hex, writeFileAtomic } from './storage.ts'
+import { parseTurnWindow, type TurnWindow } from './turn-window.ts'
 
 const DEFAULT_RECENT_WORKSPACE_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const DEFAULT_EXPIRE_DAYS = 30
 const MS_PER_DAY = 24 * 60 * 60 * 1000
+const DEFAULT_LOCK_TIMEOUT_MS = 5000
+const DEFAULT_STALE_LOCK_MS = 30_000
+const UNLINK_MAX_ATTEMPTS = 5
+const UNLINK_RETRY_BASE_MS = 20
+const UNLINK_RETRY_STEP_MS = 7
+
+/** Logical index delivery group tracked independently inside session state. */
+export type DeliveryGroup = 'workspace' | 'static' | 'supplemental'
+
+/** Persisted same-epoch storage fault marker preventing repeated invalidations. */
+export interface SessionStorageFault {
+  epoch: string
+  reason: string
+  invalidated: boolean
+  updatedAt: string
+}
+
+/** Unconfirmed delivery metadata recorded before flushing hook output. */
+export interface PendingDelivery {
+  epoch: string
+  nonce: string
+  source: MemoryIndexSource
+  createdAt: string
+  group?: DeliveryGroup
+  scopeKey?: string
+  workspaceRoot?: string
+  clearWorkspaceRoot?: boolean
+  turnWindow?: TurnWindow
+  requestFingerprint?: string
+  requestId?: string
+  requestAt?: string
+  storageFault?: SessionStorageFault
+  clearStorageFault?: boolean
+}
+
+interface SessionLockPayload {
+  pid: number
+  hostname: string
+  createdAtMs: number
+  token: string
+}
+
+const sessionLockContext = new AsyncLocalStorage<Set<string>>()
+const inProcessSessionMutexes = new Map<string, Promise<void>>()
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isTransientWindowsError(error: unknown): boolean {
+  return isErrno(error, 'EPERM') || isErrno(error, 'EBUSY')
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    if (isErrno(err, 'ESRCH')) return false
+    if (isErrno(err, 'EPERM')) return true
+    return true
+  }
+}
 
 /** Persisted AGY session anchor, index folding, and turn capture state. */
 export interface AgySessionState {
@@ -22,10 +91,28 @@ export interface AgySessionState {
   scopeKey?: string
   indexSources: MemoryIndexSource[]
   staticIndexSources?: MemoryIndexSource[]
+  supplementalIndexSources?: MemoryIndexSource[]
+  pendingDelivery?: PendingDelivery
   captureTurn: number
   previousAssistantText?: string
   pendingAutoDreamCheck?: boolean
   lastAutoDreamPromptAt?: string
+  lastStopAt?: string
+  turnWindow?: TurnWindow
+  lastRequestFingerprint?: string
+  lastRequestId?: string
+  lastRequestAt?: string
+  lastRequestStopped?: boolean
+  storageFault?: SessionStorageFault
+  lastQueryTimeoutAt?: string
+  updatedAt: string
+}
+
+/** Per-domain autoDream reminder state persisted independently of sessions. */
+export interface AgyDreamReminderState {
+  scopeKey: string
+  pendingCheck: boolean
+  lastPromptAt?: string
   updatedAt: string
 }
 
@@ -60,12 +147,68 @@ function parseSessionState(raw: unknown): AgySessionState | undefined {
     return undefined
   }
 
+  let pendingDelivery: PendingDelivery | undefined
+  if (
+    obj.pendingDelivery !== null &&
+    typeof obj.pendingDelivery === 'object' &&
+    !Array.isArray(obj.pendingDelivery)
+  ) {
+    const rawPending = obj.pendingDelivery as Record<string, unknown>
+    if (
+      typeof rawPending.epoch === 'string' &&
+      typeof rawPending.nonce === 'string' &&
+      rawPending.source !== null &&
+      typeof rawPending.source === 'object' &&
+      !Array.isArray(rawPending.source) &&
+      typeof rawPending.createdAt === 'string' &&
+      !Number.isNaN(Date.parse(rawPending.createdAt))
+    ) {
+      const rawGroup = rawPending.group
+      const group: DeliveryGroup | undefined =
+        rawGroup === 'workspace' || rawGroup === 'static' || rawGroup === 'supplemental'
+          ? rawGroup
+          : undefined
+      const pendingTurnWindow = parseTurnWindow(rawPending.turnWindow)
+      const pendingFault = parseStorageFault(rawPending.storageFault)
+      pendingDelivery = {
+        epoch: rawPending.epoch,
+        nonce: rawPending.nonce,
+        source: rawPending.source as MemoryIndexSource,
+        createdAt: rawPending.createdAt,
+        ...(group !== undefined ? { group } : {}),
+        ...(typeof rawPending.scopeKey === 'string' ? { scopeKey: rawPending.scopeKey } : {}),
+        ...(typeof rawPending.workspaceRoot === 'string'
+          ? { workspaceRoot: rawPending.workspaceRoot }
+          : {}),
+        ...(rawPending.clearWorkspaceRoot === true ? { clearWorkspaceRoot: true } : {}),
+        ...(pendingTurnWindow !== undefined ? { turnWindow: pendingTurnWindow } : {}),
+        ...(typeof rawPending.requestFingerprint === 'string'
+          ? { requestFingerprint: rawPending.requestFingerprint }
+          : {}),
+        ...(typeof rawPending.requestId === 'string' ? { requestId: rawPending.requestId } : {}),
+        ...(typeof rawPending.requestAt === 'string' &&
+        !Number.isNaN(Date.parse(rawPending.requestAt))
+          ? { requestAt: rawPending.requestAt }
+          : {}),
+        ...(pendingFault !== undefined ? { storageFault: pendingFault } : {}),
+        ...(rawPending.clearStorageFault === true ? { clearStorageFault: true } : {}),
+      }
+    }
+  }
+
+  const turnWindow = parseTurnWindow(obj.turnWindow)
+  const storageFault = parseStorageFault(obj.storageFault)
+
   return {
     conversationId: obj.conversationId,
     indexSources: obj.indexSources as MemoryIndexSource[],
     ...(Array.isArray(obj.staticIndexSources)
       ? { staticIndexSources: obj.staticIndexSources as MemoryIndexSource[] }
       : {}),
+    ...(Array.isArray(obj.supplementalIndexSources)
+      ? { supplementalIndexSources: obj.supplementalIndexSources as MemoryIndexSource[] }
+      : {}),
+    ...(pendingDelivery !== undefined ? { pendingDelivery } : {}),
     captureTurn: obj.captureTurn,
     updatedAt: obj.updatedAt,
     ...(typeof obj.workspaceRoot === 'string' ? { workspaceRoot: obj.workspaceRoot } : {}),
@@ -80,6 +223,66 @@ function parseSessionState(raw: unknown): AgySessionState | undefined {
     !Number.isNaN(Date.parse(obj.lastAutoDreamPromptAt))
       ? { lastAutoDreamPromptAt: obj.lastAutoDreamPromptAt }
       : {}),
+    ...(typeof obj.lastStopAt === 'string' && !Number.isNaN(Date.parse(obj.lastStopAt))
+      ? { lastStopAt: obj.lastStopAt }
+      : {}),
+    ...(turnWindow !== undefined ? { turnWindow } : {}),
+    ...(typeof obj.lastRequestFingerprint === 'string'
+      ? { lastRequestFingerprint: obj.lastRequestFingerprint }
+      : {}),
+    ...(typeof obj.lastRequestId === 'string' ? { lastRequestId: obj.lastRequestId } : {}),
+    ...(typeof obj.lastRequestAt === 'string' && !Number.isNaN(Date.parse(obj.lastRequestAt))
+      ? { lastRequestAt: obj.lastRequestAt }
+      : {}),
+    ...(typeof obj.lastRequestStopped === 'boolean'
+      ? { lastRequestStopped: obj.lastRequestStopped }
+      : {}),
+    ...(storageFault !== undefined ? { storageFault } : {}),
+    ...(typeof obj.lastQueryTimeoutAt === 'string' &&
+    !Number.isNaN(Date.parse(obj.lastQueryTimeoutAt))
+      ? { lastQueryTimeoutAt: obj.lastQueryTimeoutAt }
+      : {}),
+  }
+}
+
+function parseStorageFault(raw: unknown): SessionStorageFault | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.epoch !== 'string' ||
+    typeof obj.reason !== 'string' ||
+    typeof obj.invalidated !== 'boolean' ||
+    typeof obj.updatedAt !== 'string' ||
+    Number.isNaN(Date.parse(obj.updatedAt))
+  ) {
+    return undefined
+  }
+  return {
+    epoch: obj.epoch,
+    reason: obj.reason,
+    invalidated: obj.invalidated,
+    updatedAt: obj.updatedAt,
+  }
+}
+
+function parseDreamReminderState(raw: unknown): AgyDreamReminderState | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.scopeKey !== 'string' ||
+    typeof obj.pendingCheck !== 'boolean' ||
+    typeof obj.updatedAt !== 'string' ||
+    Number.isNaN(Date.parse(obj.updatedAt))
+  ) {
+    return undefined
+  }
+  return {
+    scopeKey: obj.scopeKey,
+    pendingCheck: obj.pendingCheck,
+    ...(typeof obj.lastPromptAt === 'string' && !Number.isNaN(Date.parse(obj.lastPromptAt))
+      ? { lastPromptAt: obj.lastPromptAt }
+      : {}),
+    updatedAt: obj.updatedAt,
   }
 }
 
@@ -93,6 +296,198 @@ export class AgySessionStateStore {
 
   private filePathFor(conversationId: string): string {
     return path.join(this.sessionsDir, `${sanitizeConversationId(conversationId)}.json`)
+  }
+
+  private lockPathFor(conversationId: string): string {
+    return path.join(this.sessionsDir, `.${sanitizeConversationId(conversationId)}.lock`)
+  }
+
+  /**
+   * Execute `fn` under a per-conversation cross-process mutex.
+   *
+   * Shares in-process serialization across store instances and supports safe
+   * re-entrancy within the same async execution context. Never nest with the
+   * memory store lock.
+   */
+  async withLock<T>(
+    conversationId: string,
+    fn: () => Promise<T>,
+    options?: { lockTimeoutMs?: number; staleLockMs?: number },
+  ): Promise<T> {
+    const lockPath = path.resolve(this.lockPathFor(conversationId))
+    const held = sessionLockContext.getStore()
+    if (held?.has(lockPath)) {
+      return await fn()
+    }
+
+    const prev = inProcessSessionMutexes.get(lockPath) ?? Promise.resolve()
+    let releaseInProcess!: () => void
+    const currentPromise = new Promise<void>((resolve) => {
+      releaseInProcess = resolve
+    })
+    inProcessSessionMutexes.set(lockPath, currentPromise)
+    await prev
+
+    const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS
+    const staleLockMs = options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS
+
+    try {
+      const token = await this.acquireSessionLock(lockPath, lockTimeoutMs, staleLockMs)
+      try {
+        const nextHeld = new Set(held)
+        nextHeld.add(lockPath)
+        return await sessionLockContext.run(nextHeld, fn)
+      } finally {
+        await this.releaseSessionLock(lockPath, token)
+      }
+    } finally {
+      releaseInProcess()
+      if (inProcessSessionMutexes.get(lockPath) === currentPromise) {
+        inProcessSessionMutexes.delete(lockPath)
+      }
+    }
+  }
+
+  /**
+   * Read-modify-write one conversation's state under its cross-process lock.
+   *
+   * When `fn` returns `undefined`, no disk write is performed.
+   */
+  async update(
+    conversationId: string,
+    fn: (current: AgySessionState | undefined) => AgySessionState | undefined,
+    options?: { lockTimeoutMs?: number; staleLockMs?: number },
+  ): Promise<AgySessionState | undefined> {
+    if (conversationId.trim().length === 0) return undefined
+    return await this.withLock(
+      conversationId,
+      async () => {
+        const current = await this.read(conversationId)
+        const next = fn(current)
+        if (next === undefined) {
+          return current
+        }
+        await this.write(next)
+        return next
+      },
+      options,
+    )
+  }
+
+  private async acquireSessionLock(
+    lockPath: string,
+    lockTimeoutMs: number,
+    staleLockMs: number,
+  ): Promise<string> {
+    await fs.mkdir(path.dirname(lockPath), { recursive: true })
+    const deadlineMs = Date.now() + lockTimeoutMs
+    let backoffMs = 10
+
+    while (true) {
+      const token = randomUUID()
+      const payload: SessionLockPayload = {
+        pid: process.pid,
+        hostname: os.hostname(),
+        createdAtMs: Date.now(),
+        token,
+      }
+
+      try {
+        const fh = await fs.open(lockPath, 'wx')
+        try {
+          await fh.writeFile(JSON.stringify(payload), 'utf8')
+        } catch (writeErr) {
+          await fh.close().catch(() => {})
+          await fs.unlink(lockPath).catch(() => {})
+          throw writeErr
+        }
+        await fh.close()
+        return token
+      } catch (err) {
+        if (!isErrno(err, 'EEXIST') && !isTransientWindowsError(err)) {
+          throw err
+        }
+      }
+
+      const tookOver = await this.tryTakeoverStaleSessionLock(lockPath, staleLockMs)
+      if (tookOver) continue
+
+      const remainingMs = deadlineMs - Date.now()
+      if (remainingMs <= 0) {
+        throw new Error(`Timed out after ${lockTimeoutMs}ms waiting for session lock: ${lockPath}`)
+      }
+
+      const jitter = Math.floor(Math.random() * 6)
+      await sleep(Math.min(backoffMs + jitter, remainingMs))
+      backoffMs = Math.min(backoffMs * 2, 50)
+    }
+  }
+
+  private async tryTakeoverStaleSessionLock(
+    lockPath: string,
+    staleLockMs: number,
+  ): Promise<boolean> {
+    let raw: string
+    let stat: Stats | null = null
+    try {
+      raw = await fs.readFile(lockPath, 'utf8')
+    } catch (err) {
+      if (isErrno(err, 'ENOENT')) return true
+      return false
+    }
+
+    const nowMs = Date.now()
+    let isStale = false
+
+    try {
+      const parsed = JSON.parse(raw) as Partial<SessionLockPayload>
+      if (typeof parsed.createdAtMs === 'number' && Number.isFinite(parsed.createdAtMs)) {
+        const ageMs = nowMs - parsed.createdAtMs
+        if (ageMs > staleLockMs) {
+          const deadPid = typeof parsed.pid === 'number' && !isProcessAlive(parsed.pid)
+          if (deadPid || ageMs > staleLockMs * 4) {
+            isStale = true
+          }
+        }
+      }
+    } catch {
+      stat = await fs.stat(lockPath).catch(() => null)
+      if (stat !== null && nowMs - stat.mtimeMs > staleLockMs) {
+        isStale = true
+      }
+    }
+
+    if (!isStale) return false
+
+    const stalePath = `${lockPath}.stale.${randomUUID().slice(0, 8)}`
+    try {
+      await fs.rename(lockPath, stalePath)
+      await fs.unlink(stalePath).catch(() => {})
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async releaseSessionLock(lockPath: string, token: string): Promise<void> {
+    try {
+      const raw = (await readFileWithRetry(lockPath)).toString('utf8')
+      const parsed = JSON.parse(raw) as { token?: unknown }
+      if (parsed.token !== token) return
+      for (let attempt = 0; attempt < UNLINK_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          await fs.unlink(lockPath)
+          return
+        } catch (err) {
+          if (!isTransientWindowsError(err) || attempt === UNLINK_MAX_ATTEMPTS - 1) {
+            return
+          }
+          await sleep(UNLINK_RETRY_BASE_MS + attempt * UNLINK_RETRY_STEP_MS)
+        }
+      }
+    } catch {
+      // Lock already removed or unreadable; nothing left to release.
+    }
   }
 
   /**
@@ -126,6 +521,10 @@ export class AgySessionStateStore {
       ...(state.staticIndexSources !== undefined
         ? { staticIndexSources: state.staticIndexSources }
         : {}),
+      ...(state.supplementalIndexSources !== undefined
+        ? { supplementalIndexSources: state.supplementalIndexSources }
+        : {}),
+      ...(state.pendingDelivery !== undefined ? { pendingDelivery: state.pendingDelivery } : {}),
       captureTurn: state.captureTurn,
       updatedAt: state.updatedAt,
       ...(state.workspaceRoot !== undefined ? { workspaceRoot: state.workspaceRoot } : {}),
@@ -138,6 +537,20 @@ export class AgySessionStateStore {
         : {}),
       ...(state.lastAutoDreamPromptAt !== undefined
         ? { lastAutoDreamPromptAt: state.lastAutoDreamPromptAt }
+        : {}),
+      ...(state.lastStopAt !== undefined ? { lastStopAt: state.lastStopAt } : {}),
+      ...(state.turnWindow !== undefined ? { turnWindow: state.turnWindow } : {}),
+      ...(state.lastRequestFingerprint !== undefined
+        ? { lastRequestFingerprint: state.lastRequestFingerprint }
+        : {}),
+      ...(state.lastRequestId !== undefined ? { lastRequestId: state.lastRequestId } : {}),
+      ...(state.lastRequestAt !== undefined ? { lastRequestAt: state.lastRequestAt } : {}),
+      ...(state.lastRequestStopped !== undefined
+        ? { lastRequestStopped: state.lastRequestStopped }
+        : {}),
+      ...(state.storageFault !== undefined ? { storageFault: state.storageFault } : {}),
+      ...(state.lastQueryTimeoutAt !== undefined
+        ? { lastQueryTimeoutAt: state.lastQueryTimeoutAt }
         : {}),
     }
     await writeFileAtomic(
@@ -252,5 +665,112 @@ export class AgySessionStateStore {
     }
 
     return pruned
+  }
+}
+
+/**
+ * Manages per-domain autoDream reminder state files under
+ * `${PLUGIN_DATA}/dream-reminders/<hash>.json`.
+ *
+ * Uses its own cross-process lock file keyed by `scopeKey`, never nesting with
+ * the memory store lock or per-session locks.
+ */
+export class AgyDreamReminderStore {
+  private readonly dir: string
+
+  constructor(dir: string) {
+    this.dir = path.resolve(dir)
+  }
+
+  private fileKey(scopeKey: string): string {
+    return sha256Hex(Buffer.from(scopeKey, 'utf8')).slice(0, 32)
+  }
+
+  private filePathFor(scopeKey: string): string {
+    return path.join(this.dir, `${this.fileKey(scopeKey)}.json`)
+  }
+
+  private lockPathFor(scopeKey: string): string {
+    return path.join(this.dir, `.${this.fileKey(scopeKey)}.lock`)
+  }
+
+  async read(scopeKey: string): Promise<AgyDreamReminderState | undefined> {
+    if (scopeKey.trim().length === 0) return undefined
+    let raw: Buffer
+    try {
+      raw = await readFileWithRetry(this.filePathFor(scopeKey))
+    } catch (err) {
+      if (isErrno(err, 'ENOENT')) return undefined
+      throw err
+    }
+    try {
+      return parseDreamReminderState(JSON.parse(raw.toString('utf8')))
+    } catch {
+      return undefined
+    }
+  }
+
+  async update(
+    scopeKey: string,
+    fn: (current: AgyDreamReminderState | undefined) => AgyDreamReminderState | undefined,
+    options?: { lockTimeoutMs?: number; staleLockMs?: number },
+  ): Promise<AgyDreamReminderState | undefined> {
+    if (scopeKey.trim().length === 0) return undefined
+    const lockPath = path.resolve(this.lockPathFor(scopeKey))
+    const held = sessionLockContext.getStore()
+    if (held?.has(lockPath)) {
+      const current = await this.read(scopeKey)
+      const next = fn(current)
+      if (next === undefined) return current
+      await this.write(next)
+      return next
+    }
+
+    const prev = inProcessSessionMutexes.get(lockPath) ?? Promise.resolve()
+    let releaseInProcess!: () => void
+    const currentPromise = new Promise<void>((resolve) => {
+      releaseInProcess = resolve
+    })
+    inProcessSessionMutexes.set(lockPath, currentPromise)
+    await prev
+
+    const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS
+    const staleLockMs = options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS
+
+    try {
+      const sessionHelper = new AgySessionStateStore(this.dir)
+      const token = await sessionHelper['acquireSessionLock'](lockPath, lockTimeoutMs, staleLockMs)
+      try {
+        const nextHeld = new Set(held)
+        nextHeld.add(lockPath)
+        return await sessionLockContext.run(nextHeld, async () => {
+          const current = await this.read(scopeKey)
+          const next = fn(current)
+          if (next === undefined) return current
+          await this.write(next)
+          return next
+        })
+      } finally {
+        await sessionHelper['releaseSessionLock'](lockPath, token)
+      }
+    } finally {
+      releaseInProcess()
+      if (inProcessSessionMutexes.get(lockPath) === currentPromise) {
+        inProcessSessionMutexes.delete(lockPath)
+      }
+    }
+  }
+
+  private async write(state: AgyDreamReminderState): Promise<void> {
+    const clean: AgyDreamReminderState = {
+      scopeKey: state.scopeKey,
+      pendingCheck: state.pendingCheck,
+      ...(state.lastPromptAt !== undefined ? { lastPromptAt: state.lastPromptAt } : {}),
+      updatedAt: state.updatedAt,
+    }
+    await writeFileAtomic(
+      this.filePathFor(state.scopeKey),
+      Buffer.from(JSON.stringify(clean, null, 2), 'utf8'),
+    )
   }
 }

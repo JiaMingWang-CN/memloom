@@ -195,6 +195,40 @@ class TestSlashMemoryCommand(unittest.TestCase):
 
             self.assertEqual([c[1]["args"]["op"] for c in calls], ["show", "set"])
 
+    def test_config_set_recall_mode_and_cli_flag(self) -> None:
+        cmd_mod = load_plugin_module("memloom_slash_recall_mode", PLUGIN_DIR / "commands.py")
+        init_mod = load_plugin_module("memloom_init_recall_mode", PLUGIN_DIR / "__init__.py")
+        ctx = FakePluginContext()
+
+        with tempfile.TemporaryDirectory(prefix="memloom-slash-recall-") as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            calls: list[dict] = []
+
+            def fake_invoke(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                calls.append(payload)
+                return {"ok": True, "config": {"recallMode": "baseline"}}
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                    out = cmd_mod.handle_slash_memory(
+                        ctx,
+                        "config set recallMode baseline",
+                        cwd=str(hermes_home),
+                        session_key="s-recall",
+                    )
+                    self.assertIn("Updated config 'recallMode'", out)
+                    self.assertIn("baseline", out)
+
+            self.assertEqual(calls[0]["args"]["patch"], {"recallMode": "baseline"})
+
+            import argparse
+
+            parser = argparse.ArgumentParser()
+            init_mod._setup_cli_parser(parser)
+            parsed = parser.parse_args(["config", "set", "--recall-mode", "baseline"])
+            self.assertEqual(parsed.recall_mode, "baseline")
+
     def test_slash_memory_uses_context_profile_home_and_session_cwd(self) -> None:
         cmd_mod = load_plugin_module("memloom_slash_ctx", PLUGIN_DIR / "commands.py")
         ctx = FakePluginContext()
@@ -338,6 +372,47 @@ class TestSlashMemoryCommand(unittest.TestCase):
                     out_dream = cmd_mod.handle_slash_memory(ctx, "dream run --scope bot", session_key="s-1")
                     self.assertIn("True", out_dream)
                     self.assertEqual(dream_calls[-1].get("scope"), "bot")
+
+    def test_status_and_dream_status_render_health_summary(self) -> None:
+        cmd_mod = load_plugin_module("memloom_slash_health", PLUGIN_DIR / "commands.py")
+        ctx = FakePluginContext()
+        with tempfile.TemporaryDirectory(prefix="memloom-slash-health-") as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            health_payload = {
+                "connection": {"code": "ok", "at": None, "count": 1},
+                "capture": {"code": "ok", "at": "2026-12-19T10:00:00.000Z", "count": 1},
+                "dream": {"code": "disabled", "at": None, "count": 2},
+                "recall": {"code": "shown", "at": "2026-12-19T10:05:00.000Z", "count": 1},
+                "backup": {"code": "bot_only", "at": None, "count": None},
+                "overdue": True,
+                "scopeCounts": {"active": 1, "pending": 0, "archived": 0, "episodes": 2},
+                "lastSuccessAt": "2026-12-19T10:05:00.000Z",
+                "sentBytes": 320,
+            }
+
+            def fake_invoke(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                if payload.get("action") == "dream-status":
+                    return {"ok": True, "recentDream": None, "episodes": 2, "pending": 0, "health": health_payload}
+                return {
+                    "ok": True,
+                    "workspaceKey": None,
+                    "status": {
+                        "counts": {"active": 1, "pending": 0, "archived": 0, "queuedEpisodes": 2},
+                        "health": health_payload,
+                    },
+                }
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                with mock.patch.object(cmd_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                    status_out = cmd_mod.handle_slash_memory(ctx, "status", session_key="s-h")
+                    dream_out = cmd_mod.handle_slash_memory(ctx, "dream status", session_key="s-h")
+            self.assertIn("Health:", status_out)
+            self.assertIn("overdue", status_out.lower())
+            self.assertIn("bot_only", status_out)
+            self.assertIn("sentBytes=320", status_out)
+            self.assertIn("disabled", dream_out)
+            self.assertIn("overdue", dream_out.lower())
 
 
 if __name__ == "__main__":

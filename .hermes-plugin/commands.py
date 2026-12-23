@@ -88,7 +88,7 @@ def _resolve_active_hermes_home(ctx: Any, meta: Mapping[str, Any]) -> str:
 
 
 def _extract_session_key(meta: Mapping[str, Any]) -> str:
-    for key in ("session_key", "conversation_id", "conversationId", "session_id", "sessionId", "chat_id"):
+    for key in ("session_id", "sessionId", "session_key", "conversation_id", "conversationId", "chat_id"):
         val = meta.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -454,6 +454,21 @@ def _handle_config(
     return "Usage: /memloom config [show | set <key> <value>]"
 
 
+def _format_health_summary(health: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("connection", "capture", "dream", "recall", "backup"):
+        stage = health.get(key)
+        if isinstance(stage, dict) and stage.get("code"):
+            parts.append(f"{key}={stage['code']}")
+    if health.get("overdue"):
+        parts.append("overdue=true")
+    if health.get("lastSuccessAt"):
+        parts.append(f"lastSuccessAt={health['lastSuccessAt']}")
+    if health.get("sentBytes") is not None:
+        parts.append(f"sentBytes={health['sentBytes']}")
+    return f"Health: {', '.join(parts)}" if parts else ""
+
+
 def handle_slash_memory(ctx: Any, args: str = "", **meta: Any) -> str:
     """Entry point for Hermes ``/memloom`` slash command across CLI/TUI/Desktop/Gateway."""
     try:
@@ -478,16 +493,23 @@ def handle_slash_memory(ctx: Any, args: str = "", **meta: Any) -> str:
     try:
         if sub == "status":
             res = _dispatch_cli_cmd("status", {}, hermes_home=hermes_home, cwd=cwd, session_id=session_key)
-            counts = ((res.get("status") or {}).get("counts")) or {}
+            status_obj = res.get("status") or {}
+            counts = status_obj.get("counts") or {}
             ws_label = res.get("workspaceKey") or "<global + bot>"
-            return (
-                f"Profile: {paths['profile_name']}\n"
-                f"Data Dir: {paths['profile_data_dir']}\n"
-                f"Global Store: {paths['global_store_path']}\n"
-                f"Effective Workspace: {ws_label}\n"
+            lines = [
+                f"Profile: {paths['profile_name']}",
+                f"Data Dir: {paths['profile_data_dir']}",
+                f"Global Store: {paths['global_store_path']}",
+                f"Effective Workspace: {ws_label}",
                 f"Memories: active={counts.get('active', 0)}, pending={counts.get('pending', 0)}, "
-                f"archived={counts.get('archived', 0)}, episodes={counts.get('queuedEpisodes', counts.get('episodes', 0))}"
-            )
+                f"archived={counts.get('archived', 0)}, episodes={counts.get('queuedEpisodes', counts.get('episodes', 0))}",
+            ]
+            health = status_obj.get("health")
+            if isinstance(health, dict):
+                health_line = _format_health_summary(health)
+                if health_line:
+                    lines.append(health_line)
+            return "\n".join(lines)
 
         if sub == "pending":
             res = _dispatch_cli_cmd("pending", {}, hermes_home=hermes_home, cwd=cwd, session_id=session_key)

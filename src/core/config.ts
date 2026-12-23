@@ -8,6 +8,9 @@
  */
 import { z } from 'zod'
 import { OperationError } from './operations.ts'
+import type { RecallMode } from './turn-recall.ts'
+
+export type { RecallMode }
 
 /** Preferred AGY subagent model tier for background/manual Dream & Organize runs. */
 export type DreamSubagentModel = 'flash_lite' | 'flash' | 'pro' | 'inherit'
@@ -36,6 +39,7 @@ export interface MemoryConfig {
   refreshMinIntervalMs?: number
   refreshMaxBytes?: number
   refreshResetBytes?: number
+  recallMode?: RecallMode
   worklogCapture?: 'significant' | 'off'
   worklogRetentionDays?: number
   episodeRetentionDays?: number
@@ -82,6 +86,7 @@ export const MEMORY_CONFIG_DEFAULTS: Required<
   refreshMinIntervalMs: 60_000,
   refreshMaxBytes: 2048,
   refreshResetBytes: 8192,
+  recallMode: 'turn',
   worklogCapture: 'significant',
   worklogRetentionDays: 90,
   episodeRetentionDays: 30,
@@ -99,7 +104,7 @@ export const MEMORY_CONFIG_DEFAULTS: Required<
   searchLimit: 20,
 }
 
-/** The 24 runtime configuration keys editable from AGY `memory_config`. */
+/** The 25 runtime configuration keys editable from AGY `memory_config`. */
 export const AGY_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
   'enabled',
   'indexMaxBytes',
@@ -116,6 +121,7 @@ export const AGY_EDITABLE_CONFIG_FIELDS: readonly (keyof MemoryConfig)[] = [
   'refreshMinIntervalMs',
   'refreshMaxBytes',
   'refreshResetBytes',
+  'recallMode',
   'worklogCapture',
   'worklogRetentionDays',
   'episodeRetentionDays',
@@ -164,6 +170,7 @@ const patchSchema = z
     refreshMinIntervalMs: natural().optional(),
     refreshMaxBytes: natural().optional(),
     refreshResetBytes: natural().optional(),
+    recallMode: z.enum(['turn', 'baseline']).optional(),
     worklogCapture: z.enum(['significant', 'off']).optional(),
     worklogRetentionDays: natural().optional(),
     episodeRetentionDays: natural().optional(),

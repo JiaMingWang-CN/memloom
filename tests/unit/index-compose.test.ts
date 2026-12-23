@@ -7,6 +7,7 @@ import {
   renderBaseline,
   type MemoryIndexSourceService,
 } from '../../src/host/indexing.ts'
+import { coversWorklog, summarize } from '../../src/core/summary.ts'
 import type { SearchRequest, SearchResult } from '../../src/host/search.ts'
 import { MemoryId, type MemoryRecord } from '../../src/shared/types.ts'
 import { makeMemoryRecord } from '../helpers/factory.ts'
@@ -140,20 +141,22 @@ describe('composeIndex recent work fallback', () => {
     expect(snapshot!.entries.map((entry) => entry.memoryId)).toEqual(['turn-local'])
   })
 
-  it('renders only the turn worklog title and date, never a body summary', async () => {
+  it('renders a safe turn worklog summary with title, id, rev and date', async () => {
     const snapshot = await composerFor([
       worklog('turn-secret', 'turn', {
         title: 'Visible worklog title',
-        body: 'BODY_MUST_NOT_BE_IN_INDEX',
+        body: '## Result\n2026-11-18 明白，已完成接口整理，当前状态：待批准。',
       }),
     ]).composeIndex({}, [humanMessage('anything')])
 
     expect(snapshot).toBeDefined()
-    expect(snapshot!.entries[0]!.summary).toBe('')
+    expect(snapshot!.entries[0]!.summary).toContain('待批准')
+    expect(snapshot!.entries[0]!.summary).not.toContain('明白')
+    expect(snapshot!.entries[0]!.summary).not.toContain('2026-11-18')
     const rendered = renderBaseline(snapshot!)
     expect(rendered).toContain('Visible worklog title')
     expect(rendered).toContain('date: 2026-11-18')
-    expect(rendered).not.toContain('BODY_MUST_NOT_BE_IN_INDEX')
+    expect(rendered).toContain('待批准')
   })
 
   it('takes only the three most recent daily worklogs', async () => {
@@ -209,5 +212,119 @@ describe('composeIndex recent work fallback', () => {
     const tight = await composerFor(records, 400).composeIndex({}, [humanMessage('anything')])
     expect(tight).toBeDefined()
     expect(tight!.entries.map((entry) => entry.memoryId)).toEqual(['pref-priority'])
+  })
+})
+
+describe('local summaries and worklog deduplication', () => {
+  it('正文末尾禁令与待批准状态不可反转', async () => {
+    const longPrefix = '本模块用于说明常规发布流程与本地检查步骤，不包含特殊限制。'.repeat(6)
+    const ruleRecord = makeMemoryRecord({
+      id: MemoryId('rule-end-prohibition'),
+      type: 'lesson',
+      scope: { kind: 'workspace', ...WS },
+      title: '发布规则',
+      body: `${longPrefix}禁止推送开发分支到远端仓库。`,
+    })
+    for (const [body, candidate] of [
+      ['禁止推送开发分支。允许推送主分支。', '禁止推送主分支。允许推送开发分支。'],
+      ['Never delete backups. Delete temp files.', 'Never delete temp files. Delete backups.'],
+      ['Retry up to 3 times. Wait 5 seconds.', 'Retry up to 5 times. Wait 3 seconds.'],
+    ] as const) {
+      expect(summarize({ ...ruleRecord, body }, candidate)).not.toBe(candidate)
+    }
+    const summary = summarize(ruleRecord)
+    expect(summary).toContain('禁止推送开发分支')
+    expect(Array.from(summary).length).toBeLessThanOrEqual(120)
+
+    const pendingWorklog = worklog('daily-pending', 'daily', {
+      title: '明白，发布规格审阅',
+      body: '## Result\n2026-11-18 已完成草案整理，当前状态：待批准。',
+    })
+    const status = summarize(pendingWorklog)
+    expect(status).toContain('待批准')
+    expect(status).not.toContain('已批准')
+    expect(status).not.toContain('明白')
+    expect(summarize(pendingWorklog, '发布规格已批准')).toContain('待批准')
+    expect(summarize(pendingWorklog, '发布规格已批准')).not.toContain('已批准')
+
+    // Mixed English, emoji, version, unit, comparator, negation
+    const mixed = makeMemoryRecord({
+      id: MemoryId('mixed-rule'),
+      type: 'lesson',
+      scope: { kind: 'workspace', ...WS },
+      title: 'API Limit 🚀',
+      body: 'Use v1.2.3 with latency <= 50ms and 99.5% uptime. Never bypass auth unless offline.',
+    })
+    const mixedSummary = summarize(mixed)
+    expect(mixedSummary).toContain('Never bypass auth unless offline.')
+    // Candidate introducing unseen protected number is rejected
+    expect(summarize(mixed, 'Use v2.0.0 with latency <= 10ms.')).not.toContain('v2.0.0')
+
+    // Overlong single protected sentence falls back to title + read guidance (no truncation)
+    const overlong = makeMemoryRecord({
+      id: MemoryId('overlong-rule'),
+      type: 'lesson',
+      scope: { kind: 'workspace', ...WS },
+      title: '长规则标题',
+      body: `不得修改核心协议参数${'且需要保留全部校验字段'.repeat(18)}。`,
+    })
+    const overlongSummary = summarize(overlong)
+    expect(overlongSummary).toContain('长规则标题')
+    expect(overlongSummary).toContain('memory_read')
+
+    // Same session different turns & partial coverage stay separate (length 2)
+    const dailyPartial = worklog('daily-partial', 'daily', {
+      sourceEpisodeIds: ['ep-1' as never],
+      sourceRefs: [{ sessionId: 's1', turn: 1 }],
+      updatedAt: '2026-11-18T12:00:00.000Z',
+    })
+    const turnPartial = worklog('turn-partial', 'turn', {
+      sourceEpisodeIds: ['ep-1' as never, 'ep-2' as never],
+      sourceRefs: [{ sessionId: 's1', turn: 2 }],
+      updatedAt: '2026-11-18T11:00:00.000Z',
+    })
+    expect(coversWorklog(dailyPartial, turnPartial)).toBe(false)
+    const partialSnapshot = await composerFor([dailyPartial, turnPartial]).composeIndex({}, [
+      humanMessage('progress'),
+    ])
+    const partialVisible = partialSnapshot!.entries.filter((entry) => entry.type === 'worklog')
+    expect(partialVisible).toHaveLength(2)
+
+    // Full episode coverage suppresses duplicate turn (length 1)
+    const dailyCovered = worklog('daily-covered', 'daily', {
+      sourceEpisodeIds: ['ep-1' as never, 'ep-2' as never],
+      updatedAt: '2026-11-18T12:00:00.000Z',
+    })
+    expect(coversWorklog(dailyCovered, turnPartial)).toBe(true)
+    const coveredSnapshot = await composerFor([dailyCovered, turnPartial]).composeIndex({}, [
+      humanMessage('progress'),
+    ])
+    const coveredVisible = coveredSnapshot!.entries.filter((entry) => entry.type === 'worklog')
+    expect(coveredVisible).toHaveLength(1)
+    expect(coveredVisible[0]!.memoryId).toBe('daily-covered')
+
+    // Only sessionId or mismatched coordinate types never suppress
+    const dailySessionOnly = worklog('daily-sess', 'daily', {
+      sourceRefs: [{ sessionId: 's1' }],
+    })
+    const turnSeq = worklog('turn-seq', 'turn', {
+      sourceRefs: [{ sessionId: 's1', eventSeq: 1 }],
+    })
+    const dailyTurn = worklog('daily-turn', 'daily', {
+      sourceRefs: [{ sessionId: 's1', turn: 1 }],
+    })
+    expect(coversWorklog(dailySessionOnly, turnSeq)).toBe(false)
+    expect(coversWorklog(dailyTurn, turnSeq)).toBe(false)
+
+    // Pure greeting worklog does not occupy an injection slot
+    const greeting = worklog('turn-greeting', 'turn', {
+      title: '你好',
+      body: '你好，谢谢',
+      updatedAt: '2026-11-18T12:00:00.000Z',
+    })
+    const withGreeting = await composerFor([greeting, preference('pref-keep')]).composeIndex({}, [
+      humanMessage('anything'),
+    ])
+    expect(withGreeting!.entries.map((entry) => entry.memoryId)).toEqual(['pref-keep'])
   })
 })

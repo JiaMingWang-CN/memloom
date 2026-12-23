@@ -24,6 +24,10 @@ export interface DreamerLike {
   cancel?(dreamId: string): Promise<boolean>
   /** Whether the dreamer currently permits a new automatic run. */
   autoDreamAllowed?(): boolean
+  /** Whether an automatic request currently has eligible episodes to claim. */
+  hasEligibleAutoEpisodes?(request: DreamRequest): boolean
+  /** Timestamp (ms) of the last automatic run that actually claimed episodes. */
+  lastAutoClaimAt?(scopeKey: string): number | undefined
 }
 
 /** Durable session cursor access. */
@@ -208,18 +212,24 @@ export class DreamScheduler {
       this.onTurnEnd(workspaceKey, workspaceRoot)
       return
     }
+    if (this.hasActiveDream(workspaceKey)) return
     const nowMs = this.now().getTime()
-    const last = this.lastEnqueue.get(workspaceKey) ?? 0
+    const last =
+      this.dreamer.lastAutoClaimAt !== undefined
+        ? (this.dreamer.lastAutoClaimAt(workspaceKey) ?? 0)
+        : (this.lastEnqueue.get(workspaceKey) ?? 0)
     if (nowMs - last < this.minIntervalMs) return
-    this.lastEnqueue.set(workspaceKey, nowMs)
     const agent = this.resolveAgent?.(workspaceKey)
-    await this.enqueueDream({
+    const dream = await this.enqueueDream({
       scopeKey: workspaceKey,
       scopeKind: 'workspace',
       ...(workspaceRoot === undefined ? {} : { scopeRoot: workspaceRoot }),
       ...(agent === undefined ? {} : { agent }),
       trigger: 'auto',
     })
+    if (dream !== undefined && this.dreamer.lastAutoClaimAt === undefined) {
+      this.lastEnqueue.set(workspaceKey, nowMs)
+    }
   }
 
   /**
@@ -230,6 +240,9 @@ export class DreamScheduler {
     if (this.disposed) return undefined
     // Cold backfill also creates automatic dreams; never bypass a pause there.
     if (request.trigger === 'auto' && this.dreamer.autoDreamAllowed?.() === false) return undefined
+    if (request.trigger === 'auto' && this.dreamer.hasEligibleAutoEpisodes?.(request) === false) {
+      return undefined
+    }
     this.pruneActiveDreams()
     const dream = await this.dreamer.enqueue(request)
     this.activeDreamIds.add(dream.id)

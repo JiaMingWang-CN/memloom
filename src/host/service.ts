@@ -3,6 +3,7 @@ import { Service } from '@deepseek-ai/cordis'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { isGlobalMemoryType } from '../core/storage-contract.ts'
+import { dreamCutoff, eligibleEpisode } from '../core/dream-eligibility.ts'
 import { MEMORY_REMOTE } from '../remote-spec.ts'
 import { wrapRemoteBusinessErrors } from './remote-errors.ts'
 import { CapacityPolicy } from './capacity.ts'
@@ -59,6 +60,18 @@ import {
   type RebuildReport,
   type RebuildRequest,
 } from './exchange.ts'
+import {
+  clearScopeDiagnostics,
+  invalidateExportScopeSummaries,
+  invalidateSummariesSafe,
+  saveSummaryCandidates,
+  loadSummarySnapshot,
+  reconcileReviewedSummary,
+  type SummaryCandidateInput,
+  summaryScopeKey,
+} from '../shared/summary-cache.ts'
+import { writeOutcomeSafe } from '../shared/dream-outcomes.ts'
+import { computeHealthForScope, type Health } from '../core/memory-health.ts'
 import type { DreamRun } from '../shared/types.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { normalizeWorkspaceKey } from './workspace.ts'
@@ -156,6 +169,7 @@ export interface MemoryOverview {
   pendingReview: number
   recentDream: DreamRun | null
   index: { entries: number; bytes: number }
+  health?: Health
 }
 
 /** Fields accepted by the user-facing {@link MemoryService.create} Remote method. */
@@ -221,6 +235,7 @@ export const EDITABLE_CONFIG_FIELDS = [
   'autoDreamMinIntervalMs',
   'indexMaxBytes',
   'refreshIndexOnChange',
+  'recallMode',
   'dreamModelMode',
   'dreamProvider',
   'dreamModel',
@@ -358,6 +373,11 @@ export class MemoryService extends TypertRemoteService {
   static Config = MemoryConfigSchema
 
   private store: MemoryStore | undefined
+  private readonly localSummaries = new Map<string, SummaryCandidateInput>()
+  private readonly stageEvidence = new Map<
+    string,
+    Partial<Pick<Health, 'capture' | 'recall' | 'sentBytes' | 'lastSuccessAt'>>
+  >()
   private domain: Domain<typeof memoryDomain> | undefined
   private searchIndex: SearchIndex | undefined
   private retentionTimer: ReturnType<typeof setInterval> | undefined
@@ -433,8 +453,13 @@ export class MemoryService extends TypertRemoteService {
             ? {}
             : { archiveRetentionDays: resolved.archiveRetentionDays }),
           onChange: (change) => {
-            if (change.action === 'upsert') searchIndex.update(change.record)
-            else searchIndex.remove(change.id)
+            if (change.action === 'upsert') {
+              searchIndex.update(change.record)
+              this.localSummaries.delete(change.record.id)
+            } else {
+              this.localSummaries.delete(change.id)
+              searchIndex.remove(change.id)
+            }
           },
         })
         await memoryStore.initialize()
@@ -444,6 +469,27 @@ export class MemoryService extends TypertRemoteService {
           store: memoryStore,
           runner,
           config: resolved,
+          onSummaryCandidates: async (candidates) => {
+            const cacheRoot = this.summaryCacheRoot()
+            const verified = candidates.filter((candidate) => {
+              const current = memoryStore.get(MemoryId(candidate.id))
+              return (
+                current !== undefined &&
+                current.status !== 'archived' &&
+                current.contentRevision === candidate.revision &&
+                current.contentHash === candidate.hash
+              )
+            })
+            if (verified.length > 0) {
+              for (const candidate of verified) this.localSummaries.set(candidate.id, candidate)
+              if (cacheRoot) await saveSummaryCandidates(cacheRoot, 'dsh', verified)
+            }
+          },
+          onDreamOutcome: async (scope, runId, outcome) => {
+            const cacheRoot = this.summaryCacheRoot()
+            if (cacheRoot === undefined) return
+            await writeOutcomeSafe(cacheRoot, scope, runId, outcome)
+          },
           resolveSelection: async (request: DreamRequest) => sessionSelection(ctx, request),
           defaultSelection: () => defaultSelectionOf(ctx),
           relatedSearch: (input) => {
@@ -499,6 +545,7 @@ export class MemoryService extends TypertRemoteService {
           config: resolved,
           ...(logger === undefined ? {} : { logger }),
           onTurnEnd: async (input, record) => {
+            if (record) this.recordEvidence(record.workspaceKey, 'capture', 1)
             await createTurnWorklog(memoryStore, resolved, input, record, logger)
           },
         })
@@ -508,6 +555,23 @@ export class MemoryService extends TypertRemoteService {
           if (cwd !== undefined && cwd !== '') this.recentWorkspaceKey = normalizeWorkspaceKey(cwd)
           try {
             capture.onSessionEvent(session, event)
+            if (event.type === 'user/message') {
+              const { source, content } = event.data
+              if (source.kind === 'memloom') {
+                const bytes = Buffer.byteLength(
+                  content
+                    .filter((b) => b.type === 'text')
+                    .map((b) => b.text)
+                    .join('\n'),
+                )
+                this.recordEvidence(
+                  source.scopeKey,
+                  'recall',
+                  source.changes.filter((c) => c.action !== 'remove').length,
+                  bytes,
+                )
+              }
+            }
           } catch {
             // Capturing must never break a session event.
           }
@@ -539,11 +603,16 @@ export class MemoryService extends TypertRemoteService {
           cursorStore,
           ...(logger === undefined ? {} : { logger }),
           lastProcessedSeqFor: (sessionId: string) => memoryStore.maxEpisodeSourceSeq(sessionId),
-          pendingEpisodeCount: (workspaceKey: string) =>
-            memoryStore.episodeList({
-              workspaceKey,
-              statuses: ['new', 'failed-retryable'],
-            }).length,
+          pendingEpisodeCount: (workspaceKey: string) => {
+            const cutoff = dreamCutoff(new Date(), resolved.dreamLookbackDays ?? 7)
+            return memoryStore
+              .episodeList({
+                workspaceKey,
+                statuses: ['new', 'failed-retryable'],
+                since: cutoff,
+              })
+              .filter((episode) => eligibleEpisode(episode, workspaceKey, cutoff)).length
+          },
           workspaceRootFor: (workspaceKey: string) =>
             memoryStore.episodeWorkspaceRoot(workspaceKey),
           isWorkspaceIdle: (workspaceKey: string) => {
@@ -726,6 +795,8 @@ export class MemoryService extends TypertRemoteService {
         this.searchIndex = undefined
         store?.stop()
         await store?.flush()
+        this.localSummaries.clear()
+        this.stageEvidence.clear()
         await domain.close()
       }
     })
@@ -915,12 +986,30 @@ export class MemoryService extends TypertRemoteService {
       (total, record) => total + Buffer.byteLength(`${record.title}${record.body}`, 'utf8'),
       0,
     )
+    const recentDream =
+      store
+        .dreamList()
+        .find((run) => workspaceKey === 'all' || run.scopeKey === (workspaceKey ?? 'global')) ??
+      null
+    const healthScope: MemoryScope =
+      workspaceKey !== null && workspaceKey !== 'all'
+        ? { kind: 'workspace', key: workspaceKey, root: workspaceKey }
+        : { kind: 'global' }
+    const cacheRoot = this.summaryCacheRoot()
+    const health = await computeHealthForScope({
+      store,
+      scope: healthScope,
+      config: this.resolvedConfig,
+      host: 'dsh',
+      ...(cacheRoot === undefined ? {} : { cacheRoot }),
+    })
     return {
       workspaceKey,
       counts,
       pendingReview: counts.pending,
-      recentDream: store.dreamList(1)[0] ?? null,
+      recentDream,
       index: { entries: visibleActive.length, bytes },
+      health: { ...health, ...this.stageEvidence.get(workspaceKey ?? '') },
     }
   }
 
@@ -1079,6 +1168,8 @@ export class MemoryService extends TypertRemoteService {
     }
     const store = this.requireStore()
     const id = MemoryId(req.id)
+    const before = store.get(id)
+    const candidate = this.localSummaries.get(id)
     let result: MemoryRecord
     if (req.action === 'accept') {
       result = await store.acceptProposal(id)
@@ -1089,6 +1180,24 @@ export class MemoryService extends TypertRemoteService {
         'MEMORY_INVALID_QUERY',
         `unknown review action '${String(req.action)}'`,
       )
+    }
+    const root = this.summaryCacheRoot()
+    if (root) await reconcileReviewedSummary(root, 'dsh', before, result)
+    if (
+      candidate &&
+      before &&
+      before.status === 'pending' &&
+      result.status === 'active' &&
+      candidate.revision === before.contentRevision &&
+      candidate.hash === before.contentHash &&
+      before.title === result.title &&
+      before.body === result.body
+    ) {
+      this.localSummaries.set(id, {
+        ...candidate,
+        revision: result.contentRevision,
+        hash: result.contentHash,
+      })
     }
     this.emitChanged()
     return result
@@ -1195,6 +1304,12 @@ export class MemoryService extends TypertRemoteService {
     }
     try {
       const report = await importMemories(store, this.requireDomain(), req.payload, options)
+      if (options.mode === 'replace' && options.targetScope) {
+        this.clearDerivedScope(options.targetScope)
+        const root = this.summaryCacheRoot()
+        if (root)
+          await invalidateExportScopeSummaries(root, options.targetScope, this.allSummaryScopes())
+      }
       this.emitChanged()
       return report
     } finally {
@@ -1224,6 +1339,11 @@ export class MemoryService extends TypertRemoteService {
       (work) => store.runSerialized(work),
     )
     this.searchIndex?.rebuild(store.activeRecords())
+    this.clearDerivedScope(req.scope)
+    const rebuildCacheRoot = this.summaryCacheRoot()
+    if (rebuildCacheRoot !== undefined) {
+      await invalidateExportScopeSummaries(rebuildCacheRoot, req.scope, workspaceKeys)
+    }
     this.emitChanged()
     const replayed = await this.replayRebuiltScope(workspaceKeys, req.since)
     return {
@@ -1282,6 +1402,7 @@ export class MemoryService extends TypertRemoteService {
   async purgeAll(request: PurgeRequest): Promise<PurgeReport> {
     const req = this.requireObject<PurgeRequest>(request, 'purgeAll request')
     const store = this.requireStore()
+    const beforeScopes = this.allSummaryScopes()
     const report = await purgeAllMemories(
       this.requireDomain(),
       store.operationRunner,
@@ -1290,6 +1411,11 @@ export class MemoryService extends TypertRemoteService {
       (work) => store.runSerialized(work),
     )
     this.searchIndex?.rebuild(store.activeRecords())
+    this.clearDerivedScope(req.scope)
+    const purgeCacheRoot = this.summaryCacheRoot()
+    if (purgeCacheRoot !== undefined) {
+      await invalidateExportScopeSummaries(purgeCacheRoot, req.scope, beforeScopes)
+    }
     this.emitChanged()
     return report
   }
@@ -1911,11 +2037,90 @@ export class MemoryService extends TypertRemoteService {
     // Undo writes domain rows directly, so run it inside the store's write
     // queue to keep concurrent business writes out of the same rows.
     const report = await store.runSerialized(() => store.operationRunner.undoDream(id))
+    for (const detail of report.details)
+      if (detail.memoryId) this.localSummaries.delete(detail.memoryId)
+    const run = store.getDream(id)
+    if (run) this.stageEvidence.delete(run.scopeKey === 'global' ? '' : run.scopeKey)
     // Rebuild the derived index from the current truth: no change notification
     // fires for these writes.
     this.searchIndex?.rebuild(store.activeRecords())
+    const cacheRoot = this.summaryCacheRoot()
+    if (cacheRoot !== undefined) {
+      if (run) await clearScopeDiagnostics(cacheRoot, run.scopeKey)
+      const ids = report.details
+        .map((detail) => detail.memoryId)
+        .filter((value): value is string => value !== undefined && value.length > 0)
+      for (const scopeKey of this.allSummaryScopes()) {
+        await invalidateSummariesSafe(cacheRoot, scopeKey, ids.length > 0 ? ids : undefined)
+      }
+    }
     this.emitChanged()
     return report
+  }
+
+  private clearDerivedScope(scope: ExportScope): void {
+    const key =
+      typeof scope === 'string'
+        ? scope
+        : 'workspaceKey' in scope
+          ? scope.workspaceKey
+          : 'bot:' + scope.botKey
+    for (const [id, c] of this.localSummaries)
+      if (key === 'all' || key === c.scope) this.localSummaries.delete(id)
+    if (key === 'all') this.stageEvidence.clear()
+    else this.stageEvidence.delete(key === 'global' ? '' : key)
+  }
+
+  private recordEvidence(
+    scope: string,
+    stage: 'capture' | 'recall',
+    count: number,
+    sentBytes?: number,
+  ): void {
+    const at = new Date().toISOString()
+    this.stageEvidence.set(scope, {
+      ...this.stageEvidence.get(scope),
+      [stage]: { code: 'ok', at, count },
+      lastSuccessAt: at,
+      ...(sentBytes === undefined ? {} : { sentBytes }),
+    })
+  }
+
+  // Opaque DSH storage domains may have no filesystem root. Keep those
+  // summaries bound to this service lifetime rather than guessing a user path.
+  async loadIndexSummaries(workspaceKey: string | null): Promise<ReadonlyMap<string, string>> {
+    const root = this.summaryCacheRoot()
+    const records = this.activeInScope(workspaceKey)
+    const result = new Map(root ? await loadSummarySnapshot(root, 'dsh', records) : [])
+    for (const r of records) {
+      const c = this.localSummaries.get(r.id)
+      if (
+        c &&
+        c.hash === r.contentHash &&
+        c.revision === r.contentRevision &&
+        c.scope === summaryScopeKey(r.scope)
+      )
+        result.set(r.id, c.text)
+    }
+    return result
+  }
+
+  private summaryCacheRoot(): string | undefined {
+    const domain = this.domain as { root?: unknown; dir?: unknown } | undefined
+    if (typeof domain?.root === 'string' && domain.root.length > 0) return domain.root
+    if (typeof domain?.dir === 'string' && domain.dir.length > 0) return domain.dir
+    return undefined
+  }
+
+  private allSummaryScopes(): string[] {
+    const scopes = new Set<string>(['global'])
+    const domain = this.domain
+    if (domain !== undefined) {
+      for (const [, record] of domain.table('memories').entries()) {
+        scopes.add(summaryScopeKey(record.scope))
+      }
+    }
+    return [...scopes]
   }
 
   /** Build an export payload for one scope (no file I/O). */

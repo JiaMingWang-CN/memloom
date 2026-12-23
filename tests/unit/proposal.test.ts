@@ -5,6 +5,7 @@ import {
   normalizeTitle,
   type DreamProposalOutput,
 } from '../../src/host/proposal.ts'
+import { computeDreamOutcome } from '../../src/core/proposal.ts'
 import { makeMemoryRecord } from '../helpers/factory.ts'
 
 function output(overrides: Partial<DreamProposalOutput> = {}): DreamProposalOutput {
@@ -62,5 +63,45 @@ describe('duplicate policy', () => {
       reviewedByUserAt: '2026-11-20T00:00:00.000Z',
     })
     expect(applyDuplicatePolicy(edited, output())).toBe('skip-active')
+  })
+
+  it('computes outcome breakdown for empty, duplicate, updated, and auto-accepted runs', () => {
+    expect(
+      computeDreamOutcome({
+        created: 0,
+        updated: 0,
+        duplicates: 0,
+        unused: 2,
+        empty: true,
+        accepted: 0,
+      }),
+    ).toEqual({
+      created: 0,
+      updated: 0,
+      duplicates: 0,
+      unused: 2,
+      empty: true,
+      pending: 0,
+      activated: 0,
+    })
+
+    expect(
+      computeDreamOutcome({
+        created: 1,
+        updated: 1,
+        duplicates: 1,
+        unused: 0,
+        empty: false,
+        accepted: 1,
+      }),
+    ).toEqual({
+      created: 1,
+      updated: 1,
+      duplicates: 1,
+      unused: 0,
+      empty: false,
+      pending: 1,
+      activated: 1,
+    })
   })
 })

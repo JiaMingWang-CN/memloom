@@ -3,7 +3,7 @@
 `memloom`（原 `dsh-memory`）在 `src/desktop/` 与隔离打包工程 `desktop/` 提供 **Memloom Desktop**，可在同一台电脑上管理 DSH、Antigravity（AGY）、Hermes Agent 与自定义目录的记忆库。
 
 > [!NOTE]
-> `v0.5.0` 支持 DSH、AGY 与 Hermes。Windows `win-x64` 安装程序可从 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.5.0) 下载。
+> `v0.6.0` 支持 DSH、AGY 与 Hermes。Windows `win-x64` 安装程序可从 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.6.0) 下载。
 
 ---
 
@@ -49,7 +49,9 @@
 
 - 每个 Hermes Profile 可作为迁移来源或目标。Desktop 将 `<HERMES_ROOT>/memloom/global.json` 与 `<PROFILE_HOME>/memloom/memory.json` 作为一个 Profile 打开，前者存放共享的 `global` 与 `workspace` 记忆，后者存放该 Profile 的 `bot` 记忆与会话片段。
 - 旧版 Hermes 库须先在 Hermes 中启动 memloom 完成带备份的双域迁移，再交给 Desktop 管理。使用自定义存储环境变量时，先核对 Desktop 显示的两个路径与 Hermes 实际使用的文件。详见 [Hermes 指南](hermes.md)。
-- 「宿主配置」以当前 Profile 为准，显示两个库的路径，并提供 30 项运行配置。改变 Dream 模型相关字段时会同步当前 Profile 的 `config.yaml`。详见 [配置](configuration.md)。
+- 「宿主配置」以当前 Profile 为准，显示两个库的路径，并提供 31 项运行配置（含 `recallMode`，切换回 `baseline` 不会自动授权后台模型调用）。改变 Dream 模型相关字段时会同步当前 Profile 的 `config.yaml`。详见 [配置](configuration.md)。
+- 可选后台摘要当前只处理通过 Desktop 为 Hermes 新建的单条记忆及正文编辑。Hermes 必须使用固定模型，且 `auxiliary.memloom_dream` 中的供应商和模型必须与已保存设置一致。支持 `ollama`、`vllm`、`llamacpp`，要求显式配置 `http://127.0.0.1:<端口>/v1`。仅直连该地址的 `/chat/completions`，不发送凭据、不跟随重定向、不附带会话历史。授权前请确认本机服务可信。DSH、AGY 和不可验证的路由仅使用本地提取与 Dream 同次摘要。
+- 「宿主配置 → 后台摘要」提供本机独立授权查看、开启与撤销。授权绑定目标宿主、Profile、数据根、固定供应商、模型与不含认证信息的服务端点或代理链，不随配置导出、导入或 Profile 复制传递；默认关闭，开启前展示出站字段与费用范围说明。无法核实固定路由或隔离上下文的宿主（例如仅提供模型档位提示的 AGY）禁用开启，仅保留随时撤销与本地提取。
 - 对当前 Profile 执行「重建」或「清空全部」时，默认范围为 `bot:<profileName>`。清空确认口令为 `PURGE bot:<profileName>`。选中包含共享域后，操作会影响同一根目录下全部 Profile 可见的全局和工作区记忆，清空确认口令为 `PURGE all`。
 - 安装或更新时，插件本体写入共享根目录的 `plugins/memloom`，MCP 配置写入选中的 Profile。目标目录中的 Git 工作区和无法识别的文件会阻止插件替换。可在「宿主配置」选择 Hermes CLI 路径。Desktop 在能精确选择该 Profile 时尝试调用 Hermes CLI。若找不到 CLI、混合大小写等名称或根路径会被 CLI 重新解释，或 CLI 无法找到共享插件，MCP 仍可配置。根据操作提示检查钩子和 `/memloom` 命令是否已启用。
 - 卸载时移除选中 Profile 的 memloom MCP 与 Dream 配置，保留记忆、运行时配置及备份。若其他 Profile 仍可能使用共享插件，本体会保留。要停止所选 Profile 的钩子，在其 `config.yaml` 的 `plugins.disabled` 中加入 `memloom/.hermes-plugin`。
@@ -85,7 +87,7 @@ pnpm --dir desktop run pack:win
 打包完成后将在 `dist/desktop-release/` 下生成向导式 Windows 安装程序（支持自定义安装路径、创建桌面与开始菜单快捷方式，卸载时保留 `%APPDATA%/memloom-desktop/` 用户数据）：
 
 ```text
-dist/desktop-release/memloom-desktop-0.5.0-win-x64-setup.exe
+dist/desktop-release/memloom-desktop-0.6.0-win-x64-setup.exe
 ```
 
 > [!TIP]

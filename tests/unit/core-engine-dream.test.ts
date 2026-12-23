@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
+import * as fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { dreamCutoff, eligibleEpisode } from '../../src/core/dream-eligibility.ts'
 import { MemoryEngine } from '../../src/core/engine.ts'
 import { OperationError } from '../../src/core/operations.ts'
+import {
+  invalidateSummaries,
+  putSummary,
+  readSummary,
+  SUMMARY_RULES_VERSION,
+  type SummaryKey,
+} from '../../src/shared/summary-cache.ts'
 import {
   MEMORY_DOMAIN_NAME,
   MEMORY_TABLE_SCHEMAS,
@@ -106,6 +117,9 @@ describe('MemoryEngine two-stage dream, organize and lifecycle', () => {
     expect(ep2).toBeDefined()
 
     const prepared = await engine.prepareDream({ scope: WS_SCOPE })
+    await expect(engine.prepareDream({ scope: WS_SCOPE, trigger: 'auto' })).rejects.toMatchObject({
+      code: 'MEMORY_CONFLICT',
+    })
     expect(prepared.episodeIds).toEqual([ep1!.id, ep2!.id])
     expect(prepared.systemPrompt).toContain('consolidate')
     expect(prepared.userPrompt).toContain(ep1!.id)
@@ -206,6 +220,15 @@ describe('MemoryEngine two-stage dream, organize and lifecycle', () => {
       skippedDuplicates: 0,
       processedEpisodes: 0,
       skippedEpisodes: 2,
+      outcome: {
+        created: 0,
+        updated: 0,
+        duplicates: 0,
+        unused: 2,
+        empty: true,
+        pending: 0,
+        activated: 0,
+      },
     })
     expect(domain.table('dreams').get(prepared.dreamId as never)?.status).toBe('completed')
     expect(domain.table('episodes').get(ep1!.id)?.status).toBe('skipped')
@@ -598,5 +621,231 @@ describe('MemoryEngine two-stage dream, organize and lifecycle', () => {
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof OperationError && err.code === 'MEMORY_INVALID_CONTENT',
     )
+  })
+
+  it('过期三条不能触发空 Dream', async () => {
+    const fixedNow = new Date('2026-12-19T12:00:00.000Z')
+    const nineDaysAgo = new Date(fixedNow.getTime() - 9 * 86_400_000).toISOString()
+    const sevenDaysAgo = new Date(fixedNow.getTime() - 7 * 86_400_000).toISOString()
+    const tenDaysAgo = new Date(fixedNow.getTime() - 10 * 86_400_000).toISOString()
+    const threeDaysAgo = new Date(fixedNow.getTime() - 3 * 86_400_000).toISOString()
+
+    // dreamCutoff computes now - days and tightens with later explicit since
+    expect(dreamCutoff(fixedNow, 7)).toBe(sevenDaysAgo)
+    expect(dreamCutoff(fixedNow, 7, tenDaysAgo)).toBe(sevenDaysAgo)
+    expect(dreamCutoff(fixedNow, 7, threeDaysAgo)).toBe(threeDaysAgo)
+
+    const cutoff = dreamCutoff(fixedNow, 7)
+    const baseEp = {
+      id: 'ep-1' as never,
+      sessionId: 'sess-1',
+      workspaceKey: WS_SCOPE.key,
+      workspaceRoot: WS_SCOPE.root,
+      kind: 'turn' as const,
+      status: 'new' as const,
+      attempts: 0,
+      turn: 1,
+      sourceSeqs: [1],
+      files: [],
+      createdAt: sevenDaysAgo,
+    }
+    const onBoundary = eligibleEpisode(baseEp, WS_SCOPE.key, cutoff)
+    expect(onBoundary).toBe(true)
+    expect(eligibleEpisode({ ...baseEp, createdAt: nineDaysAgo }, WS_SCOPE.key, cutoff)).toBe(false)
+    expect(
+      eligibleEpisode({ ...baseEp, workspaceKey: OTHER_WS_SCOPE.key }, WS_SCOPE.key, cutoff),
+    ).toBe(false)
+    expect(eligibleEpisode({ ...baseEp, status: 'processing' }, WS_SCOPE.key, cutoff)).toBe(false)
+    expect(eligibleEpisode({ ...baseEp, status: 'failed-retryable' }, WS_SCOPE.key, cutoff)).toBe(
+      true,
+    )
+
+    // prepareDream with trigger=auto tightens an earlier since to dreamCutoff, while
+    // keeping public MCP empty-batch compatibility (returns dreamId + empty episodeIds).
+    const domain = createInMemoryDomain()
+    const engine = new MemoryEngine({
+      domain,
+      config: { dreamLookbackDays: 7, dreamMaxEpisodes: 10 },
+      now: () => fixedNow,
+    })
+    await engine.recover()
+
+    for (let i = 1; i <= 3; i += 1) {
+      const ep = await engine.appendEpisode({
+        sessionId: 'sess-old',
+        workspaceKey: WS_SCOPE.key,
+        workspaceRoot: WS_SCOPE.root,
+        kind: 'turn',
+        turn: i,
+        sourceSeqs: [i],
+        prompt: `Old episode ${i}`,
+      })
+      await domain.table('episodes').put(ep!.id, { ...ep!, createdAt: nineDaysAgo })
+    }
+
+    const preparedAuto = await engine.prepareDream({
+      scope: WS_SCOPE,
+      trigger: 'auto',
+      since: tenDaysAgo,
+    })
+    expect(preparedAuto.episodeIds).toEqual([])
+    expect(typeof preparedAuto.dreamId).toBe('string')
+    const committedEmpty = await engine.commitDream({
+      dreamId: preparedAuto.dreamId,
+      memories: [],
+    })
+    expect(committedEmpty.status).toBe('completed')
+  })
+
+  it('旧正文摘要不能覆盖审阅后的版本', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'memloom-summary-cache-'))
+    try {
+      const domain = createInMemoryDomain()
+      const candidates: Array<{
+        scope: string
+        id: string
+        revision: number
+        hash: string
+        text: string
+      }> = []
+      const engine = new MemoryEngine({
+        domain,
+        config: { dreamLookbackDays: 7, dreamMaxEpisodes: 10 },
+        onSummaryCandidates: async (items) => {
+          for (const item of items) candidates.push(item)
+        },
+      })
+      await engine.recover()
+
+      const ep = await engine.appendEpisode({
+        sessionId: 'sess-sum',
+        workspaceKey: WS_SCOPE.key,
+        workspaceRoot: WS_SCOPE.root,
+        kind: 'turn',
+        turn: 1,
+        sourceSeqs: [1],
+        prompt: 'Retry policy and build flag notes',
+      })
+      expect(ep).toBeDefined()
+
+      // Single dream response with two proposals: one missing summary, one conflicting summary.
+      let dreamCalls = 0
+      const prepared = await engine.prepareDream({ scope: WS_SCOPE })
+      const outputProps = (
+        prepared.outputSchema as {
+          properties?: { memories?: { items?: { properties?: Record<string, unknown> } } }
+        }
+      ).properties?.memories?.items?.properties
+      expect(outputProps).toHaveProperty('summary')
+
+      dreamCalls += 1
+      const committed = await engine.commitDream({
+        dreamId: prepared.dreamId,
+        memories: [
+          {
+            type: 'lesson',
+            title: 'Build flag rule',
+            body: 'Always pass --frozen-lockfile in CI builds.',
+            confidence: 0.9,
+            importance: 0.8,
+            sourceEpisodeIds: [ep!.id],
+          },
+          {
+            type: 'lesson',
+            title: 'Retry policy rule',
+            body: 'Retry HTTP 429 up to 3 times with backoff.',
+            summary: 'Never retry HTTP 429 more than 5 times.',
+            confidence: 0.9,
+            importance: 0.8,
+            sourceEpisodeIds: [ep!.id],
+          },
+        ],
+      })
+      expect(dreamCalls).toBe(1)
+      expect(committed.createdIds).toHaveLength(2)
+
+      // Pending proposals must not appear in normal search hits.
+      const pendingHits = engine.search({
+        query: 'frozen-lockfile Retry',
+        workspaceKey: WS_SCOPE.key,
+      }).results
+      expect(pendingHits).toHaveLength(0)
+
+      // Conflicting summary must NOT be emitted/stored; missing summary falls back locally.
+      expect(candidates).toHaveLength(0)
+
+      // Strict schemas: MemoryRecord, DreamRun, and export payload carry NO extra summary field.
+      const rawMem = domain.table('memories').get(committed.createdIds[0]! as never)
+      const rawDream = domain.table('dreams').get(prepared.dreamId as never)
+      expect(rawMem).not.toHaveProperty('summary')
+      expect(rawDream).not.toHaveProperty('summary')
+      const exported = engine.export({ scope: 'all', includeArchived: true })
+      const oldReaderAccepted = exported.memories.every(
+        (m) => !('summary' in (m as unknown as Record<string, unknown>)),
+      )
+      expect(oldReaderAccepted).toBe(true)
+
+      // Cache round-trip + invalidation on review edit, reject, undo, delete, merge, replace, purge, and late writer.
+      const [missingId, conflictId] = committed.createdIds
+      const rec0 = engine.read(missingId!, WS_SCOPE.key)
+      const baseKey: SummaryKey = {
+        domain: 'memories',
+        scope: WS_SCOPE.key,
+        id: rec0.id,
+        revision: rec0.contentRevision,
+        hash: rec0.contentHash,
+        rules: SUMMARY_RULES_VERSION,
+        epoch: 'epoch-1',
+      }
+      await putSummary(tmpRoot, baseKey, 'Always pass --frozen-lockfile in CI builds.')
+      expect(await readSummary(tmpRoot, baseKey)).toBe(
+        'Always pass --frozen-lockfile in CI builds.',
+      )
+
+      // Approve with edited body invalidates the old summary key.
+      const reviewed = await engine.review({
+        id: missingId!,
+        action: 'accept',
+        body: 'Always pass --strict-frozen-lockfile in CI builds.',
+        workspaceKey: WS_SCOPE.key,
+      })
+      await invalidateSummaries(tmpRoot, WS_SCOPE.key, [missingId!])
+      const staleSummary = await readSummary(tmpRoot, {
+        ...baseKey,
+        revision: reviewed.contentRevision,
+        hash: reviewed.contentHash,
+      })
+      expect(staleSummary).toBeUndefined()
+      expect(await readSummary(tmpRoot, baseKey)).toBeUndefined()
+
+      // Reject invalidates cached summary for rejected proposal.
+      const rec1 = engine.read(conflictId!, WS_SCOPE.key)
+      const key1: SummaryKey = {
+        ...baseKey,
+        id: rec1.id,
+        revision: rec1.contentRevision,
+        hash: rec1.contentHash,
+      }
+      await putSummary(tmpRoot, key1, 'Retry HTTP 429 up to 3 times.')
+      await engine.review({ id: conflictId!, action: 'reject', workspaceKey: WS_SCOPE.key })
+      await invalidateSummaries(tmpRoot, WS_SCOPE.key, [conflictId!])
+      expect(await readSummary(tmpRoot, key1)).toBeUndefined()
+
+      // Whole-scope invalidation rotates epoch and discards concurrent late putSummary.
+      await putSummary(tmpRoot, baseKey, 'Should be invalidated by purge/replace.')
+      await invalidateSummaries(tmpRoot, WS_SCOPE.key)
+      await putSummary(tmpRoot, baseKey, 'Late stale writer payload.')
+      expect(await readSummary(tmpRoot, baseKey)).toBeUndefined()
+
+      // Delete & undoDream & replace import & purgeAll keep record strict.
+      await engine.undoDream(prepared.dreamId)
+      const purged = await engine.purgeAll({
+        scope: { workspaceKey: WS_SCOPE.key },
+        confirmText: `PURGE ${WS_SCOPE.key}`,
+      })
+      expect(purged.deleted).toBeGreaterThanOrEqual(0)
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
   })
 })

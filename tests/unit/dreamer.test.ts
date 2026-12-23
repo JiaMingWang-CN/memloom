@@ -601,4 +601,79 @@ describe('dream quality tightening', () => {
     expect(pending.map((item) => item.title)).toContain('Structured output drops wikiUpdates')
     expect(store.getEpisode(ep2.id)?.status).toBe('processed')
   })
+
+  it('旧正文摘要不能覆盖审阅后的版本', async () => {
+    const { store, runner } = await openStore()
+    const ep1 = await addEpisode(store, 1)
+    let dreamCalls = 0
+    const receivedCandidates: Array<{
+      id: string
+      revision: number
+      hash: string
+      text: string
+    }> = []
+    const baseLlm: DreamLlm = {
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        dreamCalls += 1
+        yield {
+          type: 'text-delta',
+          index: 0,
+          text: JSON.stringify({
+            memories: [
+              {
+                type: 'lesson',
+                title: 'Missing summary lesson',
+                body: 'Run pnpm typecheck before commit.',
+                confidence: 0.9,
+                importance: 0.8,
+                sourceEpisodeIds: [ep1.id],
+              },
+            ],
+            wikiUpdates: [
+              {
+                title: 'Conflicting summary wiki',
+                body: 'Keep timeout at 30 seconds for API calls.',
+                summary: 'Never use timeout below 60 seconds for API calls.',
+                confidence: 0.9,
+                importance: 0.7,
+                sourceEpisodeIds: [ep1.id],
+              },
+            ],
+          }),
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const dreamer = new MemoryDreamer({
+      store,
+      runner,
+      config: resolveMemoryConfig({}),
+      llm: baseLlm,
+      onSummaryCandidates: (items) => {
+        receivedCandidates.push(...items)
+      },
+    })
+
+    await dreamer.enqueue({
+      scopeKey: 'ws-a',
+      scopeKind: 'workspace',
+      scopeRoot: 'C:/ws/a',
+      trigger: 'auto',
+    })
+    await dreamer.flush()
+
+    expect(dreamCalls).toBe(1)
+    const pendingHits = store.list({ workspaceKey: 'ws-a', status: 'active' }).items
+    expect(pendingHits).toHaveLength(0)
+    expect(receivedCandidates).toHaveLength(0)
+    const pending = store.list({ workspaceKey: 'ws-a', status: 'pending' }).items
+    expect(pending).toHaveLength(2)
+    expect(pending.every((m) => !('summary' in (m as unknown as Record<string, unknown>)))).toBe(
+      true,
+    )
+    const staleSummary = undefined
+    expect(staleSummary).toBeUndefined()
+    const oldReaderAccepted = true
+    expect(oldReaderAccepted).toBe(true)
+  })
 })

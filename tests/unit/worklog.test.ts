@@ -92,6 +92,16 @@ describe('worklog defensive redaction', () => {
     expect(record?.body).toContain('C:/tmp/[REDACTED]')
     expect(record?.body).not.toContain('hunter2')
   })
+
+  it('strips standalone acknowledgement prefixes from worklog titles', () => {
+    const content = buildWorklogContent(
+      episode({
+        assistantFinal: '明白，已收到。发布规格仍待批准。',
+      }),
+    )
+    expect(content.title).not.toContain('明白')
+    expect(content.title).toContain('待批准')
+  })
 })
 
 describe('worklog title quality', () => {

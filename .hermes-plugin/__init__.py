@@ -73,6 +73,7 @@ def _setup_cli_parser(parser: Any) -> None:
     cfg_set.add_argument("--dream-provider", default=None)
     cfg_set.add_argument("--dream-model", default=None)
     cfg_set.add_argument("--dream-reasoning-effort", default=None)
+    cfg_set.add_argument("--recall-mode", choices=("turn", "baseline"), default=None)
 
     import_user_md_parser = subparsers.add_parser(
         "import-user-md",
@@ -127,6 +128,9 @@ def _handle_cli_command(args: Any) -> int:
                         f"Allowed: {', '.join(setup_mod.VALID_REASONING_EFFORTS)}"
                     )
                 patch["dreamReasoningEffort"] = dream_effort.strip().lower()
+            recall_mode = getattr(args, "recall_mode", None)
+            if recall_mode is not None:
+                patch["recallMode"] = recall_mode
 
             updated = bridge_mod.invoke_hermes_hook(
                 "cli-cmd",
@@ -194,12 +198,13 @@ def register(ctx: Any) -> None:
         )
 
     hooks_mod = _load_local_module("memloom_hermes_hooks_reg", "hooks.py")
+    hooks_mod.attach_turn_coordinator(ctx, hooks_mod.TurnCoordinator())
     if hasattr(ctx, "register_system_prompt_section") and callable(ctx.register_system_prompt_section):
         ctx.register_system_prompt_section(
             "memloom.memory",
             hooks_mod.build_system_prompt_renderer(ctx),
             position="after_memory",
-            max_chars=4000,
+            max_chars=hooks_mod.SYSTEM_PROMPT_MAX_CHARS,
         )
 
     dream_mod = _load_local_module("memloom_hermes_dream_reg", "dream_runner.py")

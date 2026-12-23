@@ -350,4 +350,35 @@ describe('single remote service', () => {
       await host.dispose()
     }
   })
+
+  it('includes scoped health diagnostics in memory/overview without leaking other workspaces', async () => {
+    const host = await openService()
+    try {
+      await host.service.create({
+        type: 'lesson',
+        title: 'Alpha rule',
+        body: 'Alpha only rule.',
+        scope: 'workspace',
+        workspaceKey: 'ws-alpha',
+        workspaceRoot: 'C:/ws/alpha',
+      })
+      await host.service.create({
+        type: 'lesson',
+        title: 'Beta secret rule',
+        body: 'Beta only rule.',
+        scope: 'workspace',
+        workspaceKey: 'ws-beta',
+        workspaceRoot: 'C:/ws/beta-private',
+      })
+
+      const overview = await host.service.overview({ workspaceKey: 'ws-alpha' })
+      expect(overview.health).toBeDefined()
+      expect(overview.health?.overdue).toBe(false)
+      expect(overview.health?.scopeCounts.active).toBe(1)
+      expect(JSON.stringify(overview.health)).not.toContain('beta-private')
+      expect(JSON.stringify(overview.health)).not.toContain('ws-beta')
+    } finally {
+      await host.dispose()
+    }
+  })
 })

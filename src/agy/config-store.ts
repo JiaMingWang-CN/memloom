@@ -15,6 +15,7 @@ import {
   type ResolvedMemoryConfig,
 } from '../core/config.ts'
 import { OperationError } from '../core/operations.ts'
+import { markRecallEpochTransitioning, rotateRecallEpoch } from '../shared/recall-epoch.ts'
 import { readFileWithRetry, sha256Hex, writeFileAtomic } from './storage.ts'
 
 function isErrno(error: unknown, code: string): boolean {
@@ -141,14 +142,24 @@ export class AgyConfigStore {
         }
       }
 
+      const previousPatch = previous === undefined ? {} : this.parsePatch(previous)
+      const previousResolved = resolveMemoryConfig(previousPatch)
       const merged: Partial<MemoryConfig> = {
-        ...(previous === undefined ? {} : this.parsePatch(previous)),
+        ...previousPatch,
         ...cleanPatch,
       }
       for (const key of options?.unsetKeys ?? []) delete merged[key]
       const resolved = resolveMemoryConfig(merged)
+      const enabledChanged = previousResolved.enabled !== resolved.enabled
+      const epochRoot = path.dirname(this.configPath)
+      if (enabledChanged) {
+        await markRecallEpochTransitioning(epochRoot)
+      }
       const buffer = Buffer.from(JSON.stringify(merged, null, 2), 'utf8')
       await writeFileAtomic(this.configPath, buffer)
+      if (enabledChanged) {
+        await rotateRecallEpoch(epochRoot)
+      }
       this.lastHash = sha256Hex(buffer)
       this.lastStat = await fs.stat(this.configPath).catch(() => null)
       this.cachedConfig = resolved

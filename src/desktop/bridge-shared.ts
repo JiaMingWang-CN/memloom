@@ -83,6 +83,9 @@ export const IPC_CHANNELS = {
   memoryGetConfig: 'memory:getConfig',
   memoryUpdateConfig: 'memory:updateConfig',
 
+  summaryConsentGet: 'summaryConsent:get',
+  summaryConsentSet: 'summaryConsent:set',
+
   aggregateSearch: 'aggregate:search',
   aggregateListWorkspaces: 'aggregate:listWorkspaces',
   aggregateOverview: 'aggregate:overview',
@@ -172,6 +175,10 @@ export function createDesktopBridge(ipc: PreloadIpcRendererLike): DesktopBridgeA
       purgeAll: (request) => invoke(IPC_CHANNELS.memoryPurgeAll, request),
       getConfig: (request) => invoke(IPC_CHANNELS.memoryGetConfig, request),
       updateConfig: (request) => invoke(IPC_CHANNELS.memoryUpdateConfig, request),
+    },
+    summaryConsent: {
+      get: (request) => invoke(IPC_CHANNELS.summaryConsentGet, request),
+      set: (request) => invoke(IPC_CHANNELS.summaryConsentSet, request),
     },
     aggregate: {
       overview: (request) => invoke(IPC_CHANNELS.aggregateOverview, request),

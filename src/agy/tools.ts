@@ -20,7 +20,21 @@ import type { ExportScope, ImportOptions, MemoryExport } from '../core/exchange.
 import { OperationError, type OperationErrorCode } from '../core/operations.ts'
 import type { SyncableMemoryDomain } from '../core/storage-contract.ts'
 import { normalizeWorkspaceKey, parseBotScopeKey, type BotIdentity } from '../core/workspace.ts'
-import { DreamId, memoryStatusSchema, memoryTypeSchema, type MemoryScope } from '../shared/types.ts'
+import {
+  reconcileReviewedSummary,
+  clearScopeDiagnostics,
+  invalidateExportScopeSummaries,
+  invalidateSummariesSafe,
+  summaryScopeKey,
+} from '../shared/summary-cache.ts'
+import { writeOutcomeSafe } from '../shared/dream-outcomes.ts'
+import {
+  DreamId,
+  MemoryId,
+  memoryStatusSchema,
+  memoryTypeSchema,
+  type MemoryScope,
+} from '../shared/types.ts'
 import type { AgyConfigStore } from './config-store.ts'
 import type { AgySessionStateStore } from './session-state.ts'
 import { readFileWithRetry } from './storage.ts'
@@ -362,6 +376,7 @@ const dreamProposalSchema = z
     sourceEpisodeIds: z.array(z.string()).optional(),
     tags: z.array(z.string()).optional(),
     supersedes: z.array(z.string()).optional(),
+    summary: z.string().optional(),
   })
   .strict()
 
@@ -477,6 +492,7 @@ const CONFIG_FIELD_SCHEMAS: Partial<Record<keyof MemoryConfig, z.ZodTypeAny>> = 
   refreshMinIntervalMs: naturalInt().optional(),
   refreshMaxBytes: naturalInt().optional(),
   refreshResetBytes: naturalInt().optional(),
+  recallMode: z.enum(['turn', 'baseline']).optional(),
   worklogCapture: z.enum(['significant', 'off']).optional(),
   worklogRetentionDays: naturalInt().optional(),
   episodeRetentionDays: naturalInt().optional(),
@@ -619,6 +635,7 @@ function toRawProposal(item: {
   sourceEpisodeIds?: readonly string[] | undefined
   tags?: readonly string[] | undefined
   supersedes?: readonly string[] | undefined
+  summary?: string | undefined
 }): RawDreamProposalInput {
   return {
     type: item.type,
@@ -630,6 +647,7 @@ function toRawProposal(item: {
     ...(item.sourceEpisodeIds === undefined ? {} : { sourceEpisodeIds: item.sourceEpisodeIds }),
     ...(item.tags === undefined ? {} : { tags: item.tags }),
     ...(item.supersedes === undefined ? {} : { supersedes: item.supersedes }),
+    ...(item.summary === undefined ? {} : { summary: item.summary }),
   }
 }
 
@@ -669,7 +687,11 @@ function resolveDreamMemoryScope(
  */
 export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefinition[] {
   const { domain, engine, configStore } = deps
-  const editableFields = deps.editableConfigFields ?? AGY_EDITABLE_CONFIG_FIELDS
+  const editableFields =
+    deps.editableConfigFields ??
+    (deps.hostLabel === 'Hermes'
+      ? AGY_EDITABLE_CONFIG_FIELDS
+      : ([...AGY_EDITABLE_CONFIG_FIELDS, 'recallMode'] as const))
   const hostLabel = deps.hostLabel ?? 'AGY'
   const enableBotScope = deps.enableBotScope ?? hostLabel === 'Hermes'
   const defaultBot = deps.defaultBot ?? null
@@ -881,6 +903,9 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
             undefined,
             bot,
           )
+          await invalidateSummariesSafe(deps.dataDir, summaryScopeKey(result.record.scope), [
+            result.record.id,
+          ])
           return {
             id: result.record.id,
             contentRevision: result.record.contentRevision,
@@ -917,6 +942,9 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
             undefined,
             botKey,
           )
+          await invalidateSummariesSafe(deps.dataDir, summaryScopeKey(archived.scope), [
+            archived.id,
+          ])
           return {
             id: archived.id,
             status: archived.status,
@@ -1001,16 +1029,64 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
     {
       name: 'memory_status',
       description:
-        'Read-only summary of memory store counters (active/pending/archived/episodes/audit/operations), latest recovery report, recent dream run, and active configuration.',
+        'Read-only summary of memory store counters (scoped active/pending/archived/episodes), recent scoped dream run, and safe configuration fields.',
       inputSchema: toJsonSchema(memoryStatusToolSchema),
       sensitive: false,
       async execute(rawArgs, ctx) {
         parseArgs(memoryStatusToolSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         await syncForRead()
         const status = engine.status()
+        const bot = effectiveBotOf(ctx)
+        const healthScope: MemoryScope =
+          ctx.workspace !== null
+            ? { kind: 'workspace', key: ctx.workspace.key, root: ctx.workspace.root }
+            : bot !== null
+              ? { kind: 'bot', key: bot.key, name: bot.name }
+              : { kind: 'global' }
+        const health = await engine.healthForScope(healthScope, {
+          cacheRoot: deps.dataDir,
+          host: bot !== null ? 'hermes' : 'agy',
+        })
+        // Never spread the management status: it includes every workspace and
+        // may contain paths, free-form errors and provider configuration.
+        const { active = 0, pending = 0, archived = 0, episodes = 0 } = health.scopeCounts
+        const {
+          dreamProvider: _provider,
+          dreamModel: _model,
+          dreamReasoningEffort: _effort,
+          ...config
+        } = status.config
+        const key =
+          healthScope.kind === 'workspace'
+            ? healthScope.key
+            : healthScope.kind === 'bot'
+              ? 'bot:' + healthScope.key
+              : 'global'
+        const recent = engine.dreamList().find((run) => run.scopeKey === key)
         return {
-          ...status,
-          workspace: ctx.workspace,
+          ready: status.ready,
+          counts: {
+            active,
+            pending,
+            archived,
+            stored: active + pending + archived,
+            queuedEpisodes: episodes,
+          },
+          recentDream: recent
+            ? {
+                id: recent.id,
+                status: recent.status,
+                trigger: recent.trigger,
+                startedAt: recent.startedAt,
+                finishedAt: recent.finishedAt,
+                episodes: recent.episodes,
+                committed: recent.committed,
+                pending: recent.pending,
+              }
+            : null,
+          config,
+          health,
+          workspace: ctx.workspace ? { kind: 'workspace' } : null,
           trustedHost: ctx.trustedHost,
         }
       },
@@ -1145,7 +1221,7 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       sensitive: false,
       async execute(rawArgs, ctx) {
         const args = parseArgs(memoryDreamCommitSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
-        return await runWrite(async () => {
+        const committed = await runWrite(async () => {
           assertDreamScopeVisible(args.dreamId, ctx)
           return await engine.commitDream({
             dreamId: args.dreamId,
@@ -1153,6 +1229,13 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
             actor: 'model',
           })
         })
+        if (committed.outcome !== undefined) {
+          const dream = domain.table('dreams').get(DreamId(args.dreamId))
+          if (dream !== undefined) {
+            await writeOutcomeSafe(deps.dataDir, dream.scopeKey, dream.id, committed.outcome)
+          }
+        }
+        return committed
       },
     },
 
@@ -1187,7 +1270,7 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
       sensitive: false,
       async execute(rawArgs, ctx) {
         const args = parseArgs(memoryOrganizeCommitSchema, rawArgs, 'MEMORY_INVALID_CONTENT')
-        return await runWrite(async () => {
+        const committed = await runWrite(async () => {
           assertDreamScopeVisible(args.dreamId, ctx)
           return await engine.commitOrganize({
             dreamId: args.dreamId,
@@ -1195,6 +1278,13 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
             actor: 'model',
           })
         })
+        if (committed.outcome !== undefined) {
+          const dream = domain.table('dreams').get(DreamId(args.dreamId))
+          if (dream !== undefined) {
+            await writeOutcomeSafe(deps.dataDir, dream.scopeKey, dream.id, committed.outcome)
+          }
+        }
+        return committed
       },
     },
 
@@ -1213,10 +1303,13 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           ? 'all'
           : (ctx.workspace?.key ?? null)
 
+        const reviewBot = effectiveBotOf(ctx)
+        const summaryDomain = reviewBot ? 'hermes:' + (reviewBot.name ?? reviewBot.key) : 'agy'
         if (args.items !== undefined) {
           return await runWrite(async () => {
             const results = []
             for (const item of args.items!) {
+              const before = domain.table('memories').get(MemoryId(item.id))
               const reviewed = await engine.review({
                 id: item.id,
                 action: item.action,
@@ -1226,6 +1319,7 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
                 ...(item.tags === undefined ? {} : { tags: item.tags }),
                 ...(item.importance === undefined ? {} : { importance: item.importance }),
               })
+              await reconcileReviewedSummary(deps.dataDir, summaryDomain, before, reviewed)
               results.push(reviewed)
             }
             return { items: results }
@@ -1240,8 +1334,9 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         }
         const singleId = args.id
         const singleAction = args.action
-        return await runWrite(() =>
-          engine.review({
+        return await runWrite(async () => {
+          const before = domain.table('memories').get(MemoryId(singleId))
+          const reviewed = await engine.review({
             id: singleId,
             action: singleAction,
             workspaceKey: scopeSelector,
@@ -1249,8 +1344,10 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
             ...(args.body === undefined ? {} : { body: args.body }),
             ...(args.tags === undefined ? {} : { tags: args.tags }),
             ...(args.importance === undefined ? {} : { importance: args.importance }),
-          }),
-        )
+          })
+          await reconcileReviewedSummary(deps.dataDir, summaryDomain, before, reviewed)
+          return reviewed
+        })
       },
     },
 
@@ -1264,7 +1361,13 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         const scopeSelector: string | 'all' | null = ctx.approvedScopeOverride
           ? 'all'
           : (ctx.workspace?.key ?? null)
-        return await runWrite(() => engine.restore(args.id, scopeSelector))
+        return await runWrite(async () => {
+          const restored = await engine.restore(args.id, scopeSelector)
+          await invalidateSummariesSafe(deps.dataDir, summaryScopeKey(restored.scope), [
+            restored.id,
+          ])
+          return restored
+        })
       },
     },
 
@@ -1279,15 +1382,21 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         const scopeSelector: string | 'all' | null = ctx.approvedScopeOverride
           ? 'all'
           : (ctx.workspace?.key ?? null)
-        return await runWrite(() =>
-          engine.delete({
+        return await runWrite(async () => {
+          const before = deps.domain.table('memories').get(MemoryId(args.id))
+          const result = await engine.delete({
             id: args.id,
             expectedContentRevision: args.expectedContentRevision,
             permanent: true,
             confirm: args.confirm ?? true,
             workspaceKey: scopeSelector,
-          }),
-        )
+          })
+          const target = result.record ?? before
+          if (target !== undefined) {
+            await invalidateSummariesSafe(deps.dataDir, summaryScopeKey(target.scope), [target.id])
+          }
+          return result
+        })
       },
     },
 
@@ -1301,7 +1410,20 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
         const args = parseArgs(memoryUndoDreamSchema, rawArgs, 'MEMORY_INVALID_QUERY')
         return await runWrite(async () => {
           assertDreamScopeVisible(args.dreamId, ctx)
-          return await engine.undoDream(args.dreamId)
+          const dream = deps.domain.table('dreams').get(DreamId(args.dreamId))
+          const report = await engine.undoDream(args.dreamId)
+          const ids = report.details
+            .map((detail) => detail.memoryId)
+            .filter((value): value is string => value !== undefined && value.length > 0)
+          if (dream !== undefined) {
+            await clearScopeDiagnostics(deps.dataDir, dream.scopeKey)
+            await invalidateSummariesSafe(
+              deps.dataDir,
+              dream.scopeKey,
+              ids.length > 0 ? ids : undefined,
+            )
+          }
+          return report
         })
       },
     },
@@ -1378,7 +1500,22 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           ...(args.confirm === undefined ? {} : { confirm: args.confirm }),
         }
 
-        return await runWrite(() => engine.import(resolvedPayload as MemoryExport, options))
+        return await runWrite(async () => {
+          const beforeScopes = new Set<string>(['global'])
+          for (const [, record] of deps.domain.table('memories').entries()) {
+            beforeScopes.add(summaryScopeKey(record.scope))
+          }
+          const report = await engine.import(resolvedPayload as MemoryExport, options)
+          if (options.mode === 'replace') {
+            for (const [, record] of deps.domain.table('memories').entries()) {
+              beforeScopes.add(summaryScopeKey(record.scope))
+            }
+            await invalidateExportScopeSummaries(deps.dataDir, options.targetScope ?? 'all', [
+              ...beforeScopes,
+            ])
+          }
+          return report
+        })
       },
     },
 
@@ -1396,13 +1533,19 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           ctx,
           effectiveBotOf(ctx),
         )
-        return await runWrite(() =>
-          engine.rebuild({
+        return await runWrite(async () => {
+          const beforeScopes = new Set<string>(['global'])
+          for (const [, record] of deps.domain.table('memories').entries()) {
+            beforeScopes.add(summaryScopeKey(record.scope))
+          }
+          const report = await engine.rebuild({
             scope,
             ...(args.since === undefined ? {} : { since: args.since }),
             confirm: args.confirm ?? true,
-          }),
-        )
+          })
+          await invalidateExportScopeSummaries(deps.dataDir, scope, [...beforeScopes])
+          return report
+        })
       },
     },
 
@@ -1420,12 +1563,18 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
           ctx,
           effectiveBotOf(ctx),
         )
-        return await runWrite(() =>
-          engine.purgeAll({
+        return await runWrite(async () => {
+          const beforeScopes = new Set<string>(['global'])
+          for (const [, record] of deps.domain.table('memories').entries()) {
+            beforeScopes.add(summaryScopeKey(record.scope))
+          }
+          const report = await engine.purgeAll({
             scope,
             confirmText: args.confirmText,
-          }),
-        )
+          })
+          await invalidateExportScopeSummaries(deps.dataDir, scope, [...beforeScopes])
+          return report
+        })
       },
     },
 

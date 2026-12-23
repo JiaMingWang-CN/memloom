@@ -32,6 +32,12 @@ import {
 import type { ListRequest, ListResult } from '../core/store.ts'
 import type { DreamRun, MemoryRecord, MemorySourceRef } from '../shared/types.ts'
 import {
+  SummaryConsentError,
+  type Route as SummaryRoute,
+  type SummaryConsentStatus,
+} from '../shared/summary-consent.ts'
+export type { SummaryConsentStatus, SummaryRoute }
+import {
   DesktopStoreCorruptError,
   DesktopUnsupportedError,
   type AggregateOverviewResult,
@@ -162,6 +168,13 @@ export function mapDesktopError(error: unknown): {
   readonly message: string
   readonly details?: Record<string, unknown>
 } {
+  if (error instanceof SummaryConsentError) {
+    return {
+      code: error.code === 'FORBIDDEN' ? 'memory/forbidden' : 'desktop/invalid-args',
+      message: error.message,
+      details: { code: error.code },
+    }
+  }
   if (error instanceof OperationError) {
     return {
       code: OPERATION_CODE_MAP[error.code],
@@ -322,6 +335,17 @@ export interface DesktopBridgeApi {
       readonly clientId: string
       readonly patch: Partial<MemoryConfig>
     }): Promise<IpcResult<DesktopClientConfigResult>>
+  }
+  readonly summaryConsent: {
+    get(request: {
+      readonly clientId: string
+      readonly route: SummaryRoute
+    }): Promise<IpcResult<SummaryConsentStatus>>
+    set(request: {
+      readonly clientId: string
+      readonly route: SummaryRoute
+      readonly enabled: boolean
+    }): Promise<IpcResult<SummaryConsentStatus>>
   }
   readonly aggregate: {
     search(request?: AggregateSearchRequest): Promise<IpcResult<AggregateSearchResult>>

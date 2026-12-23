@@ -18,7 +18,12 @@ import {
 import { botScopeKey, normalizeBotKey } from '../../core/workspace.ts'
 import { HERMES_REASONING_EFFORTS } from '../../hermes/reasoning-efforts.ts'
 import { compareSemver } from '../bridge-shared.ts'
-import type { DesktopAppInfo, DesktopBridgeApi } from '../ipc-contract.ts'
+import type {
+  DesktopAppInfo,
+  DesktopBridgeApi,
+  SummaryConsentStatus,
+  SummaryRoute,
+} from '../ipc-contract.ts'
 import type { DesktopClientConfigResult, DesktopClientInfo } from '../multi-service.ts'
 import type { DshProfileSummary } from '../plugin-manager.ts'
 import type { DesktopPreferences } from '../registry.ts'
@@ -79,6 +84,7 @@ interface DesktopConfigDraft {
   dreamLookbackDays: number
   dreamProcessingTimeoutMs: number
   refreshIndexOnChange: boolean
+  recallMode: 'turn' | 'baseline'
   refreshMinIntervalMs: number
   refreshMaxBytes: number
   refreshResetBytes: number
@@ -114,6 +120,7 @@ function draftFromResolved(config?: ResolvedMemoryConfig): DesktopConfigDraft {
     dreamLookbackDays: c.dreamLookbackDays,
     dreamProcessingTimeoutMs: c.dreamProcessingTimeoutMs,
     refreshIndexOnChange: c.refreshIndexOnChange,
+    recallMode: c.recallMode === 'baseline' ? 'baseline' : 'turn',
     refreshMinIntervalMs: c.refreshMinIntervalMs,
     refreshMaxBytes: c.refreshMaxBytes,
     refreshResetBytes: c.refreshResetBytes,
@@ -149,6 +156,7 @@ function configValues(draft: DesktopConfigDraft): MemoryConfig {
     dreamLookbackDays: draft.dreamLookbackDays,
     dreamProcessingTimeoutMs: draft.dreamProcessingTimeoutMs,
     refreshIndexOnChange: draft.refreshIndexOnChange,
+    recallMode: draft.recallMode,
     refreshMinIntervalMs: draft.refreshMinIntervalMs,
     refreshMaxBytes: draft.refreshMaxBytes,
     refreshResetBytes: draft.refreshResetBytes,
@@ -218,6 +226,11 @@ export function DesktopConfigPanel(props: DesktopConfigPanelProps): React.ReactE
   const [selectedDshProfile, setSelectedDshProfile] = React.useState<string>('desktop')
   const [pluginWarnings, setPluginWarnings] = React.useState<readonly string[]>([])
   const [pluginBusy, setPluginBusy] = React.useState(false)
+  const [consentStatus, setConsentStatus] = React.useState<SummaryConsentStatus | undefined>(
+    undefined,
+  )
+  const [consentConfirmOpen, setConsentConfirmOpen] = React.useState(false)
+  const [consentBusy, setConsentBusy] = React.useState(false)
   const [pluginConfirm, setPluginConfirm] = React.useState<
     | {
         readonly clientId: string
@@ -245,11 +258,98 @@ export function DesktopConfigPanel(props: DesktopConfigPanelProps): React.ReactE
   const selectedPluginConfirm =
     pluginConfirm?.clientId === activeClientId ? pluginConfirm : undefined
 
+  const requestedSummaryRoute = React.useMemo<SummaryRoute | undefined>(() => {
+    if (activeClient === undefined) return undefined
+    const provider =
+      activeClient.kind === 'agy'
+        ? 'inherit'
+        : draft.dreamModelMode === 'fixed'
+          ? draft.dreamProvider.trim()
+          : 'follow-session'
+    const model =
+      activeClient.kind === 'agy'
+        ? draft.dreamSubagentModel
+        : draft.dreamModelMode === 'fixed'
+          ? draft.dreamModel.trim()
+          : 'follow-session'
+    return {
+      host: activeClient.kind,
+      profile: activeClient.profileName ?? 'default',
+      root: activeClient.storePath,
+      provider,
+      model,
+      destination: '',
+    }
+  }, [
+    activeClient,
+    draft.dreamModel,
+    draft.dreamModelMode,
+    draft.dreamProvider,
+    draft.dreamSubagentModel,
+  ])
+
+  const activeSummaryRoute =
+    consentStatus?.route.root === activeClient?.storePath
+      ? (consentStatus?.route ?? requestedSummaryRoute)
+      : requestedSummaryRoute
+  React.useEffect(() => {
+    if (activeClient === undefined || requestedSummaryRoute === undefined) {
+      setConsentStatus(undefined)
+      return undefined
+    }
+    if (typeof bridge.summaryConsent?.get !== 'function') {
+      setConsentStatus({ route: requestedSummaryRoute, enabled: false, verifiable: false })
+      return undefined
+    }
+    setConsentStatus(undefined)
+    setConsentConfirmOpen(false)
+    let cancelled = false
+    void bridge.summaryConsent
+      .get({ clientId: activeClient.id, route: requestedSummaryRoute })
+      .then((res) => {
+        if (!cancelled && res.ok) setConsentStatus(res.value)
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setConsentStatus({ route: requestedSummaryRoute, enabled: false, verifiable: false })
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeClient, requestedSummaryRoute, bridge, refreshToken])
+
+  const handleSetSummaryConsent = async (enabled: boolean): Promise<void> => {
+    if (activeClient === undefined || activeSummaryRoute === undefined || consentBusy) return
+    if (typeof bridge.summaryConsent?.set !== 'function') return
+    setConsentBusy(true)
+    try {
+      const next = unwrapIpc(
+        await bridge.summaryConsent.set({
+          clientId: activeClient.id,
+          route: activeSummaryRoute,
+          enabled,
+        }),
+      )
+      setConsentStatus(next)
+      setConsentConfirmOpen(false)
+      props.onNotify(
+        t(enabled ? 'desktop.summaryConsent.enabledToast' : 'desktop.summaryConsent.revokedToast'),
+        enabled ? 'success' : 'info',
+      )
+    } catch (err) {
+      props.onNotify(desktopErrorText(err), 'danger')
+    } finally {
+      setConsentBusy(false)
+    }
+  }
+
   React.useEffect(() => {
     setRiskConfirm(undefined)
     setMaintenanceConfirm(undefined)
     setPluginConfirm(undefined)
     setPluginWarnings([])
+    setConsentConfirmOpen(false)
   }, [activeClientId])
   const hermesProfileName = activeClient?.kind === 'hermes' ? activeClient.profileName : undefined
   const hermesBotKey = hermesProfileName === undefined ? '' : normalizeBotKey(hermesProfileName)
@@ -1611,6 +1711,23 @@ export function DesktopConfigPanel(props: DesktopConfigPanelProps): React.ReactE
                         }),
                       ),
                       showSetting(
+                        'recallMode',
+                        h(SettingRow, {
+                          label: t('config.recallMode'),
+                          hint: t('config.recallModeHint'),
+                          control: h(SegmentedControl<'turn' | 'baseline'>, {
+                            label: t('config.recallMode'),
+                            value: draft.recallMode,
+                            onChange: (v) => updateDraft({ recallMode: v }),
+                            items: [
+                              { id: 'turn', label: t('config.recallModeTurn') },
+                              { id: 'baseline', label: t('config.recallModeBaseline') },
+                            ],
+                          }),
+                        }),
+                        true,
+                      ),
+                      showSetting(
                         'refreshIndexOnChange',
                         h(Switch, {
                           label: t('config.refreshIndexOnChange'),
@@ -1859,6 +1976,125 @@ export function DesktopConfigPanel(props: DesktopConfigPanelProps): React.ReactE
                         }),
                       ),
                     ),
+
+                    // Background Summary Consent (Spec §5.3)
+                    activeSummaryRoute !== undefined
+                      ? h(
+                          'section',
+                          {
+                            className: 'ml-surface-card',
+                            'aria-label': t('desktop.summaryConsent.title'),
+                            style: {
+                              padding: '20px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '10px',
+                            },
+                          },
+                          h(
+                            'div',
+                            {
+                              style: {
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '12px',
+                              },
+                            },
+                            h(
+                              'div',
+                              { style: { fontSize: '13px', fontWeight: 600 } },
+                              t('desktop.summaryConsent.title'),
+                            ),
+                            h(
+                              'span',
+                              {
+                                style: {
+                                  fontSize: '12px',
+                                  color: consentStatus?.enabled
+                                    ? 'var(--ml-success)'
+                                    : 'var(--ml-text-muted)',
+                                },
+                              },
+                              consentStatus?.enabled
+                                ? t('desktop.summaryConsent.statusOn')
+                                : t('desktop.summaryConsent.statusOff'),
+                            ),
+                          ),
+                          h(
+                            'p',
+                            {
+                              style: {
+                                margin: 0,
+                                fontSize: '12px',
+                                color: 'var(--ml-text-secondary)',
+                                lineHeight: 1.55,
+                              },
+                            },
+                            t('desktop.summaryConsent.desc'),
+                          ),
+                          h(
+                            'div',
+                            {
+                              className: 'ml-mono',
+                              style: { fontSize: '12px', color: 'var(--ml-text-secondary)' },
+                            },
+                            `${t('desktop.summaryConsent.targetLabel')}: ${activeSummaryRoute.host} / ${activeSummaryRoute.profile}`,
+                          ),
+                          h(
+                            'div',
+                            {
+                              className: 'ml-mono',
+                              style: { fontSize: '12px', color: 'var(--ml-text-secondary)' },
+                            },
+                            `${t('desktop.summaryConsent.routeLabel')}: ${activeSummaryRoute.provider} / ${activeSummaryRoute.model} -> ${activeSummaryRoute.destination}`,
+                          ),
+                          h(
+                            'div',
+                            { style: { fontSize: '12px', color: 'var(--ml-text-muted)' } },
+                            `${t('desktop.summaryConsent.fieldsLabel')}: ${t('desktop.summaryConsent.fieldsValue')}`,
+                          ),
+                          h(
+                            'div',
+                            { style: { fontSize: '12px', color: 'var(--ml-text-muted)' } },
+                            `${t('desktop.summaryConsent.costLabel')}: ${t('desktop.summaryConsent.costValue')}`,
+                          ),
+                          consentStatus?.verifiable !== true
+                            ? h(
+                                'div',
+                                { style: { fontSize: '12px', color: 'var(--ml-warn)' } },
+                                t('desktop.summaryConsent.unverifiable'),
+                              )
+                            : null,
+                          h(
+                            'div',
+                            { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                            h(
+                              Button,
+                              {
+                                size: 'sm',
+                                variant: 'primary',
+                                disabled:
+                                  consentBusy ||
+                                  consentStatus?.verifiable !== true ||
+                                  consentStatus?.enabled === true,
+                                onClick: () => setConsentConfirmOpen(true),
+                              },
+                              t('desktop.summaryConsent.enableBtn'),
+                            ),
+                            h(
+                              Button,
+                              {
+                                size: 'sm',
+                                variant: 'danger',
+                                disabled: consentBusy || !consentStatus?.generation,
+                                onClick: () => void handleSetSummaryConsent(false),
+                              },
+                              t('desktop.summaryConsent.revokeBtn'),
+                            ),
+                          ),
+                        )
+                      : null,
 
                     // Data Backup & Maintenance
                     h(
@@ -2118,6 +2354,49 @@ export function DesktopConfigPanel(props: DesktopConfigPanelProps): React.ReactE
                   : null,
               )
             : null,
+        )
+      : null,
+    consentConfirmOpen && activeSummaryRoute !== undefined
+      ? h(
+          Modal,
+          {
+            title: t('desktop.summaryConsent.confirmTitle'),
+            closeLabel: t('common.close'),
+            maxWidth: 460,
+            onClose: () => setConsentConfirmOpen(false),
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                Button,
+                { disabled: consentBusy, onClick: () => setConsentConfirmOpen(false) },
+                t('common.cancel'),
+              ),
+              h(
+                Button,
+                {
+                  variant: 'primary',
+                  disabled: consentBusy,
+                  onClick: () => void handleSetSummaryConsent(true),
+                },
+                t('desktop.summaryConsent.confirmEnable'),
+              ),
+            ),
+          },
+          h(
+            'p',
+            {
+              style: {
+                margin: 0,
+                fontSize: '13px',
+                color: 'var(--ml-text-secondary)',
+                lineHeight: 1.6,
+              },
+            },
+            formatMessage('desktop.summaryConsent.confirmBody', {
+              destination: activeSummaryRoute.destination,
+            }),
+          ),
         )
       : null,
   )

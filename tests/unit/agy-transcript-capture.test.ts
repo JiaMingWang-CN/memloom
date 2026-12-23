@@ -1033,4 +1033,187 @@ describe('captureAgyTranscript', () => {
       .sort((a, b) => a - b)
     expect(turns).toEqual([1, 2])
   })
+
+  it('preserves cursor on write failure, keeps same-text distinct turns, and drops duplicates on replay', async () => {
+    const base = makeTempDir()
+    const paths = resolveAgyDataPaths({ PLUGIN_DATA: base })
+    const config = resolveMemoryConfig()
+    const domain = await FileMemoryDomain.open({
+      storePath: paths.storePath,
+      lockPath: paths.lockPath,
+      backupsDir: paths.backupsDir,
+    })
+    const engine = new MemoryEngine({ domain, config })
+    await engine.recover()
+    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+
+    const transcriptPath = join(base, 'transcript-replay-recovery.jsonl')
+    writeJsonl(transcriptPath, [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-19T01:00:00.000Z',
+        content: '<USER_REQUEST>Run pnpm test</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-19T01:00:01.000Z',
+        content: 'Passed.',
+      },
+      {
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-19T01:01:00.000Z',
+        content: '<USER_REQUEST>Run pnpm test</USER_REQUEST>',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-19T01:01:01.000Z',
+        content: 'Passed.',
+      },
+    ])
+
+    const cursorBefore = domain.table('session_cursors').get('conv-replay')
+    const originalAppend = engine.appendEpisode.bind(engine)
+    let failOnce = true
+    engine.appendEpisode = async (epInput) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('simulated disk write failure')
+      }
+      return originalAppend(epInput)
+    }
+
+    await expect(
+      captureAgyTranscript({
+        transcriptPath,
+        conversationId: 'conv-replay',
+        workspaceRoot: '/ws/replay',
+        terminationReason: 'NO_TOOL_CALL',
+        domain,
+        engine,
+        sessionStore,
+        config,
+      }),
+    ).rejects.toThrow('simulated disk write failure')
+
+    const cursorAfterFailure = domain.table('session_cursors').get('conv-replay')
+    expect(cursorAfterFailure).toEqual(cursorBefore)
+
+    // Retry after transient write failure: both same-text turns are captured distinctly
+    const retryReport = await captureAgyTranscript({
+      transcriptPath,
+      conversationId: 'conv-replay',
+      workspaceRoot: '/ws/replay',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    expect(retryReport.episodesCreated).toBe(2)
+
+    // Replay the exact same transcript increment: zero duplicate episodes
+    const replayReport = await captureAgyTranscript({
+      transcriptPath,
+      conversationId: 'conv-replay',
+      workspaceRoot: '/ws/replay',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+    const turnEpisodes = [...domain.table('episodes').entries()]
+      .map(([, ep]) => ep)
+      .filter((ep) => ep.sessionId === 'conv-replay' && ep.kind === 'turn')
+    const distinctTurns = new Set(turnEpisodes.map((ep) => ep.turn)).size
+    const replayedDuplicates = replayReport.episodesCreated
+    expect(distinctTurns).toBe(2)
+    expect(replayedDuplicates).toBe(0)
+  })
+
+  it('preserves lastStopAt and supplementalIndexSources when updating session state', async () => {
+    const base = makeTempDir()
+    const paths = resolveAgyDataPaths({ PLUGIN_DATA: base })
+    const config = resolveMemoryConfig()
+    const domain = await FileMemoryDomain.open({
+      storePath: paths.storePath,
+      lockPath: paths.lockPath,
+      backupsDir: paths.backupsDir,
+    })
+    const engine = new MemoryEngine({ domain, config })
+    await engine.recover()
+    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+
+    const existingStopAt = '2026-12-19T12:00:00.000Z'
+    const existingSupplemental = [
+      {
+        kind: 'memloom' as const,
+        form: 'memory-index' as const,
+        mode: 'baseline' as const,
+        protocolVersion: 1 as const,
+        baselineId: 'b-supp',
+        scopeKey: 'global',
+        changes: [],
+        invalidations: [],
+      },
+    ]
+    await sessionStore.write({
+      conversationId: 'conv-preserve-stop',
+      workspaceRoot: '/ws/preserve',
+      scopeKey: 'c:/ws/preserve',
+      indexSources: [],
+      supplementalIndexSources: existingSupplemental,
+      lastStopAt: existingStopAt,
+      captureTurn: 0,
+      updatedAt: existingStopAt,
+    })
+
+    const transcriptPath = join(base, 'transcript-preserve.jsonl')
+    writeJsonl(transcriptPath, [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-19T12:01:00.000Z',
+        content: '<USER_REQUEST>Run verification</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-19T12:01:01.000Z',
+        content: 'Verification passed.',
+      },
+    ])
+
+    await captureAgyTranscript({
+      transcriptPath,
+      conversationId: 'conv-preserve-stop',
+      workspaceRoot: '/ws/preserve',
+      terminationReason: 'NO_TOOL_CALL',
+      domain,
+      engine,
+      sessionStore,
+      config,
+    })
+
+    const after = await sessionStore.read('conv-preserve-stop')
+    expect(after?.lastStopAt).toBe(existingStopAt)
+    expect(after?.supplementalIndexSources).toEqual(existingSupplemental)
+    await domain.close()
+  })
 })

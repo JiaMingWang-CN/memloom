@@ -108,7 +108,7 @@ AGY 常驻 MCP Server 不信任模型自由传入的相对路径或跨项目路�
 | `memory_write` | 创建或更新（需 `id` + `expectedContentRevision`）记忆，立即 `active`（`ownership='user'`）；含强密钥拒写、自动脱敏与同 scope/type/规范化标题去重。 |
 | `memory_forget` | 软遗忘（将 `active` 归档为 `archived`，可恢复）。 |
 | `memory_list` | 只读分页浏览记忆（默认 `current` 返回当前工作区 + 全局；`scope: 'workspace'` 严格仅返回当前工作区且不含全局；`scope: 'global'` 仅返回全局）；传入 `scope: 'all'` 或跨工作区 `workspaceRoot` 时条件升级为 `PreToolUse` `force_ask`。 |
-| `memory_status` | 只读查看各状态记忆/片段/审计/操作计数、最近恢复状态、最近 Dream 运行记录与配置摘要。 |
+| `memory_status` | 仅返回当前可见记忆和排队片段计数、同域最近 Dream 摘要、安全配置字段与健康状态。模型端不返回工作区路径、全库审计和操作总数、恢复细节或原始错误。 |
 | `memory_audit` | 只读查询当前工作区与全局可见的审计记录（可按 `memoryId`、`dreamId`、`limit` 过滤）。 |
 | `memory_export` | 纯只读导出兼容 JSON 快照（**不会在导出时自动触发 `archivePurgePolicy: 'after-export'` 清空归档**）；传入 `scope: 'all'`、跨工作区 `workspaceRoot` 或 `outputPath` 写盘时条件升级为 `PreToolUse` `force_ask`（相对 `outputPath` 基于当前工作区根目录解析，写盘默认拒绝覆盖既有文件）。 |
 | `memory_dream_prepare` | 两阶段片段整理（第 1 步）：认领待处理 `episodes` 并创建 `running` 整理任务，返回 `dreamId`、提示词、输出 schema 与 `recommendedSubagentModel`（支持可选 `model` 标记整理所用子代理档位）。 |
@@ -129,7 +129,7 @@ AGY 常驻 MCP Server 不信任模型自由传入的相对路径或跨项目路�
 | `memory_import` | 导入 DSH/AGY 兼容 JSON（`merge` 或 `replace`）；相对 `inputPath` 基于当前工作区根目录解析，`replace` 模式在确认提示中醒目标注清空当前作用域的风险。 |
 | `memory_rebuild` | 清除未审阅且未置顶的派生记忆，重置范围内的片段和游标，不自动回放历史。保留用户记忆。 |
 | `memory_purge` | 永久清空所选范围的记忆、片段及游标，须提供完全匹配的 `confirmText`（`PURGE <scopeKey>`）。 |
-| `memory_config` | 更新 `${PLUGIN_DATA}/config.json` 中 24 项 AGY 适用运行配置（含 `dreamSubagentModel`）并即时热生效；关闭 `redactSecrets`、开启 `autoAcceptProposals` 或开启 `injectForSubagents` 时，在确认提示中特别高亮风险。 |
+| `memory_config` | 更新 `${PLUGIN_DATA}/config.json` 中 AGY 适用运行配置（含 `dreamSubagentModel` 与 `recallMode`）并即时热生效；关闭 `redactSecrets`、开启 `autoAcceptProposals` 或开启 `injectForSubagents` 时，在确认提示中特别高亮风险。 |
 
 ### `PreToolUse` 确认门禁（Fail-Closed）
 
@@ -144,9 +144,11 @@ AGY 常驻 MCP Server 不信任模型自由传入的相对路径或跨项目路�
 ### `PreInvocation`：低延迟索引注入
 
 - 更新 `${PLUGIN_DATA}/sessions/<conversationId>.json` 中的工作区锚点。
-- **快速跳过路径**：若当前会话已注入相同 `scopeKey` 的基线且 `refreshIndexOnChange=false`（默认），Hook 通常不加载 `memory.json`，仍可能返回已到期的自动整理提醒，避免拖慢后续每轮调用。
-- **基线注入**：首次触发或工作区切换时，提取用户请求执行本地 BM25 查询，在 `indexMaxBytes`（默认 4096）预算内组合全局用户画像（`profile`，最多 5 条）、全局偏好（`preference`，最多 5 条）、高重要度工作区规则（最多 3 条）、相关候选（最多 5 条）与最近工作（日汇总优先，不足 3 条由近 7 天 `worklog(turn)` 标题与日期兜底，最多 3 条），经 `<system-reminder>` 转义后通过 `injectSteps` 注入。
-- **可选增量刷新**：开启 `refreshIndexOnChange=true` 后，按 `refreshMinIntervalMs`（默认 60 秒）、`refreshMaxBytes`（2048）与 `refreshResetBytes`（8192）预算计算差异并注入 `delta` 或 `reset`。
+- **按轮召回与快速跳过路径**：默认 `recallMode='turn'`。会话内不保存用户原文，仅用可选请求 ID 或归一化请求指纹配合 `Stop` 完成标记与 30 秒重入窗口识别同轮重入。同轮重入、空白或纯确认输入跳过普通检索。如果已有可见条目，仍核验撤销、修订和过期。新有效请求执行本地 BM25 检索并保留仍有效可见条目，同一条目的重复抑制在轮差达到 5 后允许再次命中补发，单组累计超过 64 个不同 ID 时按组重置。将 `recallMode` 设为 `baseline` 可退回旧基线触发频率（不关闭旧条目的失效检查）。
+- **查询软预算与三类故障降级**：500 ms 软预算仅约束记忆库就绪后的候选查询与排序，冷启动打开文件不计入该预算。纯查询超时时丢弃慢返回、单独记录超时时间、不清空已有可见组且不推进轮次去重或刷新时间，同时保留独立的 `autoDream` 提醒。读库损坏或校验失败时，同一作用域仅发送一次停用/失效通知并在恢复后重建一次；已知换区优先于超时与故障抑制，即使新库不可用也会失效旧工作区组。
+- **基线注入**：首次触发或工作区切换时，提取用户请求执行本地 BM25 查询，在 `indexMaxBytes`（默认 4096）预算内组合全局用户画像（`profile`，最多 5 条）、全局偏好（`preference`，最多 5 条）、高重要度工作区规则（最多 3 条）、相关候选（最多 5 条）与最近工作（日汇总优先，不足 3 条由近 7 天 `worklog(turn)` 标题、日期和摘要兜底，最多 3 条），经 `<system-reminder>` 转义后通过 `injectSteps` 注入。
+- **可选增量刷新与换区重置**：开启 `refreshIndexOnChange=true` 后，按 `refreshMinIntervalMs`（默认 60 秒）、`refreshMaxBytes`（2048）与 `refreshResetBytes`（8192）预算计算差异并注入 `delta` 或 `reset`。重置（含工作区切换）按 `min(indexMaxBytes, 4096)` 字节上限先转义再计量，优先保留失效声明（超限时改用整组失效声明），单条过长退化为标题与 ID，会话来源仅登记实际交付的条目。
+- **跨进程会话合并与输出确认**：`PreInvocation`、`Stop` 与捕获路径共用按会话的跨进程互斥锁（不与记忆库锁嵌套），锁内重读并按字段合并后原子写回，避免并发交错覆盖工作区、捕获轮次或待整理标志。注入前仅登记待投递意图，待 Hook 输出流成功写完并刷新后才按匹配票据确认；旧票据会被拒绝，确认前退出或管道失败时下一轮优先按重置重建。
 - 遇到锁超时或读写故障时记录脱敏日志并优雅降级返回 `{}`（fail-open），不阻断正常对话。
 
 ### `Stop`：白名单增量捕获
@@ -168,7 +170,7 @@ AGY 常驻 MCP Server 不信任模型自由传入的相对路径或跨项目路�
 配合 `memory-dream` Skill 执行：
 
 1. **子代理模型档位选择**：配置项 `dreamSubagentModel`（默认 `"flash"`，可选 `"flash_lite"` / `"flash"` / `"pro"` / `"inherit"`）决定主代理派生后台整理子代理时建议传入的 `Model` 档位，避免无谓占用主模型额度或阻塞主会话。
-2. **原生 `autoDream` 联动**：开启 `autoDream: true` 后，当 `Stop` Hook 捕获到新片段时会在会话状态记录待整理标志；满足 `autoDreamMinIntervalMs` 冷却时间后，下次 `PreInvocation` 会注入 `[Memloom autoDream]` 系统提醒，引导主代理使用 `dreamSubagentModel` 派生后台子代理执行下列两阶段整理。
+2. **原生 `autoDream` 联动**：开启 `autoDream: true` 后，`Stop` Hook 捕获到新片段会标记对应域待检查；即使片段是在开启前或其他会话中捕获的，下一次符合条件的 `PreInvocation` 也会核对当前工作区存量（按数据根与工作区独立持久化提醒状态并跨进程串行认领，不与记忆库锁或会话锁嵌套），提醒本身不清空队列，未认领且满足 `autoDreamMinIntervalMs` 冷却时间后会重新提醒一次并注入 `[Memloom autoDream]`，引导主代理使用 `dreamSubagentModel` 派生后台子代理执行下列两阶段整理。资格判定统一使用 `dreamLookbackDays`（默认 7 天），冷却排除 `organize`、`queued`、`cancelled` 及 `episodes === 0` 的完成运行；`enabled=false` 时 `Stop` 完全早退不写状态，开启插件但关闭捕获时仍记录轮次完成标志，并保留无工作区不触发提醒的门禁。
 3. **准备阶段（`memory_dream_prepare`）**：按 `dreamMaxEpisodes` 与 `dreamLookbackDays` 认领待处理 `episodes`（标记 `processing`），创建 `DreamRun(status='running')`，返回 `dreamId`、整理提示词、JSON 输出 schema 与 `recommendedSubagentModel`。
 4. **提炼阶段**：代理依据高门槛证据规则提炼结构化提案；若本批片段仅含常规过程、瞬时报错、已取消轮次或重复内容，应直接提交空提案数组（`memories: []`），此时任务正常完成并将认领的 `episodes` 标为 `skipped`，防止重复认领死循环。
 5. **提交阶段（`memory_dream_commit`）**。按批校验结构、长度和强密钥特征，修正不合法的输出后可在运行超时前重试。提案去重后默认为 `pending`，开启 `autoAcceptProposals` 时尝试自动接受。自动接受不改变 `derived` 所有权，Organize 仍需人工审阅。

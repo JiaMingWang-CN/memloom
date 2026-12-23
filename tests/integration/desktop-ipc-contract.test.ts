@@ -921,4 +921,269 @@ describe('desktop IPC contract & security boundary', () => {
 
     await service.closeAll()
   })
+
+  it('改代理地址或撤权后不应再送出或写回', async () => {
+    const { setConsent } = await import('../../src/shared/summary-consent.ts')
+    const { runSummaryJob } = await import('../../src/shared/summary-worker.ts')
+    const { readSummary, SUMMARY_RULES_VERSION } = await import('../../src/shared/summary-cache.ts')
+    const { createHash } = await import('node:crypto')
+
+    const { rootDir, service, handlers } = await createTestHarness()
+    const consentRoot = join(rootDir, 'consent')
+    const dataRoot = join(rootDir, 'data')
+
+    const now = '2026-12-19T12:00:00.000Z'
+    const baseRecordTitle = 'Keep timeout above 30s'
+    const baseRecordBody = 'Always keep request timeout >= 30s in production.'
+    const contentHash = createHash('sha256')
+      .update(`${baseRecordTitle}\n${baseRecordBody}`, 'utf8')
+      .digest('hex')
+    const baseRecord = {
+      id: 'mem-consent-1' as import('../../src/shared/types.ts').MemoryId,
+      type: 'lesson' as const,
+      title: baseRecordTitle,
+      body: baseRecordBody,
+      scope: { kind: 'global' as const },
+      tags: [] as string[],
+      importance: 0.8,
+      confidence: 0.9,
+      pinned: false,
+      status: 'active' as const,
+      origin: 'user' as const,
+      ownership: 'user' as const,
+      contentRevision: 1,
+      statsRevision: 0,
+      contentHash,
+      createdAt: now,
+      updatedAt: now,
+      matchCount: 0,
+      useCount: 0,
+      supersedes: [] as import('../../src/shared/types.ts').MemoryId[],
+      sourceRefs: [],
+      sourceEpisodeIds: [] as import('../../src/shared/types.ts').EpisodeId[],
+    }
+    const key = {
+      domain: 'private',
+      scope: 'global',
+      id: baseRecord.id,
+      revision: baseRecord.contentRevision,
+      hash: contentHash,
+      rules: SUMMARY_RULES_VERSION,
+      epoch: '0',
+    }
+    const route = {
+      host: 'dsh',
+      profile: 'default',
+      root: dataRoot,
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      destination: 'https://api.openai.com/v1',
+    }
+
+    const unauthorizedRequests: string[] = []
+    const authorizedRequests: string[] = []
+
+    // 1. Before confirmation: zero outbound requests
+    const beforeConfirm = await runSummaryJob(key, route, {
+      root: dataRoot,
+      consentRoot,
+      record: baseRecord,
+      source: 'write',
+      isolatedContext: true,
+      dispatch: async () => {
+        unauthorizedRequests.push('before-confirm')
+        return 'Always keep request timeout >= 30s in production.'
+      },
+    })
+    expect(beforeConfirm).toBe('local')
+
+    // 2. Non-Desktop actors cannot change consent
+    await expect(setConsent(route, true, { consentRoot, actor: 'model' })).rejects.toThrow()
+    await expect(setConsent(route, true, { consentRoot, actor: 'cli' })).rejects.toThrow()
+    await expect(setConsent(route, true, { consentRoot, actor: 'config' })).rejects.toThrow()
+
+    // 3. Unverifiable routes, AGY tier hints, and credentials in destination cannot enable consent
+    await expect(
+      setConsent({ ...route, destination: 'auto' }, true, {
+        consentRoot,
+        actor: 'desktop-local-ui',
+      }),
+    ).rejects.toThrow()
+    await expect(
+      setConsent(
+        {
+          ...route,
+          host: 'agy',
+          provider: 'inherit',
+          model: 'flash',
+          destination: 'https://api.example.com/v1',
+        },
+        true,
+        { consentRoot, actor: 'desktop-local-ui' },
+      ),
+    ).rejects.toThrow()
+    await expect(
+      setConsent({ ...route, destination: 'https://user:pass@api.openai.com/v1' }, true, {
+        consentRoot,
+        actor: 'desktop-local-ui',
+      }),
+    ).rejects.toThrow()
+
+    // 4. Desktop trusted local UI enables consent for the fixed route
+    await setConsent(route, true, { consentRoot, actor: 'desktop-local-ui' })
+
+    // 5. Batch import / merge / capture never dispatch remotely even with consent
+    for (const source of ['import', 'merge', 'batch', 'capture'] as const) {
+      const r = await runSummaryJob(key, route, {
+        root: dataRoot,
+        consentRoot,
+        record: baseRecord,
+        source,
+        isolatedContext: true,
+        dispatch: async () => {
+          unauthorizedRequests.push(`source-${source}`)
+          return 'Should never run.'
+        },
+      })
+      expect(r).toBe('local')
+    }
+
+    // 6. Cloned profile / different root or same provider+model with changed proxy destination: zero requests
+    const clonedResult = await runSummaryJob(
+      key,
+      { ...route, root: join(rootDir, 'cloned') },
+      {
+        root: join(rootDir, 'cloned'),
+        consentRoot,
+        record: baseRecord,
+        source: 'write',
+        isolatedContext: true,
+        dispatch: async () => {
+          unauthorizedRequests.push('cloned-root')
+          return 'Should never run.'
+        },
+      },
+    )
+    expect(clonedResult).toBe('local')
+
+    const changedProxyResult = await runSummaryJob(
+      key,
+      { ...route, destination: 'https://proxy.other.example/v1' },
+      {
+        root: dataRoot,
+        consentRoot,
+        record: baseRecord,
+        source: 'write',
+        isolatedContext: true,
+        dispatch: async () => {
+          unauthorizedRequests.push('changed-proxy')
+          return 'Should never run.'
+        },
+      },
+    )
+    expect(changedProxyResult).toBe('local')
+
+    // 7. Authorized single write dispatches exactly once and saves summary
+    const savedResult = await runSummaryJob(key, route, {
+      root: dataRoot,
+      consentRoot,
+      record: baseRecord,
+      source: 'write',
+      isolatedContext: true,
+      dispatch: async () => {
+        authorizedRequests.push('authorized-1')
+        return 'Always keep request timeout >= 30s in production.'
+      },
+    })
+    expect(savedResult).toBe('saved')
+
+    // 8. Duplicate scheduling for same revision does not dispatch a second time
+    const dupResult = await runSummaryJob(key, route, {
+      root: dataRoot,
+      consentRoot,
+      record: baseRecord,
+      source: 'write',
+      isolatedContext: true,
+      dispatch: async () => {
+        unauthorizedRequests.push('duplicate')
+        return 'Duplicate should not dispatch.'
+      },
+    })
+    expect(dupResult).toBe('discarded')
+
+    // 9. Revoke race while dispatch is in-flight: must not save after revoke
+    const key2 = { ...key, id: 'mem-consent-2', revision: 1 }
+    const record2 = {
+      ...baseRecord,
+      id: 'mem-consent-2' as import('../../src/shared/types.ts').MemoryId,
+    }
+    let releaseDispatch!: () => void
+    const dispatchStarted = new Promise<void>((resolve) => {
+      releaseDispatch = resolve
+    })
+    let finishDispatch!: (v: string) => void
+    const inflightPromise = runSummaryJob(key2, route, {
+      root: dataRoot,
+      consentRoot,
+      record: record2,
+      source: 'edit',
+      isolatedContext: true,
+      dispatch: async () => {
+        releaseDispatch()
+        return new Promise<string>((resolve) => {
+          finishDispatch = resolve
+        })
+      },
+    })
+    await dispatchStarted
+    await setConsent(route, false, { consentRoot, actor: 'desktop-local-ui' })
+    finishDispatch('Always keep request timeout >= 30s in production.')
+    const raceOutcome = await inflightPromise
+    expect(raceOutcome).toBe('discarded')
+    const savedAfterRevoke = (await readSummary(dataRoot, key2)) !== undefined
+
+    // 10. Timeout returns local with no retry
+    await setConsent(route, true, { consentRoot, actor: 'desktop-local-ui' })
+    const key3 = { ...key, id: 'mem-consent-3', revision: 1 }
+    const record3 = {
+      ...baseRecord,
+      id: 'mem-consent-3' as import('../../src/shared/types.ts').MemoryId,
+    }
+    let timeoutAttempts = 0
+    const timeoutOutcome = await runSummaryJob(key3, route, {
+      root: dataRoot,
+      consentRoot,
+      record: record3,
+      source: 'write',
+      isolatedContext: true,
+      timeoutMs: 25,
+      dispatch: async ({ signal }) => {
+        timeoutAttempts += 1
+        return new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      },
+    })
+    expect(timeoutOutcome).toBe('local')
+    expect(timeoutAttempts).toBe(1)
+
+    // 11. IPC handlers expose summaryConsent:get/set and reject untrusted extra fields
+    const getHandler = handlers['summaryConsent:get']
+    const setHandler = handlers['summaryConsent:set']
+    expect(getHandler).toBeTypeOf('function')
+    expect(setHandler).toBeTypeOf('function')
+    const rejectedSpoof = await setHandler!({
+      clientId: 'agy-default',
+      route,
+      enabled: true,
+      actor: 'desktop-local-ui',
+    })
+    expect(rejectedSpoof.ok).toBe(false)
+
+    expect(unauthorizedRequests).toHaveLength(0)
+    expect(authorizedRequests).toHaveLength(1)
+    expect(savedAfterRevoke).toBe(false)
+
+    await service.closeAll()
+  })
 })

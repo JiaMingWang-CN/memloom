@@ -405,4 +405,97 @@ describe('exchange bot scope and multi-scope dream routing', () => {
       }),
     ).rejects.toMatchObject({ code: 'MEMORY_FORBIDDEN_SCOPE' })
   })
+
+  it('emits outcome breakdown on commitDream and rejects profile outside global or lesson in global', async () => {
+    const domain = createInMemoryDomain()
+    const captured: Array<{ scope: string; runId: string; outcome: unknown }> = []
+    const engine = new MemoryEngine({
+      domain,
+      bot: { key: 'ops', name: 'Ops' },
+      onDreamOutcome: (scope, runId, outcome) => {
+        captured.push({ scope, runId, outcome })
+      },
+    })
+    await engine.recover()
+
+    const existingPref = await engine.write(
+      {
+        type: 'preference',
+        scope: 'global',
+        title: 'Reply language',
+        body: 'Always reply in Chinese.',
+      },
+      null,
+    )
+    const ep = await engine.appendEpisode({
+      sessionId: 's-outcome',
+      scopeKind: 'workspace',
+      workspaceKey: '/repo/a',
+      workspaceRoot: '/repo/a',
+      kind: 'turn',
+      turn: 1,
+      sourceSeqs: [1],
+      prompt: 'Repo uses pnpm and I prefer English?',
+    })
+
+    const prepBad = await engine.prepareDream({
+      scope: { kind: 'workspace', key: '/repo/a', root: '/repo/a' },
+      allowedScopes: ['global', 'workspace'],
+    })
+    await expect(
+      engine.commitDream({
+        dreamId: prepBad.dreamId,
+        memories: [
+          {
+            type: 'profile',
+            scope: 'workspace',
+            title: 'Bad profile routing',
+            body: 'Must not be workspace',
+            confidence: 0.9,
+            importance: 0.8,
+            sourceEpisodeIds: [ep!.id],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'MEMORY_FORBIDDEN_SCOPE' })
+    await expect(
+      engine.commitDream({
+        dreamId: prepBad.dreamId,
+        memories: [
+          {
+            type: 'lesson',
+            scope: 'global',
+            title: 'Project constraint in global',
+            body: 'Must not be global',
+            confidence: 0.9,
+            importance: 0.8,
+            sourceEpisodeIds: [ep!.id],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'MEMORY_FORBIDDEN_SCOPE' })
+
+    const committed = await engine.commitDream({
+      dreamId: prepBad.dreamId,
+      memories: [
+        {
+          type: 'preference',
+          scope: 'global',
+          title: 'Reply language',
+          body: 'Prefer English.',
+          confidence: 0.7,
+          importance: 0.5,
+          sourceEpisodeIds: [ep!.id],
+        },
+      ],
+    })
+    // Conflicting model proposal must not overwrite the user-confirmed global preference.
+    expect(domain.table('memories').get(existingPref.record.id)?.body).toBe(
+      'Always reply in Chinese.',
+    )
+    expect(captured).toHaveLength(1)
+    expect(captured[0]!.scope).toBe('/repo/a')
+    expect(captured[0]!.runId).toBe(prepBad.dreamId)
+    expect(captured[0]!.outcome).toEqual(committed.outcome)
+  })
 })

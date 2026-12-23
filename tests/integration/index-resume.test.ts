@@ -93,6 +93,40 @@ describe('compaction', () => {
     // The reset describes only the new (empty) snapshot.
     expect(injected.source.changes).toEqual([])
   })
+
+  it('rebuilds stable baseline on ack query after compaction marker', async () => {
+    const compactionMsg = {
+      id: 'compact-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'summary' }],
+      source: { kind: 'compaction' },
+    }
+    const fake = makeFakeAgent({ messages: [compactionMsg as never] })
+    const service = new FakeIndexService([preference('p1')])
+    const injector = new MemoryIndexInjector({
+      ctx: fakeContext(),
+      service,
+      config: { refreshIndexOnChange: false, recallMode: 'turn' as never },
+    })
+    const ack = {
+      id: 'u-ack',
+      role: 'user',
+      content: [{ type: 'text', text: '好的' }],
+      source: { kind: 'user' },
+    }
+    const decision = await injector.handlePreStep(
+      { agent: fake.agent, messages: [ack as never], step: 2 },
+      async () => ({ kind: 'enter', messages: [ack as never] }),
+    )
+    if (decision.kind !== 'enter') throw new Error('expected enter')
+    expect(decision.messages).toHaveLength(2)
+    const injected = decision.messages[1]!
+    expect(injected.source.kind).toBe('memloom')
+    if (injected.source.kind === 'memloom') {
+      expect(injected.source.mode).toBe('reset')
+      expect(injected.source.changes.map((c) => c.memoryId)).toContain('p1')
+    }
+  })
 })
 
 describe('scope mismatch', () => {

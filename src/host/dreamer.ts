@@ -12,6 +12,7 @@
  */
 import type { GenerateOptions, LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { isGlobalMemoryType } from '../core/storage-contract.ts'
+import { dreamCutoff, eligibleEpisode } from '../core/dream-eligibility.ts'
 import type { MemoryConfig } from './config.ts'
 import { checkDreamHealth } from './dream-health.ts'
 import {
@@ -25,12 +26,16 @@ import {
 } from './dream-prompt.ts'
 import {
   applyDuplicatePolicy,
+  computeDreamOutcome,
   computeProposalKey,
   normalizeTitle,
   type DreamProposalOutput,
-} from './proposal.ts'
+} from '../core/proposal.ts'
+import type { Outcome } from '../shared/dream-outcomes.ts'
 import { OperationRunner } from './operations.ts'
-import { redactSecrets } from './redact.ts'
+import { detectStrongSecret, redactSecrets } from './redact.ts'
+import { summaryScopeKey } from '../shared/summary-cache.ts'
+import { summarize } from '../core/summary.ts'
 import type { MemoryStore } from './store.ts'
 import {
   newDreamId,
@@ -190,6 +195,15 @@ export interface DreamOutput {
   memories: DreamProposalOutput[]
 }
 
+/** Validated derived summary candidate emitted outside core for discardable caching. */
+export interface DreamSummaryCandidate {
+  scope: string
+  id: string
+  revision: number
+  hash: string
+  text: string
+}
+
 /** Options for {@link MemoryDreamer}. */
 export interface MemoryDreamerOptions {
   store: MemoryStore
@@ -206,6 +220,10 @@ export interface MemoryDreamerOptions {
    * record visible in the scope (in creation order).
    */
   relatedSearch?: (input: RelatedSearchInput) => MemoryRecord[]
+  /** Optional host hook receiving validated Dream summary candidates. */
+  onSummaryCandidates?: (candidates: readonly DreamSummaryCandidate[]) => void | Promise<void>
+  /** Optional host hook receiving per-run Dream/Organize outcome breakdown after commit. */
+  onDreamOutcome?: (scope: string, runId: string, outcome: Outcome) => void | Promise<void>
   now?: () => Date
   logger?: { warn?: (message: string) => void }
 }
@@ -242,6 +260,10 @@ export class MemoryDreamer {
     ((request: DreamRequest) => Promise<DreamModelSelection | undefined>) | undefined
   private readonly defaultSelection: (() => DreamModelSelection | undefined) | undefined
   private readonly relatedSearch: ((input: RelatedSearchInput) => MemoryRecord[]) | undefined
+  private readonly onSummaryCandidates:
+    ((candidates: readonly DreamSummaryCandidate[]) => void | Promise<void>) | undefined
+  private readonly onDreamOutcome:
+    ((scope: string, runId: string, outcome: Outcome) => void | Promise<void>) | undefined
   private readonly now: () => Date
   private readonly logger: { warn?: (message: string) => void }
   private readonly requests = new Map<string, DreamRequest>()
@@ -256,6 +278,8 @@ export class MemoryDreamer {
   private autoPausedReason: string | undefined
   /** Consecutive `other` failures per episode, cleared by success or another class. */
   private readonly otherFailures = new Map<string, number>()
+  /** Timestamp (ms) of the last automatic run that actually claimed episodes per scope. */
+  private readonly lastAutoClaim = new Map<string, number>()
 
   constructor(options: MemoryDreamerOptions) {
     this.store = options.store
@@ -265,6 +289,8 @@ export class MemoryDreamer {
     this.resolveSelectionHook = options.resolveSelection
     this.defaultSelection = options.defaultSelection
     this.relatedSearch = options.relatedSearch
+    this.onSummaryCandidates = options.onSummaryCandidates
+    this.onDreamOutcome = options.onDreamOutcome
     this.now = options.now ?? (() => new Date())
     this.logger = options.logger ?? {}
   }
@@ -289,6 +315,65 @@ export class MemoryDreamer {
     if (this.autoPausedReason !== undefined) return false
     if (this.backoffUntil === undefined) return true
     return this.now().getTime() >= this.backoffUntil
+  }
+
+  /**
+   * Whether an automatic dream request currently has at least one eligible episode
+   * within the effective lookback window (or explicit `since`, whichever is later).
+   */
+  hasEligibleAutoEpisodes(request: DreamRequest): boolean {
+    if (request.trigger !== 'auto') return true
+    return this.selectEpisodes(request).length > 0
+  }
+
+  /**
+   * Timestamp (ms) of the most recent automatic dream in `scopeKey` that
+   * actually claimed at least one episode (excludes queued, cancelled, organize
+   * and zero-episode compatibility runs).
+   */
+  lastAutoClaimAt(scopeKey: string): number | undefined {
+    let latest = this.lastAutoClaim.get(scopeKey)
+    for (const run of this.store.dreamList()) {
+      if (run.scopeKey !== scopeKey || run.trigger !== 'auto') continue
+      if (run.status === 'queued' || run.status === 'cancelled') continue
+      if (run.episodes <= 0) continue
+      const startedMs = Date.parse(run.startedAt)
+      if (Number.isNaN(startedMs)) continue
+      latest = latest === undefined ? startedMs : Math.max(latest, startedMs)
+    }
+    return latest
+  }
+
+  /** Select candidate episodes for one dream request using the shared eligibility window for auto runs. */
+  private selectEpisodes(request: DreamRequest): EpisodeRecord[] {
+    const maxEpisodes = Math.max(
+      1,
+      Math.min(
+        request.maxEpisodes ?? this.config.dreamMaxEpisodes ?? 40,
+        this.config.dreamMaxEpisodes ?? 40,
+      ),
+    )
+    const statuses: EpisodeStatus[] =
+      request.trigger === 'manual'
+        ? ['new', 'failed-retryable', 'skipped']
+        : ['new', 'failed-retryable']
+    if (request.trigger === 'auto') {
+      const cutoff = dreamCutoff(this.now(), this.config.dreamLookbackDays ?? 7, request.since)
+      return this.store
+        .episodeList({
+          workspaceKey: request.scopeKey,
+          statuses,
+          since: cutoff,
+        })
+        .filter((episode) => eligibleEpisode(episode, request.scopeKey, cutoff))
+        .slice(0, maxEpisodes)
+    }
+    return this.store.episodeList({
+      workspaceKey: request.scopeKey,
+      statuses,
+      ...(request.since === undefined ? {} : { since: request.since }),
+      limit: maxEpisodes,
+    })
   }
 
   /** Read-only view of the process-local automatic dream queue state. */
@@ -469,23 +554,18 @@ export class MemoryDreamer {
       return
     }
 
-    const maxEpisodes = Math.max(
-      1,
-      Math.min(
-        request.maxEpisodes ?? this.config.dreamMaxEpisodes ?? 40,
-        this.config.dreamMaxEpisodes ?? 40,
-      ),
-    )
-    const statuses: EpisodeStatus[] =
-      request.trigger === 'manual'
-        ? ['new', 'failed-retryable', 'skipped']
-        : ['new', 'failed-retryable']
-    const episodes = this.store.episodeList({
-      workspaceKey: dream.scopeKey,
-      statuses,
-      ...(request.since === undefined ? {} : { since: request.since }),
-      limit: maxEpisodes,
+    const episodes = this.selectEpisodes({
+      ...request,
+      scopeKey: dream.scopeKey,
+      trigger: dream.trigger,
     })
+    if (dream.trigger === 'auto' && episodes.length === 0) {
+      // Cancel stale or preempted automatic runs before creating a `dream.run`
+      // operation or transitioning to `running`.
+      await this.cancel(dreamId)
+      this.requests.delete(dreamId)
+      return
+    }
 
     let operation
     try {
@@ -533,7 +613,7 @@ export class MemoryDreamer {
           running,
           operation,
           0,
-          { created: 0, updated: 0, skipped: 0 },
+          { created: 0, updated: 0, skipped: 0, empty: true, unused: 0 },
           warning,
         )
         settled = true
@@ -544,6 +624,32 @@ export class MemoryDreamer {
         episodes.map((episode) => episode.id),
         dreamId,
       )
+      if (claimed.length === 0) {
+        if (dream.trigger === 'auto') {
+          await this.cancel(dreamId)
+          failure = new Error('no eligible episodes remained to claim')
+          return
+        }
+        await this.completeDream(
+          running,
+          operation,
+          0,
+          { created: 0, updated: 0, skipped: 0, empty: true, unused: 0 },
+          warning,
+        )
+        settled = true
+        return
+      }
+      running = { ...running, episodes: claimed.length }
+      const recorded = await this.store.recordDreamClaimedEpisodes(dreamId, claimed.length)
+      if (recorded === undefined) {
+        await this.releaseCancelled(dreamId, claimed)
+        failure = new Error('dream was cancelled before it started')
+        return
+      }
+      if (dream.trigger === 'auto') {
+        this.lastAutoClaim.set(dream.scopeKey, this.now().getTime())
+      }
       const controller = new AbortController()
       this.abortByDream.set(dreamId, controller)
       try {
@@ -601,7 +707,7 @@ export class MemoryDreamer {
           { ...running, ...(usage === undefined ? {} : { usage }) },
           operation,
           claimed.length,
-          summary,
+          { ...summary, empty: output.memories.length === 0, unused: unused.length },
           warning,
         )
         settled = true
@@ -705,7 +811,7 @@ export class MemoryDreamer {
           running,
           operation,
           0,
-          { created: 0, updated: 0, skipped: 0 },
+          { created: 0, updated: 0, skipped: 0, empty: true, unused: 0 },
           warning,
         )
         settled = true
@@ -744,7 +850,7 @@ export class MemoryDreamer {
           { ...running, ...(usage === undefined ? {} : { usage }) },
           operation,
           0,
-          summary,
+          { ...summary, empty: output.memories.length === 0, unused: 0 },
           warning,
         )
         settled = true
@@ -963,7 +1069,14 @@ export class MemoryDreamer {
     dream: DreamRun,
     operation: Awaited<ReturnType<OperationRunner['begin']>>,
     episodeCount: number,
-    summary: { created: number; updated: number; accepted?: number; skipped: number },
+    summary: {
+      created: number
+      updated: number
+      accepted?: number
+      skipped: number
+      empty?: boolean
+      unused?: number
+    },
     warning?: string,
   ): Promise<void> {
     if (this.store.getDream(dream.id)?.status === 'cancelled') return
@@ -986,6 +1099,21 @@ export class MemoryDreamer {
       this.backoffUntil = undefined
     }
     await this.runner.commit(operation)
+    if (this.onDreamOutcome !== undefined) {
+      const outcome = computeDreamOutcome({
+        created: summary.created,
+        updated: summary.updated,
+        duplicates: summary.skipped,
+        unused: summary.unused ?? 0,
+        empty: summary.empty ?? summary.created + summary.updated + summary.skipped === 0,
+        accepted,
+      })
+      try {
+        await this.onDreamOutcome(dream.scopeKey, dream.id, outcome)
+      } catch {
+        // Discardable diagnostic cache writes must never disrupt completed runs.
+      }
+    }
   }
 
   /** Redact and shorten one error message before persisting it. */
@@ -1279,11 +1407,18 @@ export class MemoryDreamer {
     } catch {
       throw new Error('model output was not valid JSON')
     }
-    if (parsed === null || typeof parsed !== 'object')
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('model output must be an object')
+    }
     const record = parsed as Record<string, unknown>
-    const memoriesRaw = Array.isArray(record.memories) ? record.memories : []
-    const wikiRaw = Array.isArray(record.wikiUpdates) ? record.wikiUpdates : []
+    if (record.memories !== undefined && !Array.isArray(record.memories)) {
+      throw new Error('model output memories must be an array')
+    }
+    if (record.wikiUpdates !== undefined && !Array.isArray(record.wikiUpdates)) {
+      throw new Error('model output wikiUpdates must be an array')
+    }
+    const memoriesRaw = record.memories ?? []
+    const wikiRaw = record.wikiUpdates ?? []
     const raw = [
       ...memoriesRaw.map((entry) => ({ entry, forced: undefined as MemoryType | undefined })),
       ...wikiRaw.map((entry) => ({ entry, forced: 'wiki' as MemoryType })),
@@ -1351,6 +1486,10 @@ export class MemoryDreamer {
       ? record.supersedes.filter((id): id is string => typeof id === 'string')
       : undefined
     const worklogKind: WorklogKind | undefined = type === 'worklog' ? 'daily' : undefined
+    const summary =
+      typeof record.summary === 'string' && record.summary.trim().length > 0
+        ? record.summary
+        : undefined
     return {
       type: type as MemoryType,
       ...(worklogKind === undefined ? {} : { worklogKind }),
@@ -1362,6 +1501,7 @@ export class MemoryDreamer {
       importance,
       sourceEpisodeIds,
       ...(supersedes === undefined ? {} : { supersedes }),
+      ...(summary === undefined ? {} : { summary }),
     }
   }
 
@@ -1387,7 +1527,7 @@ export class MemoryDreamer {
       skipped: 0,
       usedEpisodeIds: [],
     }
-    const autoAccept = this.config.autoAcceptProposals === true
+    const autoAccept = dream.trigger !== 'organize' && this.config.autoAcceptProposals === true
     const tryAutoAccept = async (id: MemoryRecord['id']): Promise<void> => {
       if (!autoAccept) return
       try {
@@ -1405,6 +1545,25 @@ export class MemoryDreamer {
     }
     const used = new Set<string>()
     const byId = new Map(claimed.map((episode) => [episode.id as string, episode]))
+    const summaryCandidates: DreamSummaryCandidate[] = []
+    const collectSummaryCandidate = (
+      record: MemoryRecord | undefined,
+      rawSummary: string | undefined,
+    ): void => {
+      if (record === undefined || rawSummary === undefined) return
+      const normalized = rawSummary.replace(/\s+/g, ' ').trim()
+      if (normalized.length === 0 || detectStrongSecret(rawSummary)) return
+      const validated = summarize(record, rawSummary)
+      if (validated === normalized) {
+        summaryCandidates.push({
+          scope: summaryScopeKey(record.scope),
+          id: record.id,
+          revision: record.contentRevision,
+          hash: record.contentHash,
+          text: validated,
+        })
+      }
+    }
     for (const proposal of output.memories) {
       if (signal.aborted) throw new Error('dream cancelled')
       for (const id of proposal.sourceEpisodeIds) used.add(id)
@@ -1447,6 +1606,9 @@ export class MemoryDreamer {
           )
           summary.updated += 1
           await tryAutoAccept(existing.id)
+          if (dream.trigger !== 'organize') {
+            collectSummaryCandidate(this.store.get(existing.id), proposal.summary)
+          }
         } else {
           summary.skipped += 1
           this.logger.warn?.(`memloom: duplicate dream proposal skipped for ${existing.id}`)
@@ -1457,6 +1619,12 @@ export class MemoryDreamer {
       await this.store.writeDreamProposal(record, dream.id, operationId)
       summary.created += 1
       await tryAutoAccept(record.id)
+      if (dream.trigger !== 'organize') {
+        collectSummaryCandidate(this.store.get(record.id), proposal.summary)
+      }
+    }
+    if (summaryCandidates.length > 0 && this.onSummaryCandidates !== undefined) {
+      await this.onSummaryCandidates(summaryCandidates)
     }
     summary.usedEpisodeIds = [...used]
     return summary

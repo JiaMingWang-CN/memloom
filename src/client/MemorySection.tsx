@@ -1163,6 +1163,22 @@ function MemorySectionBody(props: BodyProps): React.ReactElement {
             ),
       ),
     ),
+    overview?.health === undefined
+      ? null
+      : h(
+          'div',
+          { className: 'dsh-mem-hint', role: 'status' },
+          formatMessage('overview.health', {
+            connection: overview.health.connection.code,
+            capture: overview.health.capture.code,
+            dream: overview.health.dream.code,
+            recall: overview.health.recall.code,
+            backup: overview.health.backup.code,
+          }),
+          overview.health.overdue
+            ? h('strong', { style: { marginLeft: '8px' } }, t('overview.healthOverdue'))
+            : null,
+        ),
     effectiveWorkspace === 'all'
       ? h('div', { className: 'dsh-mem-warning', role: 'note' }, t('workspace.warning'))
       : null,

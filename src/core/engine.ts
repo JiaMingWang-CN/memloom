@@ -31,7 +31,14 @@ import {
   type MemoryConfig,
   type ResolvedMemoryConfig,
 } from './config.ts'
+import { dreamCutoff, eligibleEpisode } from './dream-eligibility.ts'
 import { checkDreamHealth } from './dream-health.ts'
+import {
+  buildMemoryHealth,
+  computeHealthForScope,
+  type Health,
+  type HealthHost,
+} from './memory-health.ts'
 import {
   ORGANIZE_RECORD_LIMIT,
   ORGANIZE_SYSTEM_PROMPT,
@@ -63,11 +70,15 @@ import {
 } from './operations.ts'
 import {
   applyDuplicatePolicy,
+  computeDreamOutcome,
   computeProposalKey,
   normalizeTitle,
   type DreamProposalOutput,
 } from './proposal.ts'
+import type { Outcome } from '../shared/dream-outcomes.ts'
 import { detectStrongSecret, normalizeEscapedNewlines, redactSecrets } from './redact.ts'
+import { summaryScopeKey } from '../shared/summary-cache.ts'
+import { summarize } from './summary.ts'
 import {
   ManagementSearchIndex,
   SearchIndex,
@@ -143,6 +154,7 @@ export const buildDreamOutputSchema = (
           sourceEpisodeIds: z.array(z.string().min(1)).min(1),
           tags: z.array(z.string()).optional(),
           supersedes: z.array(z.string().min(1)).optional(),
+          summary: z.string().optional(),
         }),
       ),
     }),
@@ -165,6 +177,15 @@ const ORGANIZE_OUTPUT_SCHEMA = z.toJSONSchema(
   }),
 ) as Record<string, unknown>
 
+/** Validated derived summary candidate emitted outside core for discardable caching. */
+export interface DreamSummaryCandidate {
+  scope: string
+  id: string
+  revision: number
+  hash: string
+  text: string
+}
+
 export interface MemoryEngineOptions {
   domain: MemoryDomainHandle
   config?: Partial<MemoryConfig> | null
@@ -172,6 +193,10 @@ export interface MemoryEngineOptions {
   logger?: { warn?: (message: string) => void }
   /** Authoritative bot identity injected by multi-bot hosts (e.g. Hermes). */
   bot?: BotIdentity | null
+  /** Optional host hook receiving validated Dream summary candidates (cache I/O stays outside core). */
+  onSummaryCandidates?: (candidates: readonly DreamSummaryCandidate[]) => void | Promise<void>
+  /** Optional host hook receiving per-run Dream/Organize outcome breakdown after commit. */
+  onDreamOutcome?: (scope: string, runId: string, outcome: Outcome) => void | Promise<void>
 }
 
 export interface RawDreamProposalInput {
@@ -184,6 +209,7 @@ export interface RawDreamProposalInput {
   sourceEpisodeIds?: readonly string[]
   tags?: readonly string[]
   supersedes?: readonly string[]
+  summary?: string
 }
 
 export interface PreparedDreamResult {
@@ -209,6 +235,7 @@ export interface CommitDreamResult {
   skippedDuplicates: number
   processedEpisodes: number
   skippedEpisodes: number
+  outcome?: Outcome
 }
 
 export interface PrepareDreamInput {
@@ -274,6 +301,7 @@ export interface MemoryEngineStatus {
   lastRecovery?: RecoveryReport
   recentDream: DreamRun | null
   config: ResolvedMemoryConfig
+  health?: Health
 }
 
 /** Management overview counters and index footprint for one workspace selector. */
@@ -283,6 +311,7 @@ export interface MemoryOverviewResult {
   pendingReview: number
   recentDream: DreamRun | null
   index: { entries: number; bytes: number }
+  health?: Health
 }
 
 /** Aggregated workspace summary derived from stored memories and episodes. */
@@ -454,6 +483,10 @@ export class MemoryEngine {
   private readonly now: () => Date
   private readonly logger: { warn?: (message: string) => void } | undefined
   private readonly bot: BotIdentity | null
+  private readonly onSummaryCandidates:
+    ((candidates: readonly DreamSummaryCandidate[]) => void | Promise<void>) | undefined
+  private readonly onDreamOutcome:
+    ((scope: string, runId: string, outcome: Outcome) => void | Promise<void>) | undefined
   private readonly runner: OperationRunner
   private readonly store: MemoryStore
   private readonly preparedScopes = new Map<string, MemoryScope>()
@@ -467,6 +500,8 @@ export class MemoryEngine {
     this.now = options.now ?? (() => new Date())
     this.logger = options.logger
     this.bot = normalizeBotIdentity(options.bot)
+    this.onSummaryCandidates = options.onSummaryCandidates
+    this.onDreamOutcome = options.onDreamOutcome
     this.resolvedConfig = resolveMemoryConfig(options.config)
     this.capacityPolicy = buildCapacityPolicy(this.resolvedConfig)
     this.searchIndex = new SearchIndex({ defaultLimit: this.resolvedConfig.searchLimit })
@@ -960,15 +995,51 @@ export class MemoryEngine {
   }
 
   /** Read-only storage counters, recovery state, latest dream and config summary. */
-  status(): MemoryEngineStatus {
+  status(options?: {
+    scope?: MemoryScope
+    host?: HealthHost
+    now?: number | Date
+  }): MemoryEngineStatus {
     const recentDream = this.store.isReady ? (this.store.dreamList(1)[0] ?? null) : null
+    const health =
+      options?.scope === undefined
+        ? undefined
+        : buildMemoryHealth({
+            store: this.store,
+            scope: options.scope,
+            config: this.resolvedConfig,
+            ...(options.host === undefined ? {} : { host: options.host }),
+            ...(options.now === undefined ? {} : { now: options.now }),
+          })
     return {
       ready: this.store.isReady,
       counts: this.store.counts(),
       ...(this.store.lastRecovery === undefined ? {} : { lastRecovery: this.store.lastRecovery }),
       recentDream,
       config: this.getConfig(),
+      ...(health === undefined ? {} : { health }),
     }
+  }
+
+  /** Compute scoped health diagnostics asynchronously using optional discardable caches. */
+  async healthForScope(
+    scope: MemoryScope,
+    options?: {
+      cacheRoot?: string
+      host?: HealthHost
+      now?: number | Date
+      latestDreamId?: string | null
+    },
+  ): Promise<Health> {
+    return await computeHealthForScope({
+      store: this.store,
+      scope,
+      config: this.resolvedConfig,
+      ...(options?.cacheRoot === undefined ? {} : { cacheRoot: options.cacheRoot }),
+      ...(options?.host === undefined ? {} : { host: options.host }),
+      ...(options?.now === undefined ? {} : { now: options.now }),
+      ...(options?.latestDreamId === undefined ? {} : { latestDreamId: options.latestDreamId }),
+    })
   }
 
   /** Management overview counts, pending review count, latest dream and index footprint. */
@@ -1502,11 +1573,11 @@ export class MemoryEngine {
     const configuredMax = Math.max(1, this.resolvedConfig.dreamMaxEpisodes)
     const limit =
       input.maxEpisodes === undefined ? configuredMax : Math.min(input.maxEpisodes, configuredMax)
+    const trigger = input.trigger ?? 'manual'
     const since =
-      normalizedSince ??
-      new Date(
-        this.now().getTime() - this.resolvedConfig.dreamLookbackDays * 86_400_000,
-      ).toISOString()
+      trigger === 'auto'
+        ? dreamCutoff(this.now(), this.resolvedConfig.dreamLookbackDays, normalizedSince)
+        : (normalizedSince ?? dreamCutoff(this.now(), this.resolvedConfig.dreamLookbackDays))
 
     const scopeKey =
       input.scope.kind === 'global'
@@ -1514,24 +1585,37 @@ export class MemoryEngine {
         : input.scope.kind === 'bot'
           ? botScopeKey(input.scope.key)
           : input.scope.key
+    // The write lock serializes prepare calls, not the time spent awaiting the model.
+    if (
+      this.store
+        .dreamList()
+        .some(
+          (run) =>
+            run.scopeKey === scopeKey && run.trigger !== 'organize' && run.status === 'running',
+        )
+    ) {
+      throw new OperationError('MEMORY_CONFLICT', 'A dream is already in progress for this scope')
+    }
     const allowedScopes = this.resolveDreamAllowedScopes(input.scope, input.allowedScopes)
     const dreamBotKey =
       this.bot?.key ?? (input.scope.kind === 'bot' ? normalizeBotKey(input.scope.key) : undefined)
     const candidates =
       input.scope.kind === 'global'
         ? []
-        : this.store.episodeList({
-            workspaceKey: scopeKey,
-            statuses: ['new', 'failed-retryable'],
-            since,
-            limit,
-          })
+        : this.store
+            .episodeList({
+              workspaceKey: scopeKey,
+              statuses: ['new', 'failed-retryable'],
+              since,
+            })
+            .filter((episode) => eligibleEpisode(episode, scopeKey, since))
+            .slice(0, limit)
 
     const dreamId = newDreamId()
     const startedAt = this.nowIso()
     const initialRun: DreamRun = {
       id: dreamId,
-      trigger: input.trigger ?? 'manual',
+      trigger,
       scopeKey,
       ...(dreamBotKey === undefined ? {} : { botKey: dreamBotKey }),
       allowedScopes: [...allowedScopes],
@@ -1607,11 +1691,11 @@ export class MemoryEngine {
     const operation = await this.runner.begin('dream.run', { dreamId: dream.id })
     try {
       if (validated.length === 0) {
-        for (const episode of claimed) {
-          await this.store.updateEpisode(episode.id, {
-            status: 'skipped',
-            dreamId: dream.id,
-          })
+        if (claimed.length > 0) {
+          await this.store.markEpisodesSkipped(
+            claimed.map((episode) => episode.id),
+            dream.id,
+          )
         }
         const finished: DreamRun = {
           ...dream,
@@ -1624,6 +1708,15 @@ export class MemoryEngine {
         await this.store.putDreamTerminal(finished)
         await this.runner.commit(operation)
         this.preparedScopes.delete(dream.id)
+        const outcome = computeDreamOutcome({
+          created: 0,
+          updated: 0,
+          duplicates: 0,
+          unused: claimed.length,
+          empty: true,
+          accepted: 0,
+        })
+        await this.emitDreamOutcome(dream.scopeKey, dream.id, outcome)
         return {
           dreamId: dream.id,
           status: 'completed',
@@ -1631,6 +1724,7 @@ export class MemoryEngine {
           skippedDuplicates: 0,
           processedEpisodes: 0,
           skippedEpisodes: claimed.length,
+          outcome,
         }
       }
 
@@ -1667,6 +1761,15 @@ export class MemoryEngine {
       await this.store.putDreamTerminal(finished)
       await this.runner.commit(operation)
       this.preparedScopes.delete(dream.id)
+      const outcome = computeDreamOutcome({
+        created: persisted.createdIds.length,
+        updated: persisted.updatedCount,
+        duplicates: persisted.skippedDuplicates,
+        unused: unusedIds.length,
+        empty: validated.length === 0,
+        accepted: persisted.acceptedCount,
+      })
+      await this.emitDreamOutcome(dream.scopeKey, dream.id, outcome)
 
       return {
         dreamId: dream.id,
@@ -1675,6 +1778,7 @@ export class MemoryEngine {
         skippedDuplicates: persisted.skippedDuplicates,
         processedEpisodes: usedIds.length,
         skippedEpisodes: unusedIds.length,
+        outcome,
       }
     } catch (error) {
       await this.runner.markFailed(operation, error)
@@ -1798,6 +1902,15 @@ export class MemoryEngine {
         await this.store.putDreamTerminal(finished)
         await this.runner.commit(operation)
         this.preparedScopes.delete(dream.id)
+        const outcome = computeDreamOutcome({
+          created: 0,
+          updated: 0,
+          duplicates: 0,
+          unused: 0,
+          empty: true,
+          accepted: 0,
+        })
+        await this.emitDreamOutcome(dream.scopeKey, dream.id, outcome)
         return {
           dreamId: dream.id,
           status: 'completed',
@@ -1805,6 +1918,7 @@ export class MemoryEngine {
           skippedDuplicates: 0,
           processedEpisodes: 0,
           skippedEpisodes: 0,
+          outcome,
         }
       }
 
@@ -1827,6 +1941,15 @@ export class MemoryEngine {
       await this.store.putDreamTerminal(finished)
       await this.runner.commit(operation)
       this.preparedScopes.delete(dream.id)
+      const outcome = computeDreamOutcome({
+        created: persisted.createdIds.length,
+        updated: persisted.updatedCount,
+        duplicates: persisted.skippedDuplicates,
+        unused: 0,
+        empty: validated.length === 0,
+        accepted: persisted.acceptedCount,
+      })
+      await this.emitDreamOutcome(dream.scopeKey, dream.id, outcome)
 
       return {
         dreamId: dream.id,
@@ -1835,6 +1958,7 @@ export class MemoryEngine {
         skippedDuplicates: persisted.skippedDuplicates,
         processedEpisodes: 0,
         skippedEpisodes: 0,
+        outcome,
       }
     } catch (error) {
       await this.runner.markFailed(operation, error)
@@ -1855,6 +1979,15 @@ export class MemoryEngine {
     }
     if (scope.kind === 'bot' && normalizeBotKey(scope.key) === '') {
       throw new OperationError('MEMORY_FORBIDDEN_SCOPE', 'bot scope requires a non-empty key')
+    }
+  }
+
+  private async emitDreamOutcome(scope: string, runId: string, outcome: Outcome): Promise<void> {
+    if (this.onDreamOutcome === undefined) return
+    try {
+      await this.onDreamOutcome(scope, runId, outcome)
+    } catch {
+      // Discardable diagnostic cache writes must never disrupt committed runs.
     }
   }
 
@@ -2213,6 +2346,10 @@ export class MemoryEngine {
     }
 
     const worklogKind: WorklogKind | undefined = type === 'worklog' ? 'daily' : undefined
+    const summary =
+      !isOrganize && typeof entry.summary === 'string' && entry.summary.trim().length > 0
+        ? entry.summary
+        : undefined
     return {
       type: type as MemoryType,
       ...(worklogKind === undefined ? {} : { worklogKind }),
@@ -2224,6 +2361,7 @@ export class MemoryEngine {
       importance,
       sourceEpisodeIds,
       ...(supersedes === undefined ? {} : { supersedes }),
+      ...(summary === undefined ? {} : { summary }),
     }
   }
 
@@ -2252,6 +2390,26 @@ export class MemoryEngine {
     let acceptedCount = 0
     let skippedDuplicates = 0
     const usedEpisodeIds = new Set<string>()
+    const summaryCandidates: DreamSummaryCandidate[] = []
+
+    const collectSummaryCandidate = (
+      record: MemoryRecord | undefined,
+      rawSummary: string | undefined,
+    ): void => {
+      if (record === undefined || rawSummary === undefined) return
+      const normalized = rawSummary.replace(/\s+/g, ' ').trim()
+      if (normalized.length === 0 || detectStrongSecret(rawSummary)) return
+      const validated = summarize(record, rawSummary)
+      if (validated === normalized) {
+        summaryCandidates.push({
+          scope: summaryScopeKey(record.scope),
+          id: record.id,
+          revision: record.contentRevision,
+          hash: record.contentHash,
+          text: validated,
+        })
+      }
+    }
 
     const tryAutoAccept = async (id: MemoryRecord['id']): Promise<void> => {
       if (!autoAccept) return
@@ -2320,6 +2478,9 @@ export class MemoryEngine {
           )
           updatedCount += 1
           await tryAutoAccept(existing.id)
+          if (dream.trigger !== 'organize') {
+            collectSummaryCandidate(this.store.get(existing.id), proposal.summary)
+          }
         } else {
           skippedDuplicates += 1
         }
@@ -2330,6 +2491,13 @@ export class MemoryEngine {
       await this.store.writeDreamProposal(record, dream.id, operationId)
       createdIds.push(record.id)
       await tryAutoAccept(record.id)
+      if (dream.trigger !== 'organize') {
+        collectSummaryCandidate(this.store.get(record.id), proposal.summary)
+      }
+    }
+
+    if (summaryCandidates.length > 0 && this.onSummaryCandidates !== undefined) {
+      await this.onSummaryCandidates(summaryCandidates)
     }
 
     return {

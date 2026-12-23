@@ -136,6 +136,58 @@ describe('agy tiered MCP memory tools', () => {
     expect(status.ready).toBe(true)
   })
 
+  it('模型端不得看到其他项目路径或统计 in memory_status health', async () => {
+    const { getTool } = await setupHarness()
+    const alphaRoot = 'C:\\Workspaces\\AlphaHealth'
+    const betaRoot = 'C:\\Workspaces\\BetaSecretHealth'
+    const alphaCtx = makeWorkspaceCtx(alphaRoot)
+    const betaCtx = makeWorkspaceCtx(betaRoot)
+    const nullCtx = makeNoWorkspaceCtx()
+
+    await getTool('memory_write').execute(
+      {
+        type: 'lesson',
+        scope: 'workspace',
+        title: 'Alpha health rule',
+        body: 'Only for alpha.',
+      },
+      alphaCtx,
+    )
+    await getTool('memory_write').execute(
+      {
+        type: 'lesson',
+        scope: 'workspace',
+        title: 'Beta private rule',
+        body: 'Only for beta.',
+      },
+      betaCtx,
+    )
+
+    const status = (await getTool('memory_status').execute({}, alphaCtx)) as {
+      health?: {
+        connection: { code: string }
+        backup: { code: string }
+        overdue: boolean
+        scopeCounts: Record<string, number>
+        lastSuccessAt: string | null
+        sentBytes: number | null
+      }
+    }
+    expect(status).toMatchObject({ counts: { active: 1, stored: 1 } })
+    expect(JSON.stringify(status)).not.toContain('betasecrethealth')
+    expect(JSON.stringify(status)).not.toContain('AlphaHealth')
+    expect(status.health).toBeDefined()
+    expect(status.health?.scopeCounts.active).toBe(1)
+    expect(status.health?.backup.code).toBe('workspace_and_global')
+    expect(JSON.stringify(status.health)).not.toContain(betaRoot)
+    expect(JSON.stringify(status.health)).not.toContain('betasecrethealth')
+
+    const globalStatus = (await getTool('memory_status').execute({}, nullCtx)) as {
+      health?: { backup: { code: string } }
+    }
+    expect(globalStatus.health?.backup.code).toBe('global_only')
+  })
+
   it('enforces strict global-only degradation when workspace is null (Review Focus #3)', async () => {
     const { getTool, engine, domain } = await setupHarness()
     const wsCtx = makeWorkspaceCtx('C:\\Workspaces\\Alpha')
@@ -403,12 +455,110 @@ describe('agy tiered MCP memory tools', () => {
       { dreamReasoningEffort: 'high' },
       { maxActiveMemories: 100 },
       { unknownField: true },
+      { recallMode: 'invalid' },
     ]) {
       await expectOperationError(
         getTool('memory_config').execute(field, ctx),
         'MEMORY_INVALID_CONFIG',
       )
     }
+
+    const baselineRes = (await getTool('memory_config').execute(
+      { recallMode: 'baseline' },
+      ctx,
+    )) as { config: { recallMode: string } }
+    expect(baselineRes.config.recallMode).toBe('baseline')
+  })
+
+  it('两次请求间禁用再启用也要重建', async () => {
+    const { configPath, configStore, dataDir, getTool } = await setupHarness()
+    const { AgySessionStateStore } = await import('../../src/agy/session-state.ts')
+    const { handleHookEvent } = await import('../../src/agy/hook-cli.ts')
+    const { readRecallEpoch, rotateRecallEpoch } = await import('../../src/shared/recall-epoch.ts')
+
+    const initialConfig = await configStore.load()
+    const initialMode = initialConfig.recallMode
+    expect(initialMode).toBe('turn')
+
+    // Write baseline mode and read back
+    await configStore.savePatch({ recallMode: 'baseline' })
+    const savedConfig = await configStore.load()
+    const savedMode = savedConfig.recallMode
+    expect(savedMode).toBe('baseline')
+
+    // Prepare one active workspace memory so baseline/reset emits an injection step
+    const ws = 'C:\\Workspaces\\EpochToggle'
+    const env = { ...process.env, MEMLOOM_DATA_DIR: dataDir }
+    await getTool('memory_write').execute(
+      { type: 'lesson', title: 'Epoch Rule', body: 'Always rebuild after re-enable.' },
+      makeWorkspaceCtx(ws),
+    )
+
+    // First enabled PreInvocation builds baseline and establishes recall epoch
+    const first = await handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-epoch',
+        workspacePaths: [ws],
+        lastUserInput: 'Epoch Rule',
+      },
+      env,
+    )
+    expect(first).toHaveProperty('injectSteps')
+    expect(Array.isArray(first.injectSteps) && first.injectSteps.length > 0).toBe(true)
+    const epochAfterFirst = await readRecallEpoch(dataDir)
+    expect(typeof epochAfterFirst).toBe('string')
+
+    // Disable and re-enable WITHOUT running any Hook in between
+    await configStore.savePatch({ enabled: false })
+    await configStore.savePatch({ enabled: true })
+
+    // Simulate interrupted epoch write (transitioning flag left on disk)
+    await fs.writeFile(
+      path.join(dataDir, '.recall-epoch.json'),
+      JSON.stringify({
+        epoch: epochAfterFirst,
+        transitioning: true,
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    )
+    expect(await readRecallEpoch(dataDir)).toBeNull()
+
+    // Next enabled PreInvocation must rebuild once
+    let rebuildCount = 0
+    const second = await handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-epoch',
+        workspacePaths: [ws],
+        lastUserInput: 'hello again',
+      },
+      env,
+    )
+    if (Array.isArray(second.injectSteps) && second.injectSteps.length > 0) {
+      rebuildCount += 1
+    }
+    expect(rebuildCount).toBe(1)
+
+    // Subsequent call with matching epoch fast-skips without rebuilding again
+    const third = await handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-epoch',
+        workspacePaths: [ws],
+        lastUserInput: 'still here',
+      },
+      env,
+    )
+    expect(third.injectSteps).toBeUndefined()
+
+    // Explicit rotation API also forces next read to differ
+    const rotated = await rotateRecallEpoch(dataDir)
+    expect(rotated).not.toBe(epochAfterFirst)
+    expect(await readRecallEpoch(dataDir)).toBe(rotated)
+    void AgySessionStateStore
+    void configPath
   })
 
   it('supports full lifecycle: write -> search -> read -> forget -> restore -> delete and dream -> review -> undo', async () => {
@@ -734,5 +884,86 @@ describe('agy tiered MCP memory tools', () => {
       memories: unknown[]
     }
     expect(rawOnDisk.memories).toHaveLength(2)
+  })
+
+  it('旧正文摘要不能覆盖审阅后的版本', async () => {
+    const { dataDir, getTool, engine } = await setupHarness()
+    const wsRoot = path.join(dataDir, 'ws-summary')
+    await fs.mkdir(wsRoot, { recursive: true })
+    const ctx = makeWorkspaceCtx(wsRoot)
+    const ep = await engine.appendEpisode({
+      sessionId: 'sess-agy-sum',
+      workspaceKey: ctx.workspace!.key,
+      workspaceRoot: ctx.workspace!.root,
+      kind: 'turn',
+      turn: 1,
+      sourceSeqs: [1],
+      prompt: 'Check summary MCP strict schemas',
+    })
+    const prep = (await getTool('memory_dream_prepare').execute({}, ctx)) as { dreamId: string }
+    const comm = (await getTool('memory_dream_commit').execute(
+      {
+        dreamId: prep.dreamId,
+        memories: [
+          {
+            type: 'lesson',
+            title: 'Accept optional summary',
+            body: 'Always run tests before committing.',
+            summary: 'Always run tests before committing.',
+            confidence: 0.9,
+            importance: 0.8,
+            sourceEpisodeIds: [ep!.id],
+          },
+        ],
+      },
+      ctx,
+    )) as { createdIds: string[] }
+    expect(comm.createdIds).toHaveLength(1)
+
+    const existing = await engine.write(
+      {
+        type: 'lesson',
+        title: 'Organize target',
+        body: 'Original active body.',
+        scope: 'workspace',
+      },
+      ctx.workspace!,
+    )
+    const orgPrep = (await getTool('memory_organize_prepare').execute({}, ctx)) as {
+      dreamId: string
+    }
+    await expectOperationError(
+      getTool('memory_organize_commit').execute(
+        {
+          dreamId: orgPrep.dreamId,
+          memories: [
+            {
+              type: 'lesson',
+              title: 'Organize reject summary',
+              body: 'Merged active body.',
+              summary: 'Must be rejected by strict organize schema.',
+              confidence: 0.9,
+              importance: 0.8,
+              supersedes: [existing.record.id],
+            },
+          ],
+        },
+        ctx,
+      ),
+      'MEMORY_INVALID_CONTENT',
+    )
+  })
+
+  it('改代理地址或撤权后不应再送出或写回', async () => {
+    const { dataDir, getTool } = await setupHarness()
+    const wsRoot = path.join(dataDir, 'ws-consent-agy')
+    await fs.mkdir(wsRoot, { recursive: true })
+    const ctx = makeWorkspaceCtx(wsRoot)
+
+    // memory_config must reject any attempt to authorize background summaries via config
+    await expectOperationError(
+      getTool('memory_config').execute({ summaryConsent: true }, ctx),
+      'MEMORY_INVALID_CONFIG',
+    )
   })
 })

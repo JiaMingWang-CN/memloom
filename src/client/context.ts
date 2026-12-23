@@ -8,6 +8,7 @@
  * @module memloom/client/context
  */
 import type { MemoryConfig } from '../host/config.ts'
+import type { Health } from '../core/memory-health.ts'
 import type {
   DreamRun,
   MemoryRecord,
@@ -63,6 +64,7 @@ export interface MemoryOverview {
   pendingReview: number
   recentDream: DreamRun | null
   index: { entries: number; bytes: number }
+  health?: Health
 }
 
 /** Paged management list response. */

@@ -447,4 +447,64 @@ describe('dream undo', () => {
       store.auditList({ memoryId: pending.id }).items.some((item) => item.action === 'reject'),
     ).toBe(true)
   })
+
+  it('旧认领迟到不能覆盖新认领（超时回收与重新认领后拒绝迟到释放/完成）', async () => {
+    const { domain, runner } = await openMemory()
+    const store = new MemoryStore(domain, runner)
+    await store.initialize()
+    const ep = await store.appendEpisode({
+      sessionId: 'session-late-op',
+      workspaceKey: 'ws-a',
+      workspaceRoot: 'C:/ws/a',
+      kind: 'turn',
+      turn: 1,
+      sourceSeqs: [1],
+      prompt: 'late claim operation guard',
+      files: [],
+    })
+    if (ep === undefined) throw new Error('episode was not stored')
+
+    const oldId = DreamId('dream-late-old')
+    const newId = DreamId('dream-late-new')
+    const op = await runner.begin('dream.run', { dreamId: oldId })
+    await domain.table('dreams').put(oldId, {
+      id: oldId,
+      trigger: 'manual',
+      scopeKey: 'ws-a',
+      status: 'running',
+      startedAt: '2026-11-15T00:00:00.000Z',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      episodes: 1,
+      committed: 0,
+      pending: 0,
+    })
+    await store.claimEpisodes([ep.id], oldId)
+
+    const report = await new OperationRunner(domain).recover()
+    expect(report.failed).toBe(1)
+    expect(domain.table('operations').get(op.id)?.status).toBe('failed')
+    expect(store.getEpisode(ep.id)?.status).toBe('failed-retryable')
+
+    await domain.table('dreams').put(newId, {
+      id: newId,
+      trigger: 'manual',
+      scopeKey: 'ws-a',
+      status: 'running',
+      startedAt: '2026-11-15T02:00:00.000Z',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      episodes: 1,
+      committed: 0,
+      pending: 0,
+    })
+    await store.claimEpisodes([ep.id], newId)
+
+    await store.markEpisodesProcessed([ep.id], oldId)
+    await store.markEpisodesSkipped([ep.id], oldId)
+    await store.releaseEpisodes([ep.id], oldId, 'late failure')
+    const ownerAfterLateCommit = store.getEpisode(ep.id)?.dreamId
+    expect(ownerAfterLateCommit).toBe(newId)
+    expect(store.getEpisode(ep.id)?.status).toBe('processing')
+  })
 })

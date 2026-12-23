@@ -399,6 +399,36 @@ export function prepareRemoveHermesConfigBlocks(
   return prepared(existingText, next)
 }
 
+/** The local aliases use the OpenAI-compatible endpoint without borrowing credentials. */
+export function readLocalDreamEndpoint(
+  text: string,
+  file: string,
+  provider: string,
+  model: string,
+): string | undefined {
+  if (!['ollama', 'vllm', 'llamacpp'].includes(provider) || !/^[a-zA-Z0-9_.:/-]+$/.test(model))
+    return
+  const yaml = new HermesYaml(text, file)
+  const block = yaml
+    .children(yaml.section('auxiliary'))
+    .find((entry) => entry.key === 'memloom_dream')
+  const entries = yaml.children(block)
+  if (
+    entries.some(
+      (entry) =>
+        !['provider', 'model', 'base_url', 'timeout', 'reasoning_effort'].includes(entry.key),
+    )
+  )
+    return
+  const read = (key: string) => yaml.readScalar(entries.find((entry) => entry.key === key))
+  if (read('provider') !== provider || read('model') !== model) return
+  const base = read('base_url')
+  if (!base || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/v1\/?$/.test(base)) return
+  const url = new URL(base)
+  if (!url.port) return
+  return url.origin + '/v1/chat/completions'
+}
+
 export function prepareSyncHermesDreamAuxBlock(
   existingText: string,
   patch: HermesAuxDreamPatch,
@@ -426,6 +456,9 @@ export function prepareSyncHermesDreamAuxBlock(
       ' '.repeat(indent) + 'memloom_dream:',
       prefix + 'provider: ' + JSON.stringify(provider),
       prefix + 'model: ' + JSON.stringify(model),
+      ...(provider === read('provider') && read('base_url')
+        ? [prefix + 'base_url: ' + JSON.stringify(read('base_url'))]
+        : []),
       ...(reasoning ? [prefix + 'reasoning_effort: ' + JSON.stringify(reasoning)] : []),
       prefix + 'timeout: ' + timeout,
     ]

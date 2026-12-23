@@ -276,6 +276,7 @@ describe('documentation consistency', () => {
 
     const releasedVersions = releaseHeadings.map((match) => match[1])
     for (const version of [
+      '0.6.0',
       '0.5.0',
       '0.4.0',
       '0.3.0',
@@ -312,14 +313,15 @@ describe('documentation consistency', () => {
   })
 
   it.skipIf(!existsSync(pathOf(LOCAL_DESIGN_SPEC)))(
-    'keeps the approved design at v2.7 and records the D1 and later decisions',
+    'keeps the approved design at v2.8 and records the D1 and later decisions',
     () => {
       const design = readText(LOCAL_DESIGN_SPEC)
-      expect(design).toContain('状态：已批准（v2.7，2026-11-21）')
+      expect(design).toContain('状态：已批准（v2.8，2026-12-19）')
       expect(design).toContain('### v2.4 用户评审决定')
       expect(design).toContain('### v2.5 用户评审决定')
       expect(design).toContain('### v2.6 用户评审决定')
       expect(design).toContain('### v2.7 用户评审决定')
+      expect(design).toContain('### v2.8 用户评审决定')
       expect(design).toMatch(/2026-11-19 用户批准 D1/)
       expect(design).toMatch(/worklog\(turn\)[^\n]*补足/)
       expect(design).toMatch(/memory_organize/)

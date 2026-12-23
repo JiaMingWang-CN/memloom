@@ -46,6 +46,9 @@ const fields = {
   refreshMinIntervalMs: z.natural().default(MEMORY_CONFIG_DEFAULTS.refreshMinIntervalMs),
   refreshMaxBytes: z.natural().default(MEMORY_CONFIG_DEFAULTS.refreshMaxBytes),
   refreshResetBytes: z.natural().default(MEMORY_CONFIG_DEFAULTS.refreshResetBytes),
+  recallMode: z
+    .union([z.const('turn'), z.const('baseline')])
+    .default(MEMORY_CONFIG_DEFAULTS.recallMode),
   worklogCapture: z
     .union([z.const('significant'), z.const('off')])
     .default(MEMORY_CONFIG_DEFAULTS.worklogCapture),

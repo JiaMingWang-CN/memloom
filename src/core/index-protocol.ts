@@ -11,7 +11,14 @@ import {
   type MemoryIndexChange,
   type MemoryIndexSource,
 } from '../shared/types.ts'
-import { PROTOCOL_VERSION, renderDelta, renderReset, type MemoryIndexSnapshot } from './indexing.ts'
+import {
+  DEFAULT_INDEX_MAX_BYTES,
+  PROTOCOL_VERSION,
+  fitReset,
+  renderDelta,
+  type IndexGroup,
+  type MemoryIndexSnapshot,
+} from './indexing.ts'
 
 /** One entry currently visible to the model, tracked by its rendered digest. */
 export interface VisibleEntry {
@@ -155,12 +162,14 @@ export function foldRawIndexSources(
     if (source.mode === 'baseline' || source.mode === 'reset') {
       // A fresh baseline or reset replaces the entire previous cycle, including
       // a scope change; the new snapshot is authoritative.
+      const refreshedAt =
+        source.refreshedAt === undefined ? undefined : Date.parse(source.refreshedAt)
       state = {
         baselineId: source.baselineId,
         scopeKey: source.scopeKey,
         entries: new Map(),
         refreshBytes: 0,
-        refreshedAt: undefined,
+        refreshedAt: source.mode === 'reset' ? refreshedAt : undefined,
       }
       incompatible = false
       applyChanges(state.entries, source.changes)
@@ -298,6 +307,8 @@ export function planIndexRefresh(input: {
   target: MemoryIndexSnapshot
   budget: IndexBudget
   now: Date
+  indexMaxBytes?: number
+  group?: IndexGroup
 }): PlannedIndexRefresh {
   const { visible, target, budget, now } = input
   const diff = diffIndex(target, visible)
@@ -314,21 +325,39 @@ export function planIndexRefresh(input: {
   }
 
   const removes = diff.filter((change) => change.action === 'remove')
+  const urgent =
+    removes.length > 0 ||
+    diff.some(
+      (change) =>
+        change.action === 'replace' &&
+        visible.entries.get(change.memoryId)?.contentRevision !== change.contentRevision,
+    )
+  const withinInterval =
+    visible.refreshedAt !== undefined &&
+    now.getTime() - visible.refreshedAt < budget.refreshMinIntervalMs
   const entriesById = new Map(target.entries.map((entry) => [entry.memoryId, entry]))
   const deltaText = renderDelta(diff, entriesById)
   const deltaBytes = Buffer.byteLength(deltaText, 'utf8')
+  const effectiveDeltaMaxBytes =
+    input.indexMaxBytes === undefined
+      ? budget.refreshMaxBytes
+      : Math.min(input.indexMaxBytes, budget.refreshMaxBytes)
   const resetNeeded =
-    deltaBytes > budget.refreshMaxBytes ||
+    deltaBytes > effectiveDeltaMaxBytes ||
     visible.refreshBytes + deltaBytes >= budget.refreshResetBytes
 
   if (resetNeeded) {
     const invalidations = resetInvalidations(visible, target)
-    const text = renderReset(target, undefined, invalidations)
-    const bytes = Buffer.byteLength(text, 'utf8')
+    const resetMaxBytes = Math.min(
+      input.indexMaxBytes ?? DEFAULT_INDEX_MAX_BYTES,
+      DEFAULT_INDEX_MAX_BYTES,
+    )
+    const fitted = fitReset(target, resetMaxBytes, invalidations, input.group ?? 'all')
+    const bytes = Buffer.byteLength(fitted.text, 'utf8')
     const source = makeSource(
       'reset',
-      target,
-      target.entries.map((entry) => ({
+      fitted.kept,
+      fitted.kept.entries.map((entry) => ({
         action: 'add' as const,
         memoryId: entry.memoryId,
         contentRevision: entry.contentRevision,
@@ -340,26 +369,23 @@ export function planIndexRefresh(input: {
     )
     return {
       mode: 'reset',
-      renderedText: text,
+      renderedText: fitted.text,
       source,
       reset: true,
-      urgent: true,
-      withinInterval: false,
-      baselineId: target.baselineId,
+      urgent,
+      withinInterval,
+      baselineId: fitted.kept.baselineId,
       bytes,
     }
   }
 
-  const withinInterval =
-    visible.refreshedAt !== undefined &&
-    now.getTime() - visible.refreshedAt < budget.refreshMinIntervalMs
   const source = makeSource('delta', target, diff, [], deltaBytes, now.toISOString())
   return {
     mode: 'delta',
     renderedText: deltaText,
     source,
     reset: false,
-    urgent: removes.length > 0,
+    urgent,
     withinInterval,
     baselineId: target.baselineId,
     bytes: deltaBytes,

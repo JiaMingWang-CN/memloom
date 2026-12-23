@@ -658,4 +658,143 @@ describe('AGY bundled plugin end-to-end full loop', () => {
       }
     }
   }, 30_000)
+
+  it('没有新 Stop 也能发现已开启前的积压', async () => {
+    const tempRoot = makeTempDir('dsh-memory-agy-dormant-e2e-')
+    const dataDir = join(tempRoot, 'plugin-data')
+    const ws = join(tempRoot, 'workspace')
+    mkdirSync(ws, { recursive: true })
+    const hookEnv = { PLUGIN_DATA: dataDir }
+    const paths = resolveAgyDataPaths(hookEnv)
+
+    const { AgyConfigStore } = await import('../../src/agy/config-store.ts')
+    const configStore = new AgyConfigStore(paths.configPath)
+    await configStore.savePatch({
+      autoDream: false,
+      autoDreamMinIntervalMs: 120,
+    })
+
+    const transcriptPath = join(tempRoot, 'dormant-transcript.jsonl')
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>Refactor helper module</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: 'Refactored helper module.',
+          tool_calls: [{ name: 'edit_file', args: { Path: join(ws, 'helper.ts') } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: 'Edited helper.ts',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const stopRes = await runHookCli(
+      hookBin,
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-e2e-dormant-stop',
+        workspacePaths: [ws],
+        transcriptPath,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      hookEnv,
+    )
+    expect(stopRes.exitCode, stopRes.stderr).toBe(0)
+
+    // Enable autoDream without triggering any new Stop event
+    await configStore.savePatch({ autoDream: true })
+
+    const countReminders = (results: HookExecResult[]): number =>
+      results.filter((res) => {
+        const steps = (res.json.injectSteps ?? []) as Array<{
+          systemMessage?: { systemMessage?: string }
+        }>
+        return steps.some((s) =>
+          (s.systemMessage?.systemMessage ?? '').includes('[Memloom autoDream]'),
+        )
+      }).length
+
+    const firstWindow = await Promise.all([
+      runHookCli(
+        hookBin,
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-e2e-dormant-a',
+          workspacePaths: [ws],
+          lastUserInput: '<USER_REQUEST>First task A</USER_REQUEST>',
+        },
+        hookEnv,
+      ),
+      runHookCli(
+        hookBin,
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-e2e-dormant-b',
+          workspacePaths: [ws],
+          lastUserInput: '<USER_REQUEST>First task B</USER_REQUEST>',
+        },
+        hookEnv,
+      ),
+    ])
+    const firstWindowReminders = countReminders(firstWindow)
+
+    // Wait past cooldown without claiming the episode
+    await new Promise((resolve) => setTimeout(resolve, 180))
+
+    const nextWindow = await Promise.all([
+      runHookCli(
+        hookBin,
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-e2e-dormant-a',
+          workspacePaths: [ws],
+          lastUserInput: '<USER_REQUEST>Next task A</USER_REQUEST>',
+        },
+        hookEnv,
+      ),
+      runHookCli(
+        hookBin,
+        {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-e2e-dormant-b',
+          workspacePaths: [ws],
+          lastUserInput: '<USER_REQUEST>Next task B</USER_REQUEST>',
+        },
+        hookEnv,
+      ),
+    ])
+    const nextWindowReminders = countReminders(nextWindow)
+
+    const inspectDomain = await FileMemoryDomain.open({
+      storePath: paths.storePath,
+      lockPath: paths.lockPath,
+      backupsDir: paths.backupsDir,
+    })
+    const completedNonEmpty = [...inspectDomain.table('dreams').entries()].filter(
+      ([, run]) => run.status === 'completed' && run.episodes > 0,
+    ).length
+
+    expect(firstWindowReminders).toBe(1)
+    expect(nextWindowReminders).toBe(1)
+    expect(completedNonEmpty).toBe(0)
+  }, 30_000)
 })

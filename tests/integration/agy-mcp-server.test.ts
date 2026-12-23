@@ -6,6 +6,9 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgyConfigStore } from '../../src/agy/config-store.ts'
 import { StdioMcpServer } from '../../src/agy/mcp-protocol.ts'
+import { startHermesMcpServer } from '../../src/hermes/mcp-server.ts'
+import { runHermesHookCommand } from '../../src/hermes/hook-cli.ts'
+import { handleHookEvent } from '../../src/agy/hook-cli.ts'
 import { startAgyMcpServer } from '../../src/agy/mcp-server.ts'
 import { resolveAgyDataPaths } from '../../src/agy/paths.ts'
 import { AgySessionStateStore } from '../../src/agy/session-state.ts'
@@ -172,7 +175,7 @@ async function createInProcessServer(
   })
 
   const server = new StdioMcpServer({
-    serverInfo: { name: 'memloom', version: '0.5.0' },
+    serverInfo: { name: 'memloom', version: '0.6.0' },
     tools,
     resolveContext: (args, listRoots) =>
       resolveCallContext({
@@ -221,6 +224,113 @@ afterEach(async () => {
 })
 
 describe('StdioMcpServer (PassThrough streams)', () => {
+  it.each(['agy', 'hermes'])(
+    '%s keeps approved Dream summaries and scopes the entire status response',
+    async (host) => {
+      const dir = makeTempDir()
+      const env = { MEMLOOM_STORE_PATH: join(dir, 'memory.json'), HERMES_HOME: dir }
+      const domain = await FileMemoryDomain.open({ storePath: env.MEMLOOM_STORE_PATH })
+      const engine = new MemoryEngine({ domain })
+      await domain.withWriteLock(async () => {
+        await engine.recover()
+        for (let i = 1; i <= 3; i++)
+          await engine.appendEpisode({
+            sessionId: 'audit',
+            workspaceKey: 'c:/ws/alpha',
+            workspaceRoot: 'c:/ws/alpha',
+            kind: 'turn',
+            turn: i,
+            sourceSeqs: [i],
+            prompt: 'Build check ' + i,
+            assistantFinal: 'Checks completed',
+            outcome: 'completed',
+          })
+      })
+      await domain.close()
+      const input = new PassThrough(),
+        output = new PassThrough()
+      const server = await (host === 'agy' ? startAgyMcpServer : startHermesMcpServer)(env, {
+        input,
+        output,
+      })
+      let project = 'alpha'
+      const client = new JsonRpcTestClient(input, output, (req) => {
+        if (req.method === 'roots/list')
+          client.send({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { roots: [{ uri: 'file:///c:/ws/' + project, name: project }] },
+          })
+      })
+      try {
+        await client.request(1, 'initialize', {
+          protocolVersion: '2025-03-26',
+          capabilities: { roots: {} },
+          clientInfo: { name: 'test', version: '1' },
+        })
+        client.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+        let seq = 1
+        const call = async (name: string, args: Record<string, unknown> = {}) => {
+          const res = await client.request(++seq, 'tools/call', { name, arguments: args })
+          const result = res.result as { content: { text: string }[]; isError?: boolean }
+          expect(result.isError, result.content[0]!.text).not.toBe(true)
+          return JSON.parse(result.content[0]!.text) as Record<string, unknown>
+        }
+        const batch = await call('memory_dream_prepare', { trigger: 'auto', maxEpisodes: 1 })
+        const busy = await client.request(++seq, 'tools/call', {
+          name: 'memory_dream_prepare',
+          arguments: { trigger: 'auto', maxEpisodes: 1 },
+        })
+        expect(JSON.stringify(busy)).toContain('MEMORY_CONFLICT')
+        const committed = await call('memory_dream_commit', {
+          dreamId: batch.dreamId,
+          memories: [
+            {
+              type: 'lesson',
+              scope: 'workspace',
+              title: 'Verification',
+              body: 'Always verify builds before shipping.',
+              summary: 'Check builds before delivery.',
+              confidence: 0.9,
+              importance: 0.9,
+              sourceEpisodeIds: batch.episodeIds,
+            },
+          ],
+        })
+        project = 'beta'
+        const other = await call('memory_status')
+        expect(other.counts).toMatchObject({ pending: 0, queuedEpisodes: 0 })
+        expect(other.recentDream).toBeNull()
+        expect(JSON.stringify(other)).not.toContain('alpha')
+        project = 'alpha'
+        await call('memory_review', { id: (committed.createdIds as string[])[0], action: 'accept' })
+        const response =
+          host === 'agy'
+            ? await handleHookEvent(
+                {
+                  hookEventName: 'PreInvocation',
+                  conversationId: 'approved',
+                  workspacePaths: ['c:/ws/alpha'],
+                  lastUserInput: 'verification',
+                },
+                env,
+              )
+            : await runHermesHookCommand(
+                'pre-llm',
+                {
+                  sessionId: 'approved',
+                  isFirstTurn: true,
+                  cwd: 'c:/ws/alpha',
+                  userMessage: 'verification',
+                },
+                env,
+              )
+        expect(JSON.stringify(response)).toContain('Check builds before delivery.')
+      } finally {
+        await server.stop()
+      }
+    },
+  )
   it('handles initialize, notifications/initialized, ping, tools/list, reverse roots/list, CRUD, and error resilience', async () => {
     const dir = makeTempDir()
     const { server, clientToServer, serverToClient } = await createInProcessServer(dir)
@@ -248,7 +358,7 @@ describe('StdioMcpServer (PassThrough streams)', () => {
       expect(initRes.result).toEqual({
         protocolVersion: '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: 'memloom', version: '0.5.0' },
+        serverInfo: { name: 'memloom', version: '0.6.0' },
       })
 
       // 2. notifications/initialized + ping

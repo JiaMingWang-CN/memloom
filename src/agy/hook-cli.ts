@@ -26,6 +26,7 @@ import { realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { dreamCutoff, eligibleEpisode } from '../core/dream-eligibility.ts'
 import { MemoryEngine } from '../core/engine.ts'
 import {
   foldIndexSources,
@@ -34,23 +35,53 @@ import {
   resetInvalidations,
 } from '../core/index-protocol.ts'
 import {
+  DEFAULT_INDEX_MAX_BYTES,
   PROTOCOL_VERSION,
   baselineIdOf,
+  entryOf,
   composeMemoryIndex,
+  fitReset,
   renderBaseline,
-  renderReset,
   type MemoryIndexSourceService,
 } from '../core/indexing.ts'
 import { OperationError } from '../core/operations.ts'
 import { redactSecrets } from '../core/redact.ts'
+import { isGlobalMemoryType } from '../core/storage-contract.ts'
+import {
+  isProgressQuery,
+  isPureAcknowledgement,
+  selectTurn,
+  turnMatchedIds,
+} from '../core/turn-recall.ts'
 import { normalizeWorkspaceKey } from '../core/workspace.ts'
 import { MemoryId, MEMORY_INDEX_SOURCE_KIND, type MemoryIndexSource } from '../shared/types.ts'
+import { readRecallEpoch, rotateRecallEpoch } from '../shared/recall-epoch.ts'
+import { recordHealthStageSafe } from '../shared/health-cache.ts'
+import { loadSummarySnapshot, saveSummaryCandidates } from '../shared/summary-cache.ts'
 import { AgyConfigStore } from './config-store.ts'
 import { resolveAgyDataPaths } from './paths.ts'
-import { AgySessionStateStore } from './session-state.ts'
+import { beginDelivery, finishDelivery, type BeginDeliveryOptions } from './session-delivery.ts'
+import {
+  AgyDreamReminderStore,
+  AgySessionStateStore,
+  type AgySessionState,
+  type SessionStorageFault,
+} from './session-state.ts'
 import { FileMemoryDomain } from './storage.ts'
 import { REGULAR_TOOL_NAMES, SENSITIVE_TOOL_NAMES } from './tools.ts'
 import { captureAgyTranscript, extractUserRequestText } from './transcript-capture.ts'
+import {
+  TURN_MAX_DISTINCT_IDS,
+  TURN_QUERY_SOFT_TIMEOUT_MS,
+  activeSuppressionVisible,
+  canRepeat,
+  countDistinctGroupIds,
+  createTurnWindow,
+  hashRequestFingerprint,
+  isRequestReentry,
+  recordTurnShown,
+  type TurnWindow,
+} from './turn-window.ts'
 import {
   HOST_CONTEXT_ARG_KEY,
   createHostContextNonce,
@@ -259,6 +290,38 @@ function extractConversationId(payload: Record<string, unknown>): string | undef
   return undefined
 }
 
+function extractRequestId(payload: Record<string, unknown>): string | undefined {
+  for (const key of ['requestId', 'turnId']) {
+    const value = payload[key]
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
+function preserveTurnFields(
+  current: AgySessionState | undefined,
+  fallback?: AgySessionState | undefined,
+): Partial<AgySessionState> {
+  const turnWindow = current?.turnWindow ?? fallback?.turnWindow
+  const lastRequestFingerprint = current?.lastRequestFingerprint ?? fallback?.lastRequestFingerprint
+  const lastRequestId = current?.lastRequestId ?? fallback?.lastRequestId
+  const lastRequestAt = current?.lastRequestAt ?? fallback?.lastRequestAt
+  const lastRequestStopped = current?.lastRequestStopped ?? fallback?.lastRequestStopped
+  const storageFault = current?.storageFault ?? fallback?.storageFault
+  const lastQueryTimeoutAt = current?.lastQueryTimeoutAt ?? fallback?.lastQueryTimeoutAt
+  return {
+    ...(turnWindow !== undefined ? { turnWindow } : {}),
+    ...(lastRequestFingerprint !== undefined ? { lastRequestFingerprint } : {}),
+    ...(lastRequestId !== undefined ? { lastRequestId } : {}),
+    ...(lastRequestAt !== undefined ? { lastRequestAt } : {}),
+    ...(lastRequestStopped !== undefined ? { lastRequestStopped } : {}),
+    ...(storageFault !== undefined ? { storageFault } : {}),
+    ...(lastQueryTimeoutAt !== undefined ? { lastQueryTimeoutAt } : {}),
+  }
+}
+
 function isSubagentPayload(payload: Record<string, unknown>, env: NodeJS.ProcessEnv): boolean {
   if (payload.subagent === true || payload.isSubagent === true || payload.isSubAgent === true) {
     return true
@@ -458,17 +521,22 @@ function buildAutoDreamReminder(pendingEpisodesCount: number, modelTier: string)
   ].join('\n')
 }
 
+interface HookDispatchResult {
+  response: Record<string, unknown>
+  confirmDelivery?: () => Promise<boolean>
+}
+
 async function handlePreInvocation(
   payload: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
-): Promise<Record<string, unknown>> {
+): Promise<HookDispatchResult> {
   const paths = resolveAgyDataPaths(env)
   try {
     const configStore = new AgyConfigStore(paths.configPath)
     const config = await configStore.load()
-    if (config.enabled === false) return {}
+    if (config.enabled === false) return { response: {} }
     const isSubagent = isSubagentPayload(payload, env)
-    if (isSubagent && config.injectForSubagents !== true) return {}
+    if (isSubagent && config.injectForSubagents !== true) return { response: {} }
 
     const conversationId = extractConversationId(payload)
     const workspaceRoot = extractWorkspaceRoot(payload)
@@ -478,62 +546,308 @@ async function handlePreInvocation(
         : null
     const scopeKey = workspaceKey ?? ''
     const now = new Date()
+    const lockTimeoutMs = parseLockTimeoutOverride(env)
+    const sessionLockOptions = lockTimeoutMs === undefined ? undefined : { lockTimeoutMs }
+
+    const isTurnMode = config.recallMode !== 'baseline'
+    const rawUserInput = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : ''
+    const queryText = rawUserInput.length > 0 ? extractUserRequestText(rawUserInput) : ''
+    const requestId = extractRequestId(payload)
+    const requestFingerprint = queryText.length > 0 ? hashRequestFingerprint(queryText) : undefined
+    const isAck = queryText.length === 0 || isPureAcknowledgement(queryText)
+    const nowIso = now.toISOString()
 
     const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+    const reminderStore = new AgyDreamReminderStore(path.join(paths.dataDir, 'dream-reminders'))
     const existingState =
       conversationId !== undefined ? await sessionStore.read(conversationId) : undefined
-    const expectedBaselineId = baselineIdOf(scopeKey, config.indexMaxBytes)
+    const hasPendingDelivery = existingState?.pendingDelivery !== undefined
+    const existingScopeKey = existingState?.scopeKey
+    const scopeChanged = existingScopeKey !== undefined && existingScopeKey !== scopeKey
+    const existingFault = existingState?.storageFault
+    const needsRecovery = existingFault !== undefined
+    const existingRecallEpoch = await readRecallEpoch(paths.dataDir)
+    const activeRecallEpoch = existingRecallEpoch ?? (await rotateRecallEpoch(paths.dataDir))
+    const expectedBaselineId = `${baselineIdOf(scopeKey, config.indexMaxBytes)}@${activeRecallEpoch}`
     const folded =
-      existingState !== undefined
+      existingState !== undefined && !hasPendingDelivery && !scopeChanged
         ? foldIndexSources(existingState.indexSources, scopeKey, expectedBaselineId)
         : undefined
-    const needsAutoDreamCheck =
-      config.autoDream === true &&
-      existingState?.pendingAutoDreamCheck === true &&
-      !isSubagent &&
-      workspaceKey !== null
+    const needsReset = folded === undefined || hasPendingDelivery || scopeChanged || needsRecovery
+    const isReentry =
+      isTurnMode &&
+      !needsReset &&
+      requestFingerprint !== undefined &&
+      isRequestReentry({
+        requestId,
+        fingerprint: requestFingerprint,
+        nowMs: now.getTime(),
+        lastRequestId: existingState?.lastRequestId,
+        lastRequestFingerprint: existingState?.lastRequestFingerprint,
+        lastRequestAt: existingState?.lastRequestAt,
+        lastRequestStopped: existingState?.lastRequestStopped,
+        lastStopAt: existingState?.lastStopAt,
+      })
+
+    const autoDreamEligible = config.autoDream === true && !isSubagent && workspaceKey !== null
+    const domainReminder =
+      autoDreamEligible && workspaceKey !== null
+        ? await reminderStore.read(workspaceKey)
+        : undefined
+    const nowMs = now.getTime()
+    const domainLastPromptMs =
+      domainReminder?.lastPromptAt !== undefined ? Date.parse(domainReminder.lastPromptAt) : NaN
+    const domainPromptCooldownActive =
+      Number.isFinite(domainLastPromptMs) &&
+      nowMs - domainLastPromptMs < config.autoDreamMinIntervalMs
+    const needsAutoDreamCheck = autoDreamEligible && !domainPromptCooldownActive
+
+    // Ignore unrelated capture metadata, but never supersede a newer delivery.
+    const stamp = (state: AgySessionState | undefined) =>
+      JSON.stringify([
+        state?.scopeKey,
+        state?.indexSources,
+        state?.pendingDelivery?.nonce,
+        state?.lastRequestId,
+      ])
+    const priorStamp = stamp(existingState)
+    const isStaleScopeSwitch = (current: AgySessionState | undefined) =>
+      stamp(current) !== priorStamp
 
     // FAST-SKIP PATH (Review Focus #5): when a baseline for the same scopeKey &
-    // baselineId is already recorded, refreshIndexOnChange is false, and no
-    // autoDream check is pending, return {} immediately WITHOUT opening memory.json.
-    if (folded !== undefined && config.refreshIndexOnChange !== true && !needsAutoDreamCheck) {
+    // baselineId is already recorded with no visible entries, no delivery is unconfirmed, no recovery is
+    // pending, refreshIndexOnChange is false, and no autoDream check is pending,
+    // return {} WITHOUT opening memory.json. In turn mode, only fast-skip on
+    // same-turn re-entries or pure acknowledgements / blank inputs.
+    const canFastSkip =
+      folded?.entries.size === 0 &&
+      !needsReset &&
+      config.refreshIndexOnChange !== true &&
+      !needsAutoDreamCheck &&
+      (!isTurnMode || isReentry || isAck)
+    if (canFastSkip) {
       if (conversationId !== undefined && existingState !== undefined) {
         if (existingState.workspaceRoot !== workspaceRoot) {
-          await sessionStore.write({
-            ...existingState,
-            ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
-            scopeKey,
-            updatedAt: now.toISOString(),
-          })
+          await sessionStore.update(
+            conversationId,
+            (current) => {
+              if (isStaleScopeSwitch(current)) return undefined
+              return {
+                conversationId,
+                ...(workspaceRoot === undefined
+                  ? current?.workspaceRoot === undefined
+                    ? {}
+                    : { workspaceRoot: current.workspaceRoot }
+                  : { workspaceRoot }),
+                scopeKey,
+                indexSources: current?.indexSources ?? existingState.indexSources,
+                ...(current?.staticIndexSources !== undefined
+                  ? { staticIndexSources: current.staticIndexSources }
+                  : {}),
+                ...(current?.pendingDelivery !== undefined
+                  ? { pendingDelivery: current.pendingDelivery }
+                  : {}),
+                captureTurn: current?.captureTurn ?? existingState.captureTurn,
+                ...(current?.previousAssistantText !== undefined
+                  ? { previousAssistantText: current.previousAssistantText }
+                  : existingState.previousAssistantText !== undefined
+                    ? { previousAssistantText: existingState.previousAssistantText }
+                    : {}),
+                ...(current?.pendingAutoDreamCheck !== undefined
+                  ? { pendingAutoDreamCheck: current.pendingAutoDreamCheck }
+                  : existingState.pendingAutoDreamCheck !== undefined
+                    ? { pendingAutoDreamCheck: existingState.pendingAutoDreamCheck }
+                    : {}),
+                ...(current?.lastAutoDreamPromptAt !== undefined
+                  ? { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }
+                  : existingState.lastAutoDreamPromptAt !== undefined
+                    ? { lastAutoDreamPromptAt: existingState.lastAutoDreamPromptAt }
+                    : {}),
+                ...(current?.lastStopAt !== undefined
+                  ? { lastStopAt: current.lastStopAt }
+                  : existingState.lastStopAt !== undefined
+                    ? { lastStopAt: existingState.lastStopAt }
+                    : {}),
+                ...preserveTurnFields(current, existingState),
+                updatedAt: nowIso,
+              }
+            },
+            sessionLockOptions,
+          )
         }
       }
-      return {}
+      return { response: {} }
     }
 
-    const lockTimeoutMs = parseLockTimeoutOverride(env)
-    const domain = await FileMemoryDomain.open({
-      storePath: paths.storePath,
-      lockPath: paths.lockPath,
-      backupsDir: paths.backupsDir,
-      onWarn: (msg) => void logHookError(paths.logPath, 'storage', msg),
-      ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
+    const buildInjectResponse = (
+      primaryText?: string,
+      reminderText?: string,
+    ): Record<string, unknown> => {
+      const steps: { systemMessage: { systemMessage: string } }[] = []
+      if (primaryText !== undefined && primaryText.length > 0) {
+        steps.push({ systemMessage: { systemMessage: primaryText } })
+      }
+      if (reminderText !== undefined && reminderText.length > 0) {
+        steps.push({ systemMessage: { systemMessage: reminderText } })
+      }
+      return steps.length === 0 ? {} : { injectSteps: steps }
+    }
+
+    let domain: FileMemoryDomain
+    try {
+      domain = await FileMemoryDomain.open({
+        storePath: paths.storePath,
+        lockPath: paths.lockPath,
+        backupsDir: paths.backupsDir,
+        onWarn: (msg) => void logHookError(paths.logPath, 'storage', msg),
+        ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
+      })
+    } catch (openError) {
+      await logHookError(paths.logPath, 'PreInvocation:open', openError)
+      const faultEpoch = scopeKey
+      const alreadyInvalidated =
+        !scopeChanged && existingFault?.epoch === faultEpoch && existingFault.invalidated === true
+      if (alreadyInvalidated) {
+        return { response: {} }
+      }
+      const prevVisible =
+        existingState !== undefined
+          ? foldRawIndexSources(existingState.indexSources.map((source) => ({ source })))
+          : undefined
+      const emptyTarget = { baselineId: expectedBaselineId, scopeKey, entries: [] }
+      const invalidations =
+        prevVisible === undefined ? [] : resetInvalidations(prevVisible, emptyTarget)
+      const hasAffectedGroup = (prevVisible?.entries.size ?? 0) > 0 || scopeChanged
+      if (!hasAffectedGroup) {
+        return { response: {} }
+      }
+      const resetMaxBytes = Math.min(config.indexMaxBytes, DEFAULT_INDEX_MAX_BYTES)
+      const fitted = fitReset(emptyTarget, resetMaxBytes, invalidations, 'all')
+      const faultRecord: SessionStorageFault = {
+        epoch: faultEpoch,
+        reason: 'store_error',
+        invalidated: true,
+        updatedAt: nowIso,
+      }
+      const resetSource: MemoryIndexSource = {
+        kind: MEMORY_INDEX_SOURCE_KIND,
+        form: 'memory-index',
+        mode: 'reset',
+        protocolVersion: PROTOCOL_VERSION,
+        baselineId: expectedBaselineId,
+        scopeKey,
+        changes: [],
+        invalidations,
+        refreshBytes: 0,
+        refreshedAt: nowIso,
+      }
+      const noticeText =
+        fitted.text.length > 0 && (invalidations.length > 0 || scopeChanged)
+          ? fitted.text
+          : [
+              '<system-reminder>',
+              '[memloom] 当前记忆库暂不可用或已切换作用域，旧记忆索引已停用，待恢复后重建。',
+              '</system-reminder>',
+            ].join('\n')
+      if (conversationId === undefined) {
+        return { response: buildInjectResponse(noticeText) }
+      }
+      const epoch = `${scopeKey}:${expectedBaselineId}:${nowIso}`
+      let confirmDelivery: (() => Promise<boolean>) | undefined
+      let stale = false
+      await sessionStore.withLock(
+        conversationId,
+        async () => {
+          const current = await sessionStore.read(conversationId)
+          if (isStaleScopeSwitch(current)) {
+            stale = true
+            return
+          }
+          const baseIndexSources = current?.indexSources ?? existingState?.indexSources ?? []
+          await sessionStore.write({
+            conversationId,
+            ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+            scopeKey,
+            indexSources: baseIndexSources,
+            ...(current?.staticIndexSources !== undefined
+              ? { staticIndexSources: current.staticIndexSources }
+              : {}),
+            ...(current?.supplementalIndexSources !== undefined
+              ? { supplementalIndexSources: current.supplementalIndexSources }
+              : {}),
+            captureTurn: current?.captureTurn ?? existingState?.captureTurn ?? 0,
+            ...(current?.previousAssistantText !== undefined
+              ? { previousAssistantText: current.previousAssistantText }
+              : existingState?.previousAssistantText !== undefined
+                ? { previousAssistantText: existingState.previousAssistantText }
+                : {}),
+            ...(current?.pendingAutoDreamCheck !== undefined
+              ? { pendingAutoDreamCheck: current.pendingAutoDreamCheck }
+              : existingState?.pendingAutoDreamCheck !== undefined
+                ? { pendingAutoDreamCheck: existingState.pendingAutoDreamCheck }
+                : {}),
+            ...(current?.lastAutoDreamPromptAt !== undefined
+              ? { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }
+              : existingState?.lastAutoDreamPromptAt !== undefined
+                ? { lastAutoDreamPromptAt: existingState.lastAutoDreamPromptAt }
+                : {}),
+            ...(current?.lastStopAt !== undefined
+              ? { lastStopAt: current.lastStopAt }
+              : existingState?.lastStopAt !== undefined
+                ? { lastStopAt: existingState.lastStopAt }
+                : {}),
+            ...preserveTurnFields(current, existingState),
+            updatedAt: nowIso,
+          })
+          const ticket = await beginDelivery(
+            paths.sessionsDir,
+            conversationId,
+            epoch,
+            resetSource,
+            {
+              group: 'workspace',
+              scopeKey,
+              ...(workspaceRoot === undefined ? { clearWorkspaceRoot: true } : { workspaceRoot }),
+              storageFault: faultRecord,
+            },
+          )
+          confirmDelivery = () => finishDelivery(paths.sessionsDir, ticket)
+        },
+        sessionLockOptions,
+      )
+      if (stale) return { response: {} }
+      return {
+        response: buildInjectResponse(noticeText),
+        ...(confirmDelivery === undefined ? {} : { confirmDelivery }),
+      }
+    }
+    const engine = new MemoryEngine({
+      domain,
+      config,
+      now: () => now,
+      onSummaryCandidates: async (candidates) => {
+        const verified = candidates.filter((candidate) => {
+          const current = domain.table('memories').get(MemoryId(candidate.id))
+          return (
+            current !== undefined &&
+            current.status !== 'archived' &&
+            current.contentRevision === candidate.revision &&
+            current.contentHash === candidate.hash
+          )
+        })
+        if (verified.length > 0) {
+          await saveSummaryCandidates(path.dirname(paths.storePath), 'agy', verified)
+        }
+      },
     })
-    const engine = new MemoryEngine({ domain, config, now: () => now })
 
     let autoDreamReminderText: string | undefined
     let nextPendingAutoDreamCheck = existingState?.pendingAutoDreamCheck
     let nextLastAutoDreamPromptAt = existingState?.lastAutoDreamPromptAt
 
     if (needsAutoDreamCheck && workspaceKey !== null) {
-      const nowMs = now.getTime()
-      const sinceIso = new Date(nowMs - config.dreamLookbackDays * 86_400_000).toISOString()
+      const cutoffIso = dreamCutoff(now, config.dreamLookbackDays)
       const minIntervalMs = config.autoDreamMinIntervalMs
-      const lastPromptMs =
-        existingState?.lastAutoDreamPromptAt !== undefined
-          ? Date.parse(existingState.lastAutoDreamPromptAt)
-          : NaN
-      const promptCooldownActive =
-        Number.isFinite(lastPromptMs) && nowMs - lastPromptMs < minIntervalMs
 
       const dreams = [...domain.table('dreams').entries()].map(([, run]) => run)
       const hasActiveRunningDream = dreams.some(
@@ -543,28 +857,71 @@ async function handlePreInvocation(
           nowMs - Date.parse(run.startedAt) < config.dreamProcessingTimeoutMs,
       )
       const latestRunMs = dreams
-        .filter((run) => run.scopeKey === workspaceKey && run.trigger !== 'organize')
+        .filter((run) => {
+          if (run.scopeKey !== workspaceKey) return false
+          if (run.trigger === 'organize') return false
+          if (run.status === 'queued' || run.status === 'cancelled') return false
+          if (run.status === 'completed' && run.episodes === 0) return false
+          return true
+        })
         .reduce((max, run) => {
           const ts = Date.parse(run.finishedAt ?? run.startedAt)
           return Number.isFinite(ts) ? Math.max(max, ts) : max
         }, 0)
       const dreamCooldownActive = latestRunMs > 0 && nowMs - latestRunMs < minIntervalMs
 
-      const pendingEpisodesCount = [...domain.table('episodes').entries()].filter(([, ep]) => {
-        if (ep.workspaceKey !== workspaceKey) return false
-        if (ep.status !== 'new' && ep.status !== 'failed-retryable') return false
-        return ep.createdAt >= sinceIso
-      }).length
+      const pendingEpisodesCount = [...domain.table('episodes').entries()].filter(([, ep]) =>
+        eligibleEpisode(ep, workspaceKey, cutoffIso),
+      ).length
 
       if (pendingEpisodesCount === 0) {
         nextPendingAutoDreamCheck = false
-      } else if (!hasActiveRunningDream && !promptCooldownActive && !dreamCooldownActive) {
-        autoDreamReminderText = buildAutoDreamReminder(
-          pendingEpisodesCount,
-          config.dreamSubagentModel,
+        if (domainReminder?.pendingCheck === true) {
+          await reminderStore.update(
+            workspaceKey,
+            (current) => ({
+              scopeKey: workspaceKey,
+              pendingCheck: false,
+              ...(current?.lastPromptAt !== undefined
+                ? { lastPromptAt: current.lastPromptAt }
+                : {}),
+              updatedAt: now.toISOString(),
+            }),
+            sessionLockOptions,
+          )
+        }
+      } else if (!hasActiveRunningDream && !domainPromptCooldownActive && !dreamCooldownActive) {
+        let claimedReminder = false
+        await reminderStore.update(
+          workspaceKey,
+          (current) => {
+            const currentLastPromptMs =
+              current?.lastPromptAt !== undefined ? Date.parse(current.lastPromptAt) : NaN
+            if (
+              Number.isFinite(currentLastPromptMs) &&
+              nowMs - currentLastPromptMs < minIntervalMs
+            ) {
+              return undefined
+            }
+            claimedReminder = true
+            return {
+              scopeKey: workspaceKey,
+              pendingCheck: true,
+              lastPromptAt: now.toISOString(),
+              updatedAt: now.toISOString(),
+            }
+          },
+          sessionLockOptions,
         )
-        nextPendingAutoDreamCheck = false
-        nextLastAutoDreamPromptAt = now.toISOString()
+        if (claimedReminder) {
+          autoDreamReminderText = buildAutoDreamReminder(
+            pendingEpisodesCount,
+            config.dreamSubagentModel,
+          )
+          // Keep pendingAutoDreamCheck true until the queue is actually empty/claimed.
+          nextPendingAutoDreamCheck = true
+          nextLastAutoDreamPromptAt = now.toISOString()
+        }
       }
     }
 
@@ -578,7 +935,7 @@ async function handlePreInvocation(
         }
         const visible =
           record.scope.kind === 'global'
-            ? record.type === 'preference'
+            ? isGlobalMemoryType(record.type)
             : targetWorkspaceKey !== null && record.scope.key === targetWorkspaceKey
         if (!visible) {
           throw new OperationError(
@@ -590,57 +947,286 @@ async function handlePreInvocation(
       },
     }
 
-    const saveState = async (indexSources: MemoryIndexSource[]): Promise<void> => {
-      if (conversationId === undefined) return
-      await sessionStore.write({
-        conversationId,
-        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+    const mergeMetadata = (
+      current: Awaited<ReturnType<AgySessionStateStore['read']>>,
+      indexSources: MemoryIndexSource[],
+      overrides?: Partial<AgySessionState>,
+      clearStorageFault?: boolean,
+    ) => {
+      const mergedPendingAutoDream =
+        autoDreamReminderText !== undefined
+          ? nextPendingAutoDreamCheck
+          : needsAutoDreamCheck && nextPendingAutoDreamCheck === false
+            ? current?.pendingAutoDreamCheck === true &&
+              existingState?.pendingAutoDreamCheck !== true
+              ? true
+              : false
+            : (current?.pendingAutoDreamCheck ?? nextPendingAutoDreamCheck)
+      const mergedLastPromptAt =
+        autoDreamReminderText !== undefined
+          ? nextLastAutoDreamPromptAt
+          : (current?.lastAutoDreamPromptAt ?? nextLastAutoDreamPromptAt)
+      const mergedCaptureTurn = Math.max(current?.captureTurn ?? 0, existingState?.captureTurn ?? 0)
+      const mergedPrevAssistant =
+        current?.previousAssistantText ?? existingState?.previousAssistantText
+      const base: AgySessionState = {
+        conversationId: conversationId!,
+        ...(workspaceRoot === undefined
+          ? current?.workspaceRoot === undefined
+            ? {}
+            : { workspaceRoot: current.workspaceRoot }
+          : { workspaceRoot }),
         scopeKey,
         indexSources,
-        captureTurn: existingState?.captureTurn ?? 0,
-        ...(existingState?.previousAssistantText === undefined
+        ...(current?.staticIndexSources !== undefined
+          ? { staticIndexSources: current.staticIndexSources }
+          : {}),
+        ...(current?.supplementalIndexSources !== undefined
+          ? { supplementalIndexSources: current.supplementalIndexSources }
+          : {}),
+        ...(current?.pendingDelivery !== undefined
+          ? { pendingDelivery: current.pendingDelivery }
+          : {}),
+        captureTurn: mergedCaptureTurn,
+        ...(mergedPrevAssistant === undefined
           ? {}
-          : { previousAssistantText: existingState.previousAssistantText }),
-        ...(nextPendingAutoDreamCheck !== undefined
-          ? { pendingAutoDreamCheck: nextPendingAutoDreamCheck }
+          : { previousAssistantText: mergedPrevAssistant }),
+        ...(mergedPendingAutoDream !== undefined
+          ? { pendingAutoDreamCheck: mergedPendingAutoDream }
           : {}),
-        ...(nextLastAutoDreamPromptAt !== undefined
-          ? { lastAutoDreamPromptAt: nextLastAutoDreamPromptAt }
-          : {}),
-        updatedAt: now.toISOString(),
+        ...(mergedLastPromptAt !== undefined ? { lastAutoDreamPromptAt: mergedLastPromptAt } : {}),
+        ...(current?.lastStopAt !== undefined
+          ? { lastStopAt: current.lastStopAt }
+          : existingState?.lastStopAt !== undefined
+            ? { lastStopAt: existingState.lastStopAt }
+            : {}),
+        ...preserveTurnFields(current, existingState),
+        updatedAt: nowIso,
+      }
+      if (overrides === undefined && clearStorageFault !== true) return base
+      const merged = overrides === undefined ? base : { ...base, ...overrides }
+      if (clearStorageFault === true) {
+        delete merged.storageFault
+      }
+      return merged
+    }
+
+    const saveState = async (
+      indexSources: MemoryIndexSource[],
+      overrides?: Partial<AgySessionState>,
+      clearStorageFault?: boolean,
+    ): Promise<boolean> => {
+      if (conversationId === undefined) return true
+      let applied = false
+      await sessionStore.update(
+        conversationId,
+        (current) => {
+          if (isStaleScopeSwitch(current)) return undefined
+          applied = true
+          return mergeMetadata(current, indexSources, overrides, clearStorageFault)
+        },
+        sessionLockOptions,
+      )
+      return applied
+    }
+
+    const stageDelivery = async (
+      source: MemoryIndexSource,
+      primaryText: string | undefined,
+      deliveryOptions?: BeginDeliveryOptions,
+      metadataOverrides?: Partial<AgySessionState>,
+    ): Promise<HookDispatchResult> => {
+      if (conversationId === undefined || primaryText === undefined || primaryText.length === 0) {
+        const applied = await saveState(
+          source.mode === 'baseline' || source.mode === 'reset'
+            ? [source]
+            : [...(existingState?.indexSources ?? []), source],
+          metadataOverrides,
+        )
+        return { response: applied ? buildInjectResponse(primaryText, autoDreamReminderText) : {} }
+      }
+
+      const epoch = `${scopeKey}:${source.baselineId}:${nowIso}`
+      let confirmDelivery: (() => Promise<boolean>) | undefined
+      let stale = false
+
+      await sessionStore.withLock(
+        conversationId,
+        async () => {
+          const current = await sessionStore.read(conversationId)
+          if (isStaleScopeSwitch(current)) {
+            stale = true
+            return
+          }
+          // Merge non-index metadata first while keeping confirmed indexSources untouched.
+          const baseIndexSources = current?.indexSources ?? existingState?.indexSources ?? []
+          await sessionStore.write(mergeMetadata(current, baseIndexSources, metadataOverrides))
+          const ticket = await beginDelivery(
+            paths.sessionsDir,
+            conversationId,
+            epoch,
+            source,
+            deliveryOptions,
+          )
+          confirmDelivery = async () => {
+            const confirmed = await finishDelivery(paths.sessionsDir, ticket)
+            if (confirmed)
+              await recordHealthStageSafe(
+                paths.dataDir,
+                workspaceKey === null ? 'global' : 'ws:' + workspaceKey,
+                'recall',
+                {
+                  code: 'ok',
+                  count: source.changes.filter((c) => c.action !== 'remove').length,
+                  sentBytes: Buffer.byteLength(primaryText),
+                  lastSuccessAt: nowIso,
+                },
+              )
+            return confirmed
+          }
+        },
+        sessionLockOptions,
+      )
+
+      if (stale) {
+        return { response: {} }
+      }
+      return {
+        response: buildInjectResponse(primaryText, autoDreamReminderText),
+        ...(confirmDelivery === undefined ? {} : { confirmDelivery }),
+      }
+    }
+
+    // Already-visible records must still be checked on skipped queries.
+    const verificationOnly =
+      !needsReset && !config.refreshIndexOnChange && (!isTurnMode || isReentry || isAck)
+    if (
+      folded?.entries.size === 0 &&
+      !needsReset &&
+      config.refreshIndexOnChange !== true &&
+      (!isTurnMode || isReentry || isAck)
+    ) {
+      const applied = await saveState(existingState!.indexSources)
+      return { response: applied ? buildInjectResponse(undefined, autoDreamReminderText) : {} }
+    }
+
+    const epochKey = `${scopeKey}:${expectedBaselineId}`
+    const currentTurnWindow: TurnWindow =
+      !needsReset && existingState?.turnWindow?.epoch === epochKey
+        ? existingState.turnWindow
+        : createTurnWindow(epochKey)
+    const shouldAdvanceTurn = isTurnMode && !isReentry && !isAck
+    const nextTurnNumber = shouldAdvanceTurn ? currentTurnWindow.turn + 1 : currentTurnWindow.turn
+    const queryRequestMeta: BeginDeliveryOptions =
+      isTurnMode && requestFingerprint !== undefined && !isReentry && !isAck
+        ? {
+            requestFingerprint,
+            ...(requestId === undefined ? {} : { requestId }),
+            requestAt: nowIso,
+          }
+        : {}
+
+    const forceGroupReset =
+      isTurnMode &&
+      !needsReset &&
+      countDistinctGroupIds(folded, currentTurnWindow) > TURN_MAX_DISTINCT_IDS
+
+    // Post-open soft query budget (500ms): covers only candidate search and ranking.
+    // Cold startup (FileMemoryDomain.open) is intentionally excluded.
+    const summarySnapshot = await loadSummarySnapshot(
+      path.dirname(paths.storePath),
+      'agy',
+      readOnlyIndexService.activeInScope(workspaceKey),
+    )
+    const queryStartMs = Date.now()
+    let snapshot: ReturnType<typeof composeMemoryIndex>
+    const reEligibleMatches = new Set<string>()
+    let hasNewTurnMatch = false
+    if (verificationOnly && folded) {
+      const active = new Map(readOnlyIndexService.activeInScope(workspaceKey).map((r) => [r.id, r]))
+      snapshot = {
+        scopeKey,
+        baselineId: expectedBaselineId,
+        entries: [...folded.entries.keys()].flatMap((id) => {
+          const r = active.get(MemoryId(id))
+          return !r || (r.expiresAt && Date.parse(r.expiresAt) <= now.getTime())
+            ? []
+            : [entryOf(r, 60, summarySnapshot)]
+        }),
+      }
+    } else if (isTurnMode) {
+      const effectiveVisible =
+        folded === undefined || needsReset || forceGroupReset ? new Map() : folded.entries
+      const suppressedVisible =
+        folded === undefined || needsReset || forceGroupReset
+          ? new Map()
+          : activeSuppressionVisible(folded, currentTurnWindow, nextTurnNumber)
+      const progress = isProgressQuery(queryText)
+      snapshot = selectTurn({
+        service: readOnlyIndexService,
+        workspaceKey,
+        botKey: null,
+        queryText: isReentry || isAck ? '' : queryText,
+        indexMaxBytes: config.indexMaxBytes,
+        now: () => now,
+        visible: effectiveVisible,
+        progress,
+        summaries: summarySnapshot,
+      })
+      if (!isReentry && !isAck && folded !== undefined && !needsReset && !forceGroupReset) {
+        const matched = turnMatchedIds({
+          service: readOnlyIndexService,
+          workspaceKey,
+          botKey: null,
+          queryText,
+          progress,
+          visible: suppressedVisible,
+          now: () => now,
+        })
+        if (matched.size > 0) {
+          hasNewTurnMatch = true
+          for (const id of matched) {
+            const last = currentTurnWindow.lastSeen[id]
+            if (folded.entries.has(id) && last !== undefined && canRepeat(last, nextTurnNumber)) {
+              reEligibleMatches.add(id)
+            }
+          }
+        }
+      }
+    } else {
+      snapshot = composeMemoryIndex({
+        service: readOnlyIndexService,
+        workspaceKey,
+        queryText,
+        indexMaxBytes: config.indexMaxBytes,
+        now: () => now,
+        summaries: summarySnapshot,
       })
     }
-
-    const buildInjectResponse = (primaryText?: string): Record<string, unknown> => {
-      const steps: { systemMessage: { systemMessage: string } }[] = []
-      if (primaryText !== undefined && primaryText.length > 0) {
-        steps.push({ systemMessage: { systemMessage: primaryText } })
-      }
-      if (autoDreamReminderText !== undefined && autoDreamReminderText.length > 0) {
-        steps.push({ systemMessage: { systemMessage: autoDreamReminderText } })
-      }
-      return steps.length === 0 ? {} : { injectSteps: steps }
+    const queryElapsedMs = Date.now() - queryStartMs
+    snapshot = { ...snapshot, baselineId: expectedBaselineId }
+    if (
+      isTurnMode &&
+      !needsReset &&
+      !forceGroupReset &&
+      queryElapsedMs > TURN_QUERY_SOFT_TIMEOUT_MS
+    ) {
+      await logHookError(
+        paths.logPath,
+        'PreInvocation:query-timeout',
+        `query exceeded soft budget (${queryElapsedMs}ms > ${TURN_QUERY_SOFT_TIMEOUT_MS}ms)`,
+      )
+      await saveState(existingState!.indexSources, { lastQueryTimeoutAt: nowIso })
+      return { response: buildInjectResponse(undefined, autoDreamReminderText) }
     }
-
-    // Fast branch when index does not need refresh and we only ran the autoDream check
-    if (folded !== undefined && config.refreshIndexOnChange !== true) {
-      await saveState(existingState!.indexSources)
-      return buildInjectResponse()
-    }
-
-    const rawUserInput = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : ''
-    const queryText = rawUserInput.length > 0 ? extractUserRequestText(rawUserInput) : ''
-
-    const snapshot = composeMemoryIndex({
-      service: readOnlyIndexService,
-      workspaceKey,
-      queryText,
-      indexMaxBytes: config.indexMaxBytes,
-      now: () => now,
-    })
 
     // Case 1: First baseline injection for this conversation
-    if (existingState === undefined || existingState.indexSources.length === 0) {
+    if (
+      !hasPendingDelivery &&
+      !needsRecovery &&
+      !scopeChanged &&
+      (existingState === undefined || existingState.indexSources.length === 0)
+    ) {
       const baselineSource: MemoryIndexSource = {
         kind: MEMORY_INDEX_SOURCE_KIND,
         form: 'memory-index',
@@ -656,30 +1242,57 @@ async function handlePreInvocation(
         })),
         invalidations: [],
       }
-      await saveState([baselineSource])
+      const nextWindow = isTurnMode
+        ? recordTurnShown(
+            currentTurnWindow,
+            snapshot.entries.map((entry) => entry.memoryId),
+            nextTurnNumber,
+          )
+        : undefined
       if (snapshot.entries.length === 0) {
-        return buildInjectResponse()
+        const applied = await saveState([baselineSource], {
+          ...(nextWindow === undefined ? {} : { turnWindow: nextWindow }),
+          ...(queryRequestMeta.requestFingerprint === undefined
+            ? {}
+            : {
+                lastRequestFingerprint: queryRequestMeta.requestFingerprint,
+                lastRequestAt: nowIso,
+                lastRequestStopped: false,
+              }),
+          ...(queryRequestMeta.requestId === undefined
+            ? {}
+            : { lastRequestId: queryRequestMeta.requestId }),
+        })
+        return { response: applied ? buildInjectResponse(undefined, autoDreamReminderText) : {} }
       }
       const renderedText = renderBaseline(snapshot, config.indexMaxBytes)
-      return buildInjectResponse(renderedText)
+      return await stageDelivery(baselineSource, renderedText, {
+        group: 'workspace',
+        scopeKey,
+        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+        ...(nextWindow === undefined ? {} : { turnWindow: nextWindow }),
+        ...queryRequestMeta,
+      })
     }
 
-    // Case 2: Scope or baseline identity changed -> full reset
-    if (folded === undefined) {
-      const prevVisible = foldRawIndexSources(
-        existingState.indexSources.map((source) => ({ source })),
-      )
+    // Case 2: Scope/baseline changed, recovery after fault, >64 IDs, OR unconfirmed delivery -> full reset
+    if (needsReset || forceGroupReset) {
+      const prevVisible =
+        existingState !== undefined
+          ? foldRawIndexSources(existingState.indexSources.map((source) => ({ source })))
+          : undefined
       const invalidations =
         prevVisible === undefined ? [] : resetInvalidations(prevVisible, snapshot)
-      const renderedText = renderReset(snapshot, config.indexMaxBytes, invalidations)
+      const resetMaxBytes = Math.min(config.indexMaxBytes, DEFAULT_INDEX_MAX_BYTES)
+      const fitted = fitReset(snapshot, resetMaxBytes, invalidations, 'all')
       const resetSource: MemoryIndexSource = {
         kind: MEMORY_INDEX_SOURCE_KIND,
         form: 'memory-index',
         mode: 'reset',
         protocolVersion: PROTOCOL_VERSION,
-        baselineId: snapshot.baselineId,
-        scopeKey: snapshot.scopeKey,
-        changes: snapshot.entries.map((entry) => ({
+        baselineId: fitted.kept.baselineId,
+        scopeKey: fitted.kept.scopeKey,
+        changes: fitted.kept.entries.map((entry) => ({
           action: 'add' as const,
           memoryId: entry.memoryId,
           contentRevision: entry.contentRevision,
@@ -687,18 +1300,56 @@ async function handlePreInvocation(
         })),
         invalidations,
         refreshBytes: 0,
-        refreshedAt: now.toISOString(),
+        refreshedAt: nowIso,
       }
-      await saveState([resetSource])
-      if (snapshot.entries.length === 0 && invalidations.length === 0) {
-        return buildInjectResponse()
+      const nextWindow = isTurnMode
+        ? recordTurnShown(
+            createTurnWindow(epochKey),
+            fitted.kept.entries.map((entry) => entry.memoryId),
+            nextTurnNumber,
+          )
+        : undefined
+      if (fitted.kept.entries.length === 0 && invalidations.length === 0) {
+        const applied = await saveState(
+          [resetSource],
+          {
+            ...(nextWindow === undefined ? {} : { turnWindow: nextWindow }),
+            ...(queryRequestMeta.requestFingerprint === undefined
+              ? {}
+              : {
+                  lastRequestFingerprint: queryRequestMeta.requestFingerprint,
+                  lastRequestAt: nowIso,
+                  lastRequestStopped: false,
+                }),
+            ...(queryRequestMeta.requestId === undefined
+              ? {}
+              : { lastRequestId: queryRequestMeta.requestId }),
+          },
+          true,
+        )
+        return { response: applied ? buildInjectResponse(undefined, autoDreamReminderText) : {} }
       }
-      return buildInjectResponse(renderedText)
+      return await stageDelivery(resetSource, fitted.text, {
+        group: 'workspace',
+        scopeKey,
+        ...(workspaceRoot === undefined ? { clearWorkspaceRoot: true } : { workspaceRoot }),
+        ...(nextWindow === undefined ? {} : { turnWindow: nextWindow }),
+        ...queryRequestMeta,
+        ...(needsRecovery ? { clearStorageFault: true } : {}),
+      })
     }
 
-    // Case 3: refreshIndexOnChange === true -> plan delta or reset
+    // Case 3: refreshIndexOnChange === true OR turn-mode per-turn query recall -> plan delta or reset
+    let planVisible = folded!
+    if (reEligibleMatches.size > 0) {
+      const nextEntries = new Map(folded!.entries)
+      for (const id of reEligibleMatches) {
+        nextEntries.delete(id)
+      }
+      planVisible = { ...folded!, entries: nextEntries }
+    }
     const plan = planIndexRefresh({
-      visible: folded,
+      visible: planVisible,
       target: snapshot,
       budget: {
         refreshMaxBytes: config.refreshMaxBytes,
@@ -706,24 +1357,57 @@ async function handlePreInvocation(
         refreshMinIntervalMs: config.refreshMinIntervalMs,
       },
       now,
+      indexMaxBytes: config.indexMaxBytes,
+      group: 'all',
     })
 
-    if (
-      plan.mode === 'none' ||
-      plan.source === undefined ||
-      (!plan.urgent && plan.withinInterval)
-    ) {
-      await saveState(existingState.indexSources)
-      return buildInjectResponse()
+    const suppressByInterval =
+      !plan.urgent && plan.withinInterval && !(isTurnMode && hasNewTurnMatch)
+    if (plan.mode === 'none' || plan.source === undefined || suppressByInterval) {
+      const advancedWindow: TurnWindow | undefined = isTurnMode
+        ? {
+            epoch: currentTurnWindow.epoch,
+            turn: nextTurnNumber,
+            lastSeen: currentTurnWindow.lastSeen,
+          }
+        : undefined
+      const applied = await saveState(existingState!.indexSources, {
+        ...(advancedWindow === undefined ? {} : { turnWindow: advancedWindow }),
+        ...(queryRequestMeta.requestFingerprint === undefined
+          ? {}
+          : {
+              lastRequestFingerprint: queryRequestMeta.requestFingerprint,
+              lastRequestAt: nowIso,
+              lastRequestStopped: false,
+            }),
+        ...(queryRequestMeta.requestId === undefined
+          ? {}
+          : { lastRequestId: queryRequestMeta.requestId }),
+      })
+      return { response: applied ? buildInjectResponse(undefined, autoDreamReminderText) : {} }
     }
 
-    const nextSources =
-      plan.mode === 'reset' ? [plan.source] : [...existingState.indexSources, plan.source]
-    await saveState(nextSources)
-    return buildInjectResponse(plan.renderedText)
+    const shownIds = plan.source.changes
+      .filter((change) => change.action === 'add' || change.action === 'replace')
+      .map((change) => change.memoryId)
+    const nextWindow = isTurnMode
+      ? recordTurnShown(
+          plan.reset ? createTurnWindow(epochKey) : currentTurnWindow,
+          shownIds,
+          nextTurnNumber,
+        )
+      : undefined
+
+    return await stageDelivery(plan.source, plan.renderedText, {
+      group: 'workspace',
+      scopeKey,
+      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+      ...(nextWindow === undefined ? {} : { turnWindow: nextWindow }),
+      ...queryRequestMeta,
+    })
   } catch (error) {
     await logHookError(paths.logPath, 'PreInvocation', error)
-    return {}
+    return { response: {} }
   }
 }
 
@@ -832,7 +1516,7 @@ async function handleStop(
   try {
     const configStore = new AgyConfigStore(paths.configPath)
     const config = await configStore.load()
-    if (config.enabled === false || config.autoCaptureEpisodes === false) {
+    if (config.enabled === false) {
       return {}
     }
 
@@ -840,8 +1524,58 @@ async function handleStop(
       typeof payload.transcriptPath === 'string' ? payload.transcriptPath.trim() : ''
     const conversationId = extractConversationId(payload)
     const workspaceRoot = extractWorkspaceRoot(payload)
+    const lockTimeoutMs = parseLockTimeoutOverride(env)
+    const sessionLockOptions = lockTimeoutMs === undefined ? undefined : { lockTimeoutMs }
+    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+
+    // Record turn completion before capture/path early-returns whenever the plugin is enabled.
+    if (conversationId !== undefined) {
+      const stopIso = new Date().toISOString()
+      await sessionStore.update(
+        conversationId,
+        (current) => ({
+          conversationId,
+          ...(current?.workspaceRoot !== undefined
+            ? { workspaceRoot: current.workspaceRoot }
+            : workspaceRoot !== undefined
+              ? { workspaceRoot }
+              : {}),
+          ...(current?.scopeKey !== undefined
+            ? { scopeKey: current.scopeKey }
+            : workspaceRoot !== undefined && isAbsoluteWorkspacePath(workspaceRoot)
+              ? { scopeKey: normalizeWorkspaceKey(workspaceRoot) }
+              : {}),
+          indexSources: current?.indexSources ?? [],
+          ...(current?.staticIndexSources !== undefined
+            ? { staticIndexSources: current.staticIndexSources }
+            : {}),
+          ...(current?.supplementalIndexSources !== undefined
+            ? { supplementalIndexSources: current.supplementalIndexSources }
+            : {}),
+          ...(current?.pendingDelivery !== undefined
+            ? { pendingDelivery: current.pendingDelivery }
+            : {}),
+          captureTurn: current?.captureTurn ?? 0,
+          ...(current?.previousAssistantText === undefined
+            ? {}
+            : { previousAssistantText: current.previousAssistantText }),
+          ...(current?.pendingAutoDreamCheck === undefined
+            ? {}
+            : { pendingAutoDreamCheck: current.pendingAutoDreamCheck }),
+          ...(current?.lastAutoDreamPromptAt === undefined
+            ? {}
+            : { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }),
+          ...preserveTurnFields(current),
+          lastStopAt: stopIso,
+          lastRequestStopped: true,
+          updatedAt: stopIso,
+        }),
+        sessionLockOptions,
+      )
+    }
 
     if (
+      config.autoCaptureEpisodes === false ||
       transcriptPath.length === 0 ||
       conversationId === undefined ||
       workspaceRoot === undefined
@@ -849,7 +1583,6 @@ async function handleStop(
       return {}
     }
 
-    const lockTimeoutMs = parseLockTimeoutOverride(env)
     const domain = await FileMemoryDomain.open({
       storePath: paths.storePath,
       lockPath: paths.lockPath,
@@ -858,50 +1591,92 @@ async function handleStop(
       ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
     })
 
-    const engine = new MemoryEngine({ domain, config })
-    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+    const engine = new MemoryEngine({
+      domain,
+      config,
+      onSummaryCandidates: async (candidates) => {
+        const verified = candidates.filter((candidate) => {
+          const current = domain.table('memories').get(MemoryId(candidate.id))
+          return (
+            current !== undefined &&
+            current.status !== 'archived' &&
+            current.contentRevision === candidate.revision &&
+            current.contentHash === candidate.hash
+          )
+        })
+        if (verified.length > 0) {
+          await saveSummaryCandidates(path.dirname(paths.storePath), 'agy', verified)
+        }
+      },
+    })
     const terminationReason =
       typeof payload.terminationReason === 'string' ? payload.terminationReason : undefined
     const error = typeof payload.error === 'string' ? payload.error : undefined
     const subagent = isSubagentPayload(payload, env)
 
-    let captureEpisodesCreated = 0
-    let captureDetectedSubagent = subagent
-    await domain.withWriteLock(async () => {
-      const report = await captureAgyTranscript({
-        transcriptPath,
-        conversationId,
-        workspaceRoot,
-        ...(terminationReason === undefined ? {} : { terminationReason }),
-        ...(error === undefined ? {} : { error }),
-        ...(subagent ? { subagent: true } : {}),
-        domain,
-        engine,
-        sessionStore,
-        config,
-      })
-      captureEpisodesCreated = report.episodesCreated
-      if (report.detectedSubagent === true) {
-        captureDetectedSubagent = true
-      }
+    // Capture runs its own memory store write lock and releases it before acquiring the session lock.
+    const report = await captureAgyTranscript({
+      transcriptPath,
+      conversationId,
+      workspaceRoot,
+      ...(terminationReason === undefined ? {} : { terminationReason }),
+      ...(error === undefined ? {} : { error }),
+      ...(subagent ? { subagent: true } : {}),
+      domain,
+      engine,
+      sessionStore,
+      config,
     })
+    const captureEpisodesCreated = report.episodesCreated
+    const captureDetectedSubagent = subagent || report.detectedSubagent === true
+    if (!captureDetectedSubagent && captureEpisodesCreated > 0)
+      await recordHealthStageSafe(
+        paths.dataDir,
+        'ws:' + normalizeWorkspaceKey(workspaceRoot),
+        'capture',
+        { code: 'ok', count: captureEpisodesCreated, lastSuccessAt: new Date().toISOString() },
+      )
     if (config.autoDream === true && !captureDetectedSubagent && captureEpisodesCreated > 0) {
-      const existingState = await sessionStore.read(conversationId)
-      await sessionStore.write({
+      const workspaceKey = normalizeWorkspaceKey(workspaceRoot)
+      const nowIso = new Date().toISOString()
+      await sessionStore.update(
         conversationId,
-        workspaceRoot,
-        scopeKey: normalizeWorkspaceKey(workspaceRoot),
-        indexSources: existingState?.indexSources ?? [],
-        captureTurn: existingState?.captureTurn ?? 0,
-        ...(existingState?.previousAssistantText === undefined
-          ? {}
-          : { previousAssistantText: existingState.previousAssistantText }),
-        pendingAutoDreamCheck: true,
-        ...(existingState?.lastAutoDreamPromptAt === undefined
-          ? {}
-          : { lastAutoDreamPromptAt: existingState.lastAutoDreamPromptAt }),
-        updatedAt: new Date().toISOString(),
-      })
+        (current) => ({
+          conversationId,
+          workspaceRoot: current?.workspaceRoot ?? workspaceRoot,
+          scopeKey: current?.scopeKey ?? workspaceKey,
+          indexSources: current?.indexSources ?? [],
+          ...(current?.staticIndexSources !== undefined
+            ? { staticIndexSources: current.staticIndexSources }
+            : {}),
+          ...(current?.pendingDelivery !== undefined
+            ? { pendingDelivery: current.pendingDelivery }
+            : {}),
+          captureTurn: current?.captureTurn ?? 0,
+          ...(current?.previousAssistantText === undefined
+            ? {}
+            : { previousAssistantText: current.previousAssistantText }),
+          pendingAutoDreamCheck: true,
+          ...(current?.lastAutoDreamPromptAt === undefined
+            ? {}
+            : { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }),
+          ...(current?.lastStopAt === undefined ? {} : { lastStopAt: current.lastStopAt }),
+          ...preserveTurnFields(current),
+          updatedAt: nowIso,
+        }),
+        sessionLockOptions,
+      )
+      const reminderStore = new AgyDreamReminderStore(path.join(paths.dataDir, 'dream-reminders'))
+      await reminderStore.update(
+        workspaceKey,
+        (current) => ({
+          scopeKey: workspaceKey,
+          pendingCheck: true,
+          ...(current?.lastPromptAt === undefined ? {} : { lastPromptAt: current.lastPromptAt }),
+          updatedAt: nowIso,
+        }),
+        sessionLockOptions,
+      )
     }
     return {}
   } catch (error) {
@@ -910,37 +1685,72 @@ async function handleStop(
   }
 }
 
-/**
- * Dispatch an AGY Hook JSON payload to `PreInvocation`, `PreToolUse`, or `Stop`.
- */
-export async function handleHookEvent(
+async function dispatchHookEvent(
   payload: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<Record<string, unknown>> {
+): Promise<HookDispatchResult> {
   const eventName = typeof payload.hookEventName === 'string' ? payload.hookEventName : undefined
 
   if (eventName === 'PreInvocation') {
     return await handlePreInvocation(payload, env)
   }
   if (eventName === 'PreToolUse') {
-    return await handlePreToolUse(payload, env)
+    return { response: await handlePreToolUse(payload, env) }
   }
   if (eventName === 'Stop') {
-    return await handleStop(payload, env)
+    return { response: await handleStop(payload, env) }
   }
 
   // Fallback shape detection when hookEventName is absent
   if (payload.toolCall !== undefined) {
-    return await handlePreToolUse(payload, env)
+    return { response: await handlePreToolUse(payload, env) }
   }
   if ('terminationReason' in payload || 'continuationActive' in payload || 'fullyIdle' in payload) {
-    return await handleStop(payload, env)
+    return { response: await handleStop(payload, env) }
   }
   if ('lastUserInput' in payload || 'workspacePaths' in payload) {
     return await handlePreInvocation(payload, env)
   }
 
-  return {}
+  return { response: {} }
+}
+
+/**
+ * Dispatch an AGY Hook JSON payload to `PreInvocation`, `PreToolUse`, or `Stop`.
+ *
+ * Direct programmatic callers explicitly simulate successful output flush so
+ * any pending delivery ticket is confirmed immediately before returning.
+ */
+export async function handleHookEvent(
+  payload: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Record<string, unknown>> {
+  const result = await dispatchHookEvent(payload, env)
+  if (result.confirmDelivery !== undefined) {
+    await result.confirmDelivery()
+  }
+  return result.response
+}
+
+function writeAndFlush(stream: NodeJS.WritableStream, chunk: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      if (ok) stream.removeListener('error', onError)
+      resolve(ok)
+    }
+    const onError = (): void => finish(false)
+    stream.once('error', onError)
+    try {
+      stream.write(chunk, 'utf8', (err) => {
+        finish(!err)
+      })
+    } catch {
+      finish(false)
+    }
+  })
 }
 
 async function readAllUtf8(stream: NodeJS.ReadableStream): Promise<string> {
@@ -952,8 +1762,9 @@ async function readAllUtf8(stream: NodeJS.ReadableStream): Promise<string> {
 }
 
 /**
- * Execute the Hook CLI over stdin/stdout streams: reads full JSON from `input`
- * and emits a single-line JSON decision to `output`.
+ * Execute the Hook CLI over stdin/stdout streams: reads full JSON from `input`,
+ * emits a single-line JSON decision to `output`, and confirms any pending
+ * delivery ticket only after the output stream flushes successfully.
  */
 export async function runHookCli(
   input: NodeJS.ReadableStream = process.stdin,
@@ -975,17 +1786,20 @@ export async function runHookCli(
           reason: 'PreToolUse Hook 输入 JSON 解析失败，已按 fail-closed 策略触发人工确认。',
         }
       : {}
-    output.write(`${JSON.stringify(fallback)}\n`)
+    await writeAndFlush(output, `${JSON.stringify(fallback)}\n`)
     return
   }
 
   if (!isPlainObject(parsed)) {
-    output.write('{}\n')
+    await writeAndFlush(output, '{}\n')
     return
   }
 
-  const response = await handleHookEvent(parsed, env)
-  output.write(`${JSON.stringify(response)}\n`)
+  const result = await dispatchHookEvent(parsed, env)
+  const flushed = await writeAndFlush(output, `${JSON.stringify(result.response)}\n`)
+  if (flushed && result.confirmDelivery !== undefined) {
+    await result.confirmDelivery()
+  }
 }
 
 function sameFileUrl(candidatePath: string, moduleUrl: string): boolean {

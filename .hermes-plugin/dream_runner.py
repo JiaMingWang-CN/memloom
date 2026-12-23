@@ -237,6 +237,12 @@ class HermesDreamRunner:
             prepare_payload["model"] = model_hint.strip()
 
         prepared = invoke_hermes_hook("dream-prepare", prepare_payload, hermes_home=hermes_home)
+        if prepared.get("ok") is True and prepared.get("reason") in ("no_candidates", "already_running"):
+            return {
+                "ok": True,
+                "empty": True,
+                "reason": prepared["reason"],
+            }
         dream_id = prepared.get("dreamId")
         if not isinstance(dream_id, str) or not dream_id.strip():
             return {"ok": False, "error": "dream-prepare did not return a valid dreamId"}
@@ -451,12 +457,24 @@ class HermesDreamRunner:
                         hermes_home = base_paths["hermes_home"]
 
                 session_id = str(
-                    info.get("conversation_id")
-                    or info.get("conversationId")
-                    or info.get("session_id")
+                    info.get("session_id")
                     or info.get("sessionId")
+                    or info.get("conversation_id")
+                    or info.get("conversationId")
                     or ""
                 ).strip()
+                raw_turn_id = info.get("turn_id") or info.get("turnId")
+                turn_id = (
+                    raw_turn_id.strip()
+                    if isinstance(raw_turn_id, str) and raw_turn_id.strip()
+                    else None
+                )
+                completed = bool(info.get("completed", True))
+                failed = bool(info.get("failed", False))
+                interrupted = bool(info.get("interrupted", False))
+
+                if not completed or failed or interrupted or is_subagent or _is_cron_active(self._ctx):
+                    return None
 
                 paths = resolve_hermes_paths(hermes_home)
                 raw_cwd = info.get("cwd") if isinstance(info.get("cwd"), str) else None
@@ -496,16 +514,27 @@ class HermesDreamRunner:
                     except Exception:
                         pass
 
-                self.maybe_trigger_async(
-                    hermes_home=hermes_home,
-                    cwd=cwd,
-                    session_id=session_id,
-                    completed=bool(info.get("completed", True)),
-                    failed=bool(info.get("failed", False)),
-                    interrupted=bool(info.get("interrupted", False)),
-                    subagent=is_subagent,
-                    force=False,
-                )
+                def _fire() -> bool:
+                    return self.maybe_trigger_async(
+                        hermes_home=hermes_home,
+                        cwd=cwd,
+                        session_id=session_id,
+                        completed=completed,
+                        failed=failed,
+                        interrupted=interrupted,
+                        subagent=is_subagent,
+                        force=False,
+                    )
+
+                coordinator = getattr(self._ctx, "_memloom_turn_coordinator", None)
+                if coordinator is not None and session_id:
+                    if turn_id is not None:
+                        coordinator.await_and_fire_end(hermes_home, session_id, turn_id, _fire)
+                    else:
+                        if coordinator.wait_inflight_for_session(hermes_home, session_id):
+                            _fire()
+                else:
+                    _fire()
             except Exception as exc:
                 logger.warning("memloom on_session_end hook failed (fail-open): %s", exc)
             return None

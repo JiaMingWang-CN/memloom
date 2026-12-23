@@ -94,7 +94,7 @@ describe('dream startup recovery', () => {
         await domain.table('episodes').put(id, episodeRecord(id))
       }
     })
-    const llm = scriptedLlm([dreamJson(episodeIds)])
+    const llm = scriptedLlm([dreamJson(episodeIds, { summary: 'Verify types before compiling.' })])
     const host = await openService({ facility, llm })
     try {
       await vi.waitFor(() => {
@@ -105,6 +105,17 @@ describe('dream startup recovery', () => {
       const pending = host.service.list({ workspaceKey: WORKSPACE, status: 'pending' }).items
       expect(pending).toHaveLength(1)
       expect(pending[0]?.origin).toBe('dream')
+      expect((await host.service.loadIndexSummaries(WORKSPACE)).size).toBe(0)
+      const approved = await host.service.review({ id: pending[0]!.id, action: 'accept' })
+      expect((await host.service.loadIndexSummaries(WORKSPACE)).get(approved.id)).toBe(
+        'Verify types before compiling.',
+      )
+      await host.service.update({
+        id: approved.id,
+        expectedContentRevision: approved.contentRevision,
+        body: 'Check new instructions instead.',
+      })
+      expect((await host.service.loadIndexSummaries(WORKSPACE)).has(approved.id)).toBe(false)
       expect(host.service.status().counts.queuedEpisodes).toBe(0)
     } finally {
       await host.dispose()
@@ -230,6 +241,43 @@ describe('dream startup recovery', () => {
     }
   })
 
+  it('old queued auto dream with only expired episodes is cancelled on boot', async () => {
+    const expiredAt = new Date(Date.now() - 9 * 86_400_000).toISOString()
+    const facility = await seedFacility(async (domain) => {
+      await domain
+        .table('dreams')
+        .put(
+          DreamId('dream-auto-stale'),
+          dreamRecord('dream-auto-stale', 'queued', { trigger: 'auto' }),
+        )
+      await domain
+        .table('episodes')
+        .put(EpisodeId('ep-expired'), episodeRecord('ep-expired', { createdAt: expiredAt }))
+    })
+    const llm = scriptedLlm([''])
+    const host = await openService({ facility, llm })
+    try {
+      await vi.waitFor(() => {
+        expect(host.service.dreamRuns().find((run) => run.id === 'dream-auto-stale')?.status).toBe(
+          'cancelled',
+        )
+      })
+      expect(llm.calls).toHaveLength(0)
+    } finally {
+      await host.dispose()
+    }
+
+    const domain = (await facility.open(memoryDomain)) as Domain<typeof memoryDomain>
+    try {
+      expect(
+        [...domain.table('operations').entries()].filter(([, op]) => op.status === 'planned'),
+      ).toHaveLength(0)
+      expect(domain.table('episodes').get(EpisodeId('ep-expired'))?.status).toBe('new')
+    } finally {
+      await domain.close()
+    }
+  })
+
   it('resume is idempotent', async () => {
     const { store, runner } = await openStore()
     await store.putDream(dreamRecord('dream-idempotent'))
@@ -320,5 +368,115 @@ describe('dream startup recovery', () => {
     expect(promptText(llm.calls[0]!)).toContain('manual request')
     expect(promptText(llm.calls[1]!)).toContain('auto request')
     expect(store.dreamList().every((dream) => dream.status === 'completed')).toBe(true)
+  })
+
+  it('旧认领迟到不能覆盖新认领', async () => {
+    const { domain, store, runner } = await openStore()
+    const ep = await store.appendEpisode({
+      sessionId: 'session-late',
+      workspaceKey: WORKSPACE,
+      workspaceRoot: WORKSPACE_ROOT,
+      kind: 'turn',
+      turn: 1,
+      sourceSeqs: [1],
+      prompt: 'test late claim ownership',
+      files: [],
+    })
+    if (ep === undefined) throw new Error('episode was not stored')
+
+    const oldId = DreamId('dream-old')
+    const newId = DreamId('dream-new')
+    await store.putDream(
+      dreamRecord(oldId, 'running', {
+        startedAt: '2026-11-18T00:00:00.000Z',
+        episodes: 1,
+      }),
+    )
+    const firstClaim = await store.claimEpisodes([ep.id], oldId)
+    expect(firstClaim).toHaveLength(1)
+    expect(store.getEpisode(ep.id)?.dreamId).toBe(oldId)
+
+    // Simulate timeout recovery releasing the expired claim back to failed-retryable
+    const op = await runner.begin('dream.run', { dreamId: oldId })
+    const recovered = await runner.recover()
+    expect(recovered.failed).toBe(1)
+    expect(store.getDream(oldId)?.status).toBe('failed')
+    expect(store.getEpisode(ep.id)?.status).toBe('failed-retryable')
+
+    // A new dream run claims the recovered episode
+    await store.putDream(
+      dreamRecord(newId, 'running', {
+        startedAt: '2026-11-18T02:00:00.000Z',
+        episodes: 1,
+      }),
+    )
+    const secondClaim = await store.claimEpisodes([ep.id], newId)
+    expect(secondClaim).toHaveLength(1)
+    expect(store.getEpisode(ep.id)?.dreamId).toBe(newId)
+    expect(store.getEpisode(ep.id)?.status).toBe('processing')
+
+    // Late settlement calls from oldId must NOT overwrite or release newId's claim
+    await store.markEpisodesProcessed([ep.id], oldId)
+    expect(store.getEpisode(ep.id)?.status).toBe('processing')
+    expect(store.getEpisode(ep.id)?.dreamId).toBe(newId)
+
+    await store.markEpisodesSkipped([ep.id], oldId)
+    expect(store.getEpisode(ep.id)?.status).toBe('processing')
+    expect(store.getEpisode(ep.id)?.dreamId).toBe(newId)
+
+    await store.releaseEpisodes([ep.id], oldId, 'late timeout error')
+    const ownerAfterLateCommit = store.getEpisode(ep.id)?.dreamId
+    expect(ownerAfterLateCommit).toBe(newId)
+    expect(store.getEpisode(ep.id)?.status).toBe('processing')
+    expect(domain.table('operations').get(op.id)?.status).toBe('failed')
+  })
+
+  it('auto dream cancels cleanly without llm call or planned operation when claimEpisodes returns empty', async () => {
+    const { domain, store, runner } = await openStore()
+    const ep = await store.appendEpisode({
+      sessionId: 'session-race',
+      workspaceKey: WORKSPACE,
+      workspaceRoot: WORKSPACE_ROOT,
+      kind: 'turn',
+      turn: 1,
+      sourceSeqs: [1],
+      prompt: 'concurrent claim race',
+      files: [],
+    })
+    if (ep === undefined) throw new Error('episode was not stored')
+
+    const originalClaim = store.claimEpisodes.bind(store)
+    let intercepted = false
+    store.claimEpisodes = async (ids, dreamId) => {
+      if (!intercepted) {
+        intercepted = true
+        // Simulate another worker claiming the episode right before this run acquires it
+        await originalClaim(ids, 'dream-winner')
+        return []
+      }
+      return originalClaim(ids, dreamId)
+    }
+
+    const llm = scriptedLlm([dreamJson([ep.id])])
+    const dreamer = new MemoryDreamer({
+      store,
+      runner,
+      config: resolveMemoryConfig({}),
+      llm,
+    })
+
+    const run = await dreamer.enqueue({
+      scopeKey: WORKSPACE,
+      scopeKind: 'workspace',
+      scopeRoot: WORKSPACE_ROOT,
+      trigger: 'auto',
+    })
+    await dreamer.flush()
+
+    expect(store.getDream(run.id)?.status).toBe('cancelled')
+    expect(llm.calls).toHaveLength(0)
+    expect(
+      [...domain.table('operations').entries()].filter(([, op]) => op.status === 'planned'),
+    ).toHaveLength(0)
   })
 })

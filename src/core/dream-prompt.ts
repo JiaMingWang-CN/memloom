@@ -50,7 +50,7 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
   const rules = [
     'You consolidate captured work sessions into durable long-term memories.',
     'Return ONE JSON object and nothing else, with the shape:',
-    `{"memories":[{${scopeField}"type":"${allowedTypes}","title":"...","body":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}]}`,
+    `{"memories":[{${scopeField}"type":"${allowedTypes}","title":"...","body":"...","summary":"...","confidence":0.0,"importance":0.0,"sourceEpisodeIds":["<episode id>"],"tags":["..."],"supersedes":["..."]}]}`,
     '',
     'Rules you must follow:',
     '- Default to empty output {"memories":[]} whenever episodes contain only routine execution, one-off status updates, transient errors, or facts already covered in Related memories.',
@@ -60,6 +60,7 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
     '- Record only what the environment cannot give back: durable lessons, approaches that worked, verified rules, non-trivial pitfalls and active plans; do not store code, file contents, current configuration values, git history, command output, one-off dependency/install/index status snapshots, or unverified hypotheses.',
     '- Never store transient or generic tool errors/retries (e.g. UNKNOWN, FS_NOT_FOUND, FS_EDIT_NOT_FOUND, SEARCH_FAILED, WEB_PROVIDER_ERROR, timeouts, default OS shell), and never store aborted, cancelled, or unfinished tasks.',
     '- Never duplicate or rephrase existing active memories or pending proposals listed in Related memories.',
+    '- Never put project constraints, repo conventions, temporary progress, greetings, third-party quotes, or guesses into type "profile". Keep personal preferences, project constraints, and bot-specific conventions strictly separate.',
     '- Never copy, paraphrase or summarize already auto-loaded project instructions or documentation (such as AGENTS.md, CLAUDE.md, README or the injected skills list).',
     '- If an episode only reflects a broad request to perform memory operations and contains no new discoveries, pitfalls, decisions or user corrections, return no memory instead of copying existing docs.',
     '- Record one topic per memory and keep each memory concise and focused; split a memory that mixes topics and never bundle unrelated modules or constraints into one long note.',
@@ -67,6 +68,7 @@ export function buildDreamSystemPrompt(options?: DreamSystemPromptOptions): stri
     '- Skip parameter constraints already stated in the tool definitions (required parameters, argument formats and return shapes).',
     '- Never write secrets such as API keys, tokens, passwords or private keys; record only where the credential is configured.',
     '- Every memory must include at least one sourceEpisodeIds entry citing a supplied episode; never shorten an episode id.',
+    '- Optional summary: provide one concise sentence preserving key conditions, numbers, comparisons, and prohibitions (target 40-80 CJK chars / max 120, or 80-160 non-CJK chars / max 240). Omit or leave empty when unsure; never invent facts.',
     '- Match the primary language of the user messages in the supplied episodes for title, body, and tags (for example, write Chinese titles and bodies for Chinese sessions); keep code identifiers, file paths, CLI commands, error codes, and proper nouns verbatim, and include bilingual keywords in tags when helpful for search.',
     allowWorklog
       ? '- Keep titles short and bodies concise Markdown. Types are profile (user identity/background, global only), preference (stable user preference/rule), lesson (reusable pitfall/rule), wiki (domain/project knowledge) and worklog (daily summary).'

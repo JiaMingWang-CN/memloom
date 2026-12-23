@@ -68,6 +68,9 @@ export const zh: LocaleDict = {
   'overview.index': '索引占用',
   'overview.indexEntries': '{entries} 条',
   'overview.noDream': '尚未运行过 dream',
+  'overview.health':
+    '诊断：{connection} · 捕获 {capture} · 整理 {dream} · 召回 {recall} · 备份 {backup}',
+  'overview.healthOverdue': '可认领片段已超过 24 小时未整理',
   'dream.runNow': '立即整理',
   'dream.statusLabel': '最近整理',
   'dream.queued': '已排队',
@@ -190,6 +193,11 @@ export const zh: LocaleDict = {
   'config.indexMaxBytesHint': '约 {kb} KB（范围 1024–32768 字节）。',
   'config.refreshIndexOnChange': '会话中刷新索引',
   'config.refreshIndexOnChangeHint': '记忆变化时立即刷新检索索引。',
+  'config.recallMode': '召回模式',
+  'config.recallModeHint':
+    '默认 turn（按本轮问题补充新命中，下轮生效）；切回 baseline 不会自动授权后台模型调用。',
+  'config.recallModeTurn': '按轮召回（turn）',
+  'config.recallModeBaseline': '仅基线（baseline）',
   'config.dreamModelMode': 'dream 模型模式',
   'config.dreamModeFollow': '跟随会话',
   'config.dreamModeFixed': '指定模型',
@@ -293,6 +301,9 @@ export const en: LocaleDict = {
   'overview.index': 'Index budget',
   'overview.indexEntries': '{entries} entries',
   'overview.noDream': 'No dream has run yet',
+  'overview.health':
+    'Health: {connection} · capture {capture} · dream {dream} · recall {recall} · backup {backup}',
+  'overview.healthOverdue': 'Claimable episodes have been pending for over 24 hours',
   'dream.runNow': 'Dream now',
   'dream.statusLabel': 'Latest run',
   'dream.queued': 'Queued',
@@ -419,6 +430,11 @@ export const en: LocaleDict = {
   'config.indexMaxBytesHint': 'About {kb} KB (range 1024–32768 bytes).',
   'config.refreshIndexOnChange': 'Refresh index during a session',
   'config.refreshIndexOnChangeHint': 'Refresh the retrieval index as memories change.',
+  'config.recallMode': 'Recall mode',
+  'config.recallModeHint':
+    'Defaults to turn (adds new matches per request, takes effect next turn). Switching back to baseline does not authorize background model calls.',
+  'config.recallModeTurn': 'Per-turn recall (turn)',
+  'config.recallModeBaseline': 'Baseline only (baseline)',
   'config.dreamModelMode': 'Dream model mode',
   'config.dreamModeFollow': 'Follow session',
   'config.dreamModeFixed': 'Fixed model',

@@ -7,6 +7,8 @@
  * {@link StdioMcpServer}.
  * @module memloom/agy/mcp-server
  */
+import { saveSummaryCandidates } from '../shared/summary-cache.ts'
+import { MemoryId } from '../shared/types.ts'
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -20,7 +22,7 @@ import { createAgyTools } from './tools.ts'
 import { resolveCallContext } from './workspace-resolver.ts'
 
 const SERVER_NAME = 'memloom'
-const SERVER_VERSION = '0.5.0'
+const SERVER_VERSION = '0.6.0'
 const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000
 const SESSION_RETENTION_DAYS = 30
 
@@ -69,6 +71,18 @@ export async function startAgyMcpServer(
   const engine = new MemoryEngine({
     domain,
     config: initialConfig,
+    onSummaryCandidates: async (candidates) => {
+      const verified = candidates.filter((c) => {
+        const record = domain.table('memories').get(MemoryId(c.id))
+        return (
+          record !== undefined &&
+          record.status !== 'archived' &&
+          record.contentHash === c.hash &&
+          record.contentRevision === c.revision
+        )
+      })
+      await saveSummaryCandidates(paths.dataDir, 'agy', verified)
+    },
     logger: { warn: logStderr },
   })
   engineHolder.current = engine

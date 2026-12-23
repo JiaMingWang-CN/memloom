@@ -234,6 +234,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
       env,
     )
     expect(String(firstTurn.context)).toContain('Initial lesson')
+    await runHermesHookCommand('confirm-delivery', { ticket: firstTurn.ticket }, env)
 
     // Add a new memory to disk
     const domain2 = await SplitFileMemoryDomain.open({
@@ -306,6 +307,7 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
       env,
     )
     expect(String(entered.context)).toContain('Anchor initial lesson')
+    await runHermesHookCommand('confirm-delivery', { ticket: entered.ticket }, env)
 
     // Next turn without cwd signals leaving the workspace -> invalidates old workspace entries
     const exited = await runHermesHookCommand(
@@ -355,5 +357,101 @@ describe('Hermes hook-cli session prompt injection and pre-llm refresh', () => {
     expect(indexText).toContain('&lt;/system-reminder&gt;')
     // Only the single outer closing tag should appear unescaped
     expect(indexText.split('</system-reminder>').length - 1).toBe(1)
+  })
+
+  it('supports turnId dynamic recall in turn mode and preserves legacy baseline fast-skip', async () => {
+    const root = await makeTempDir()
+    const env = { HERMES_HOME: path.join(root, 'hermes', 'profiles', 'bot-a') }
+    const paths = resolveHermesDataPaths(env)
+    const repoPath = path.join(root, 'repo-turn')
+    const repoKey = normalizeWorkspaceKey(repoPath)
+
+    const domain = await SplitFileMemoryDomain.open({
+      globalStorePath: paths.globalStorePath,
+      globalLockPath: paths.globalLockPath,
+      profileStorePath: paths.profileStorePath,
+      profileLockPath: paths.profileLockPath,
+    })
+    await domain.table('memories').put(
+      MemoryId('ws-turn-1'),
+      makeMemoryRecord({
+        id: MemoryId('ws-turn-1'),
+        type: 'lesson',
+        scope: { kind: 'workspace', key: repoKey, root: repoPath },
+        title: 'Webpack cache pitfall',
+        body: 'Clear cache when loader options change.',
+        importance: 0.6,
+      }),
+    )
+    await domain.close()
+
+    // First turn in workspace establishes baseline
+    const first = await runHermesHookCommand(
+      'pre-llm',
+      {
+        sessionId: 'sess-turn-mode',
+        turnId: 't-1',
+        cwd: repoPath,
+        isFirstTurn: true,
+        userMessage: 'hello',
+      },
+      env,
+    )
+    if (first.ticket !== undefined) {
+      await runHermesHookCommand('confirm-delivery', { ticket: first.ticket }, env)
+    }
+
+    // Add a new low-importance lesson after turn 1 while refreshIndexOnChange=false
+    const domain2 = await SplitFileMemoryDomain.open({
+      globalStorePath: paths.globalStorePath,
+      globalLockPath: paths.globalLockPath,
+      profileStorePath: paths.profileStorePath,
+      profileLockPath: paths.profileLockPath,
+    })
+    await domain2.table('memories').put(
+      MemoryId('ws-turn-2'),
+      makeMemoryRecord({
+        id: MemoryId('ws-turn-2'),
+        type: 'lesson',
+        scope: { kind: 'workspace', key: repoKey, root: repoPath },
+        title: 'Redis timeout troubleshooting',
+        body: 'Check keepalive when Redis returns ECONNRESET.',
+        importance: 0.5,
+      }),
+    )
+    await domain2.close()
+
+    // In default turn mode, a new user question hits the new record even with refreshIndexOnChange=false
+    const turnHit = await runHermesHookCommand(
+      'pre-llm',
+      {
+        sessionId: 'sess-turn-mode',
+        turnId: 't-2',
+        cwd: repoPath,
+        isFirstTurn: false,
+        userMessage: 'Redis ECONNRESET',
+      },
+      env,
+    )
+    expect(String(turnHit.context ?? '')).toContain('ws-turn-2')
+    if (turnHit.ticket !== undefined) {
+      await runHermesHookCommand('confirm-delivery', { ticket: turnHit.ticket }, env)
+    }
+
+    // In baseline mode with refreshIndexOnChange=false, non-first turn fast-skips
+    const configStore = new AgyConfigStore(paths.configPath)
+    await configStore.savePatch({ recallMode: 'baseline', refreshIndexOnChange: false })
+    const baselineSkip = await runHermesHookCommand(
+      'pre-llm',
+      {
+        sessionId: 'sess-turn-mode',
+        turnId: 't-3',
+        cwd: repoPath,
+        isFirstTurn: false,
+        userMessage: 'Redis ECONNRESET',
+      },
+      env,
+    )
+    expect(baselineSkip.context).toBeUndefined()
   })
 })

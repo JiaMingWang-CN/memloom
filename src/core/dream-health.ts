@@ -159,6 +159,40 @@ export function checkDreamHealth(store: MemoryStore, scope: MemoryScope): DreamH
   }
 }
 
+/** Default backlog threshold before pending episodes are flagged as overdue (24 hours). */
+export const OVERDUE_BACKLOG_MS = 24 * 60 * 60 * 1000
+
+/** Return the earliest `createdAt` timestamp among claimable pending episodes in one scope. */
+export function oldestPendingEpisodeAt(store: MemoryStore, scope: MemoryScope): string | null {
+  if (scope.kind === 'global' || !store.isReady) return null
+  const episodes = store.episodeList({
+    workspaceKey: scope.kind === 'bot' ? botScopeKey(scope.key) : scope.key,
+    statuses: ['new', 'failed-retryable'],
+  })
+  let oldestMs = Number.POSITIVE_INFINITY
+  let oldestAt: string | null = null
+  for (const episode of episodes) {
+    const parsed = Date.parse(episode.createdAt)
+    if (Number.isFinite(parsed) && parsed < oldestMs) {
+      oldestMs = parsed
+      oldestAt = episode.createdAt
+    }
+  }
+  return oldestAt
+}
+
+/** Whether a pending episode backlog timestamp has exceeded the overdue threshold. */
+export function isBacklogOverdue(
+  oldestAt: string | null,
+  nowMs: number = Date.now(),
+  thresholdMs: number = OVERDUE_BACKLOG_MS,
+): boolean {
+  if (oldestAt === null) return false
+  const parsed = Date.parse(oldestAt)
+  if (!Number.isFinite(parsed)) return false
+  return nowMs - parsed > thresholdMs
+}
+
 /**
  * Render health issues as prompt bullet lines.
  * @param health - Computed health state.

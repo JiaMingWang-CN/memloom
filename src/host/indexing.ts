@@ -10,6 +10,7 @@ import {
   composeMemoryIndex,
   DEFAULT_INDEX_MAX_BYTES,
   escapeInjection,
+  fitReset,
   HIGH_LESSON_LIMIT,
   HIGH_PREFERENCE_LIMIT,
   INDEX_RULES_VERSION,
@@ -22,18 +23,30 @@ import {
   renderDelta as coreRenderDelta,
   renderReset as coreRenderReset,
   SUMMARY_LENGTH,
+  coversWorklog,
   summaryOf,
+  summarize,
+  type FitResetResult,
   type IndexEntry,
+  type IndexGroup,
   type MemoryIndexSnapshot,
   type MemoryIndexSourceService,
 } from '../core/indexing.ts'
 import type { MemoryIndexMessage } from './index-types.ts'
 import { workspaceIdentityOf } from './workspace.ts'
+import type { VisibleEntry } from '../core/index-protocol.ts'
+import {
+  isProgressQuery,
+  isPureAcknowledgement,
+  selectTurn,
+  turnMatchedIds,
+} from '../core/turn-recall.ts'
 
 export {
   baselineIdOf,
   DEFAULT_INDEX_MAX_BYTES,
   escapeInjection,
+  fitReset,
   HIGH_LESSON_LIMIT,
   HIGH_PREFERENCE_LIMIT,
   INDEX_RULES_VERSION,
@@ -43,8 +56,12 @@ export {
   RECENT_TURN_WINDOW_DAYS,
   RELATED_LIMIT,
   SUMMARY_LENGTH,
+  coversWorklog,
   summaryOf,
+  summarize,
+  type FitResetResult,
   type IndexEntry,
+  type IndexGroup,
   type MemoryIndexMessage,
   type MemoryIndexSnapshot,
   type MemoryIndexSourceService,
@@ -70,6 +87,27 @@ export function firstUserQuery(messages: readonly UserMessage[]): string {
     if (text !== '') return text
   }
   return ''
+}
+
+/** Extract direct human prompt text from the current approved message batch. */
+export function currentUserQuery(messages: readonly UserMessage[]): string {
+  const seenIds = new Set<string>()
+  const parts: string[] = []
+  for (const message of messages) {
+    if (message.source.kind !== 'user') continue
+    const id = (message as { id?: unknown }).id
+    if (typeof id === 'string' && id.length > 0) {
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+    }
+    const text = message.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+      .trim()
+    if (text !== '') parts.push(text)
+  }
+  return parts.join('\n')
 }
 
 /** Render a complete baseline inside the fixed reminder frame. */
@@ -99,7 +137,9 @@ export function renderDelta(
  */
 export class IndexComposer {
   private readonly ctx: Context
-  private readonly service: MemoryIndexSourceService
+  private readonly service: MemoryIndexSourceService & {
+    loadIndexSummaries?(workspaceKey: string | null): Promise<ReadonlyMap<string, string>>
+  }
   private readonly indexMaxBytes: number
   private readonly now: () => Date
 
@@ -133,13 +173,89 @@ export class IndexComposer {
   ): Promise<MemoryIndexSnapshot | undefined> {
     const workspace = await workspaceIdentityOf(this.ctx, agent)
     const workspaceKey = workspace?.key ?? null
+    const summaries = await this.service.loadIndexSummaries?.(workspaceKey)
     const snapshot = composeMemoryIndex({
+      ...(summaries ? { summaries } : {}),
       service: this.service,
       workspaceKey,
-      queryText: firstUserQuery(messages),
+      queryText: currentUserQuery(messages),
       indexMaxBytes: this.indexMaxBytes,
       now: this.now,
     })
     return snapshot.entries.length === 0 ? undefined : snapshot
+  }
+
+  /**
+   * Build the target snapshot for one turn in `turn` recall mode.
+   *
+   * Returns both the snapshot and the set of newly matched query hit ids so the
+   * injector can bypass refresh cooldown for new topic hits while deferring
+   * unrelated library changes.
+   */
+  async composeTurnIndex(
+    agent: unknown,
+    messages: readonly UserMessage[],
+    visible: ReadonlyMap<string, VisibleEntry>,
+    options?: { includeBaselineUpdates?: boolean },
+  ): Promise<{
+    snapshot: MemoryIndexSnapshot | undefined
+    matchedIds: Set<string>
+    isAck: boolean
+  }> {
+    const workspace = await workspaceIdentityOf(this.ctx, agent)
+    const workspaceKey = workspace?.key ?? null
+    const summaries = await this.service.loadIndexSummaries?.(workspaceKey)
+    const rawQuery = currentUserQuery(messages)
+    const isAck = rawQuery === '' || isPureAcknowledgement(rawQuery)
+    const queryText = isAck ? '' : rawQuery
+    const progress = !isAck && isProgressQuery(rawQuery)
+    const matchedIds = isAck
+      ? new Set<string>()
+      : turnMatchedIds({
+          service: this.service,
+          workspaceKey,
+          botKey: null,
+          queryText,
+          progress,
+          visible,
+          now: this.now,
+        })
+
+    if (options?.includeBaselineUpdates === false && visible.size > 0) {
+      // Preserve still-valid visible entries and add only this turn's matched hits.
+      const full = selectTurn({
+        ...(summaries ? { summaries } : {}),
+        service: this.service,
+        workspaceKey,
+        botKey: null,
+        queryText,
+        indexMaxBytes: this.indexMaxBytes,
+        now: this.now,
+        visible,
+        progress,
+      })
+      const entries = full.entries.filter(
+        (entry) => visible.has(entry.memoryId) || matchedIds.has(entry.memoryId),
+      )
+      const snapshot: MemoryIndexSnapshot = {
+        baselineId: full.baselineId,
+        scopeKey: full.scopeKey,
+        entries,
+      }
+      return { snapshot: snapshot.entries.length === 0 ? undefined : snapshot, matchedIds, isAck }
+    }
+
+    const snapshot = selectTurn({
+      ...(summaries ? { summaries } : {}),
+      service: this.service,
+      workspaceKey,
+      botKey: null,
+      queryText,
+      indexMaxBytes: this.indexMaxBytes,
+      now: this.now,
+      visible,
+      progress,
+    })
+    return { snapshot: snapshot.entries.length === 0 ? undefined : snapshot, matchedIds, isAck }
   }
 }

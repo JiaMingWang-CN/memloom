@@ -5,10 +5,10 @@ Dreaming 从会话片段提炼记忆。DSH 在宿主内调用模型，AGY 和 He
 ## 触发方式
 
 - **手动**：DSH 中通过 `/memory dream` 命令或 `memory_dream` 工具立即入队；AGY 中通过 `memory-dream` Skill 驱动 `memory_dream_prepare` / `memory_dream_commit` 两阶段工具；Hermes 中通过 `/memloom dream run` 或 MCP 两阶段工具触发。Hermes 还可用 `/memloom dream run --scope bot` 整理当前 Bot 的片段。DSH 手动整理可处理当前工作区中 `status` 为 `new`、`failed-retryable` 或 `skipped` 的 episode，`since` 可选，且只按 episode 创建时间过滤（`createdAt >= since`）。
-- **自动（默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；每个工作区额外受 `autoDreamMinIntervalMs`（默认 5 分钟）限制；队列全局并发 1。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。在 Hermes 中，正常结束的主会话（`on_session_end`）按 `(hermes_home, scope_key)` 单飞锁在后台通过 `ctx.llm`（`auxiliary.memloom_dream`）异步执行两阶段整理。
+- **自动（默认关闭）**：只有当用户显式设置 `autoDream = true` 时才启用。在 DSH 中，`turn/end` 后 `dreamIdleDelayMs`（默认 30 秒）防抖，期间有新 `turn/start` 则取消并重新计时；入队前与执行前均按 `dreamLookbackDays`（默认 7 天，含边界时刻，显式 `since` 取较晚者）核验 `new`/`failed-retryable` 合格片段，空批不持久化 `queued` 记录、不创建运行操作也不占用冷却，实际认领片段后才起算 `autoDreamMinIntervalMs`（默认 5 分钟）并在失败终态保留实领 `episodes` 计数；队列全局并发 1，排队后失去候选或认领竞争输家直接取消并结清运行操作。在 AGY 中，`Stop` 捕获到新片段后标记待整理状态，并在满足 `autoDreamMinIntervalMs` 后于下次 `PreInvocation` 注入提醒，由主代理按 `dreamSubagentModel`（默认 `flash`）派生后台子代理执行两阶段整理。在 Hermes 中，正常结束的主会话（`on_session_end`）按 `(hermes_home, scope_key)` 单飞锁在后台通过 `ctx.llm`（`auxiliary.memloom_dream`）异步执行两阶段整理。
 - **冷会话回填（随 autoDream 开启）**：`sessionCursors` 按 `sessionId` 记录 `lastProcessedSeq`，只扫描最近 `dreamLookbackDays`（默认 7 天）内、属于本工作区的会话，从游标之后读取以避免重复提炼，每次最多 `dreamMaxSessionsPerRun`（默认 10）个会话。
 
-`autoDream` 只决定是否自动发起整理。`autoAcceptProposals` 默认关闭，开启后 DSH 会尝试自动接受 Dream 和 Organize 提案，AGY 与 Hermes 只对 Dream 尝试自动接受。
+`autoDream` 只决定是否自动发起整理。`autoAcceptProposals` 默认关闭，开启后三端仅对 Dream 尝试自动接受；Organize 在 DSH、AGY 与 Hermes 上均保留人工审阅，不借用 Dream 的自动接受规则。
 
 ## 整理已有记忆（organize）
 
@@ -24,7 +24,7 @@ Organize 从单一目标作用域选取最多 60 条 `active` 记忆，不消费
 
 - 服务启动时先打开存储并完成 `operations.recover()`；该步骤失败会使服务不 ready。随后执行 dreamer 的 `failInterruptedRuns()` 与 `resumeQueued()`，这两个恢复步骤失败只记录警告，不阻断服务 ready；最后才构建检索索引与注册工具。
 - **`queued` dream 恢复**：持久化的 `queued` dream 会按原 dream id 重新排队，不新建 dream；排序上手动请求优先于自动请求，自动请求优先于 rebuild；已在调度队列中的 id 会跳过，因此重复调用恢复不会生成重复 dream 或重复提案。该恢复不受 `autoDream` 影响，显式排队的手动 dream 在默认关闭自动整理时也会恢复。
-- **运行中断处理**：没有留下可恢复 operation 的 `running` dream 会被标记为 `failed`，错误信息说明运行被重启中断；其名下仍为 `processing` 的 episode 会回到 `failed-retryable`，`attempts` 加 1。
+- **运行中断处理**：没有留下可恢复 operation 的 `running` dream 会被标记为 `failed`，错误信息说明运行被重启中断；其名下仍为 `processing` 的 episode 会回到 `failed-retryable`，`attempts` 加 1。片段的完成、跳过与释放均校验当前仍为 `processing` 且 `dreamId` 匹配本轮认领，超时回收后的迟到提交或释放不会覆盖新任务认领的片段。
 - **冷会话启动对账**：仅当 `autoDream = true` 且冷会话数据源可用时执行。启动会列出会话并按规范化工作区分组，只处理 `createdAt` 在最近 `dreamLookbackDays`（默认 7 天）内的冷会话，逐个工作区串行回填，避免并发写同一存储域；某工作区失败只记录警告，不影响其他工作区。对账异步执行，不阻塞插件加载。`autoDream = false` 时启动既不读取冷会话，也不因冷回填调用 LLM。
 - `sessionCursors` 只在对应 dream `completed` 后推进；`failed` / `cancelled` 不推进，避免下次启动跳过未整理的内容。
 
@@ -78,6 +78,7 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 - **记录持久规则**：记录长期有效的规则，而不是一次性事件。
 - **只记环境给不回来的东西**：教训、做通的路子、验证过的规则、坑与进行中的计划值得记录；代码、文件内容、当前配置值、git 历史与命令输出不记录。
 - 跳过工具定义已经写明的参数约束（必填参数、参数格式与返回结构）。
+- 绝不将项目约束、仓库约定、临时进展、单次寒暄、引用的第三方文字或猜测写入 `profile`；个人偏好、项目约束与 Bot 约定必须分开。
 - 绝不写入 API key、token、密码或私钥等密钥，只记录凭据配置的位置。
 
 ## Pending 语义
@@ -86,6 +87,8 @@ Dream 失败会先归入 `fatal` / `transient` / `other` 三类，再决定重�
 - `pending` 不参与常规检索与索引。可在 DSH 设置页、Desktop 待审阅视图、AGY/Hermes 的 `memory-review` Skill 或 Hermes 的 `/memloom pending` 中查看。
 - 人工接受或编辑后接受时，状态转为 `active`，所有权转为 `user` 并写入 `reviewedByUserAt`。
 - 高置信度不等于事实：模型不会因为“很有把握”而绕过审阅，`confidence` 不作为自动置为 `active` 的依据。
+- **可选同次派生摘要与可丢弃缓存**：Dream 输出的每条 `memories` 项（及 DSH 历史 `wikiUpdates` 项）可附带可选 `summary` 字符串；Organize 不请求也不消费模型摘要（严格 MCP `memory_organize_commit` 继续拒绝额外字段）。摘要先经过本地安全规则校验（脱敏、危险标记、长度上限与数字/比较符/否定禁令保真），仅在通过校验时写入独立的可丢弃缓存（按 `domain`、`scope`、`id`、`revision`、`hash`、`rules`、`epoch` 精确匹配）；不给 `MemoryRecord`、`DreamRun`、审计快照或导出格式新增任何字段。编辑正文、拒绝、撤销、删除、替换或清空会立即使旧摘要失效并丢弃迟到写入，缺失、冲突或缓存损坏时自动回退本地提取。
+- **整理结果细分统计**：业务提交完成后，会将最近一次运行的新建、更新、重复、未引用、空提案、待审与已激活计数写入独立的可丢弃缓存 `<root>/dream-outcomes/`。该缓存不改变 `MemoryRecord`、`DreamRun`、审计快照或交换格式；删除或损坏后仅报告未知，不影响冷却与后续认领。“完成但无新建”会按空提案、重复、更新与未引用分别区分，不一律判为失败。非法顶层 JSON（如数组根节点、非数组 `memories` 或 `wikiUpdates`）会判定失败并释放已认领片段，保留缺字段与 DSH 历史 `wikiUpdates` 数组的兼容性。
 - 例外：`worklog(turn)` 是确定性写入，不调用 LLM，即使 `autoDream = false` 也按条件生成。
 
 ## proposalKey 与重复提案

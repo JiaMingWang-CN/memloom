@@ -14,8 +14,18 @@
 
 `worklog` 有 `worklogKind`：
 
-- `turn`：单个 turn 的轻量摘要，默认**不进入**常驻索引；当没有足够的 `worklog(daily)` 时，作为索引“最近工作”的兜底进入（最近 7 天窗口、总数不超过 3 条，只取标题与日期，不取正文摘要）；由满足条件的 `turn/end` 确定性生成（`origin='system'`、`ownership='derived'`、`active`），不调用 LLM。DSH 子代理轮次可写入片段，但不生成 `worklog(turn)`。Hermes 捕获会过滤子代理轮次。
+- `turn`：单个 turn 的轻量摘要，默认**不进入**常驻索引；当没有足够的 `worklog(daily)` 时，作为索引“最近工作”的兜底进入（最近 7 天窗口、总数不超过 3 条）；仅当同作用域内 `daily.sourceEpisodeIds` 完整覆盖非空来源集合，或双方具备完全一致的非空完整来源坐标集合（`sessionId + eventSeq` 或 `sessionId + turn`，坐标类型须一致）时抑制重复展示，纯寒暄不占名额；由满足条件的 `turn/end` 确定性生成（`origin='system'`、`ownership='derived'`、`active`），不调用 LLM。DSH 子代理轮次可写入片段，但不生成 `worklog(turn)`。Hermes 捕获会过滤子代理轮次。
 - `daily`：dreaming 将多个 turn episode 汇总成的日工作日志，是索引“最近工作”的首选来源，产物默认为 `pending`。
+
+### 索引摘要规则
+
+索引条目使用本地安全摘要提取，不修改原文、统计字段或 `memory_search` 返回片段，也不为摘要额外调用模型：
+
+- 含中日韩文字时上限为 **120** 个 Unicode 码点，其余文本上限为 **240** 个 Unicode 码点；超长时不截断受保护句子，退回标题与 `memory_read` 读取指引。
+- 先执行脱敏，拒绝强密钥、危险标记（如 `</system-reminder>`）及空值。
+- 对含阿拉伯数字、版本号、百分比、比较符或否定/禁令/前置条件/待审状态（如 `不`、`禁止`、`不得`、`仅`、`除非`、`待批准`、`not`、`never`、`only`、`unless`）的句子，优先完整保留原句；候选中引入原文没有的受保护信息或将“待批准”反转为“已批准”时直接拒绝并回退到本地提取。
+- 工作日志标题与摘要去除独立的“明白”“已收到”等应答前缀及重复日期，无依据时不猜测下一步。
+- 摘要指纹基于实际输出计算，统计字段变化不触发无效刷新。
 
 每条记忆包含：`id`、`type`、`worklogKind`、`scope`、`origin`、`ownership`、`pinned`、`title`、`body`（Markdown）、`tags`、`status`、`confidence`、`importance`、`contentRevision`、`statsRevision`、`sourceRefs`、`sourceEpisodeIds`、`supersedes`、`proposalKey`、`reviewedByUserAt`、`createdAt`、`updatedAt`、`lastMatchedAt`、`matchCount`、`lastUsedAt`、`useCount`、`contentHash`、可选 `expiresAt`。
 

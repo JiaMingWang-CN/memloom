@@ -245,5 +245,187 @@ class TestHermesHooksCapture(unittest.TestCase):
             self.assertEqual(len(hooks_mod._ACTIVE_CAPTURE_THREADS), 0)
 
 
+    def test_delayed_capture_still_counts_in_same_successful_turn(self) -> None:
+        """延迟捕获仍应计入同一成功轮"""
+        hooks_mod = load_plugin_module("memloom_hooks_t4_coord", PLUGIN_DIR / "hooks.py")
+        runner_mod = load_plugin_module("memloom_dream_t4_coord", PLUGIN_DIR / "dream_runner.py")
+
+        ctx = FakePluginContext()
+        hooks_mod.attach_turn_coordinator(ctx, hooks_mod.TurnCoordinator(wait_timeout_sec=1.0))
+        post_llm = hooks_mod.build_post_llm_hook(ctx)
+        runner = runner_mod.HermesDreamRunner(ctx)
+        on_session_end = runner.build_on_session_end_hook()
+
+        # 1. resolve_turn_identity contract (no timestamp fallback; task_id alone rejected)
+        self.assertEqual(hooks_mod.resolve_turn_identity({"turn_id": "turn-abc"}), "turn-abc")
+        self.assertEqual(hooks_mod.resolve_turn_identity({"turnId": "turn-def"}), "turn-def")
+        self.assertEqual(hooks_mod.resolve_turn_identity({"message_id": "msg-1"}), "msg:msg-1")
+        self.assertEqual(hooks_mod.resolve_turn_identity({"source_seq": 7}), "seq:7")
+        self.assertIsNone(hooks_mod.resolve_turn_identity({"task_id": "task-only", "user_message": "hi"}))
+        self.assertIsNone(hooks_mod.resolve_turn_identity({}))
+
+        with tempfile.TemporaryDirectory(prefix="memloom-t4-coord-") as tmp:
+            profile_a = Path(tmp) / "profiles" / "alpha"
+            profile_b = Path(tmp) / "profiles" / "beta"
+            repo_dir = Path(tmp) / "repo"
+            profile_a.mkdir(parents=True, exist_ok=True)
+            profile_b.mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir(parents=True, exist_ok=True)
+
+            eligible_counts: list[int] = []
+            interrupted_runs = 0
+            capture_gate = threading.Event()
+            capture_count = 0
+            count_lock = threading.Lock()
+            triggered_turns: list[tuple[str, str]] = []
+
+            def fake_capture(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                nonlocal capture_count
+                if subcommand == "capture-turn":
+                    capture_gate.wait(timeout=1.0)
+                    with count_lock:
+                        capture_count += 1
+                    return {"ok": True, "skipped": False, "episodesWritten": 1, "pendingEpisodesCount": 3}
+                return {"ok": True}
+
+            def fake_trigger(**kwargs):
+                nonlocal interrupted_runs
+                if kwargs.get("interrupted") or kwargs.get("failed"):
+                    interrupted_runs += 1
+                    return False
+                eligible_counts.append(capture_count)
+                triggered_turns.append((kwargs["hermes_home"], kwargs["session_id"]))
+                return True
+
+            with mock.patch.object(hooks_mod, "invoke_hermes_hook", side_effect=fake_capture):
+                with mock.patch.object(runner, "maybe_trigger_async", side_effect=fake_trigger):
+                    # Missing turn identity skips capture and records missing_reason
+                    post_llm(
+                        hermes_home=str(profile_a),
+                        session_id="sess-missing-tid",
+                        task_id="task-only",
+                        cwd=str(repo_dir),
+                        user_message="same text",
+                        assistant_response="reply",
+                    )
+                    missing_reason = getattr(ctx, "_memloom_last_capture_skip_reason", None)
+                    self.assertEqual(missing_reason, "missing_turn_identity")
+
+                    # Normal order with delayed capture + duplicate end event
+                    # Launch 3 captures (simulate 3rd turn completing slowly right as on_session_end arrives)
+                    capture_gate.set()
+                    for idx in (1, 2):
+                        post_llm(
+                            hermes_home=str(profile_a),
+                            session_id="sess-a",
+                            conversation_id="shared-conv",
+                            task_id=f"task-{idx}",
+                            turn_id=f"t-{idx}",
+                            cwd=str(repo_dir),
+                            user_message=f"q{idx}",
+                            assistant_response=f"a{idx}",
+                        )
+                    deadline = time.monotonic() + 2.0
+                    while capture_count < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+
+                    capture_gate.clear()
+                    post_llm(
+                        hermes_home=str(profile_a),
+                        session_id="sess-a",
+                        conversation_id="shared-conv",
+                        task_id="task-3",
+                        turn_id="t-3",
+                        cwd=str(repo_dir),
+                        user_message="q3",
+                        assistant_response="a3",
+                    )
+
+                    def release_soon():
+                        time.sleep(0.08)
+                        capture_gate.set()
+
+                    threading.Thread(target=release_soon, daemon=True).start()
+                    on_session_end(
+                        hermes_home=str(profile_a),
+                        session_id="sess-a",
+                        conversation_id="shared-conv",
+                        task_id="task-3",
+                        turn_id="t-3",
+                        cwd=str(repo_dir),
+                        completed=True,
+                        failed=False,
+                        interrupted=False,
+                    )
+                    # Duplicate end for same (profile, session_id, turn_id) must NOT re-trigger
+                    on_session_end(
+                        hermes_home=str(profile_a),
+                        session_id="sess-a",
+                        conversation_id="shared-conv",
+                        task_id="task-3",
+                        turn_id="t-3",
+                        cwd=str(repo_dir),
+                        completed=True,
+                        failed=False,
+                        interrupted=False,
+                    )
+
+                    self.assertEqual(eligible_counts, [3])
+
+                    # Reversed order: on_session_end BEFORE post_llm_call on another physical session
+                    # sharing the SAME parent conversation_id
+                    on_session_end(
+                        hermes_home=str(profile_a),
+                        session_id="sess-child-phys",
+                        conversation_id="shared-conv",
+                        task_id="task-rev",
+                        turn_id="t-rev",
+                        cwd=str(repo_dir),
+                        completed=True,
+                        failed=False,
+                        interrupted=False,
+                    )
+                    self.assertEqual(len(triggered_turns), 1)
+                    post_llm(
+                        hermes_home=str(profile_a),
+                        session_id="sess-child-phys",
+                        conversation_id="shared-conv",
+                        task_id="task-rev",
+                        turn_id="t-rev",
+                        cwd=str(repo_dir),
+                        user_message="rev q",
+                        assistant_response="rev a",
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while len(triggered_turns) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(len(triggered_turns), 2)
+                    self.assertEqual(triggered_turns[1][1], "sess-child-phys")
+
+                    # Profile switch: same session_id + turn_id on profile B must NOT collide with profile A
+                    on_session_end(
+                        hermes_home=str(profile_b),
+                        session_id="sess-a",
+                        task_id="task-3",
+                        turn_id="t-3",
+                        cwd=str(repo_dir),
+                        completed=True,
+                        failed=False,
+                        interrupted=False,
+                    )
+                    self.assertEqual(len(triggered_turns), 2)
+
+                    # Shutdown without turn_id and interrupted=True must NOT trigger
+                    on_session_end(
+                        hermes_home=str(profile_a),
+                        session_id="sess-a",
+                        completed=False,
+                        failed=False,
+                        interrupted=True,
+                    )
+                    self.assertEqual(interrupted_runs, 0)
+                    self.assertEqual(len(triggered_turns), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

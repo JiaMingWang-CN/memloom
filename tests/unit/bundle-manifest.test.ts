@@ -24,7 +24,7 @@ const manifest = JSON.parse(read('package.json')) as PackageManifest
 describe('bundle manifest', () => {
   it('declares the expected package identity and entry', () => {
     expect(manifest.name).toBe('memloom')
-    expect(manifest.version).toBe('0.5.0')
+    expect(manifest.version).toBe('0.6.0')
     expect(manifest.private).toBe(true)
     expect(manifest.type).toBe('module')
     expect(manifest.engines.node).toBe('^24.22.3 || >=26.13.1')

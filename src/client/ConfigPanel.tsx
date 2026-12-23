@@ -42,6 +42,7 @@ interface ConfigDraft {
   autoDreamMinIntervalSec: number
   indexMaxBytes: number
   refreshIndexOnChange: boolean
+  recallMode: 'turn' | 'baseline'
   dreamModelMode: 'follow-session' | 'fixed'
   dreamProvider: string
   dreamModel: string
@@ -61,6 +62,7 @@ function draftFromConfig(config: MemoryConfig): ConfigDraft {
     autoDreamMinIntervalSec: Math.max(0, Math.round(intervalMs / MS_PER_SECOND)),
     indexMaxBytes: config.indexMaxBytes ?? 4096,
     refreshIndexOnChange: config.refreshIndexOnChange ?? false,
+    recallMode: config.recallMode === 'baseline' ? 'baseline' : 'turn',
     dreamModelMode: config.dreamModelMode ?? 'follow-session',
     dreamProvider: config.dreamProvider ?? '',
     dreamModel: config.dreamModel ?? '',
@@ -79,6 +81,7 @@ function sameDraft(left: ConfigDraft, right: ConfigDraft): boolean {
     left.autoDreamMinIntervalSec === right.autoDreamMinIntervalSec &&
     left.indexMaxBytes === right.indexMaxBytes &&
     left.refreshIndexOnChange === right.refreshIndexOnChange &&
+    left.recallMode === right.recallMode &&
     left.dreamModelMode === right.dreamModelMode &&
     left.dreamProvider === right.dreamProvider &&
     left.dreamModel === right.dreamModel &&
@@ -199,6 +202,7 @@ export function ConfigPanel(props: ConfigPanelProps): React.ReactElement {
         autoDreamMinIntervalMs: draft.autoDreamMinIntervalSec * MS_PER_SECOND,
         indexMaxBytes: draft.indexMaxBytes,
         refreshIndexOnChange: draft.refreshIndexOnChange,
+        recallMode: draft.recallMode,
         dreamModelMode: draft.dreamModelMode,
         dreamProvider: draft.dreamModelMode === 'fixed' ? draft.dreamProvider : '',
         dreamModel: draft.dreamModelMode === 'fixed' ? draft.dreamModel : '',
@@ -401,6 +405,20 @@ export function ConfigPanel(props: ConfigPanelProps): React.ReactElement {
           (value) => update({ indexMaxBytes: value }),
           { min: 1024, max: 32768 },
         ),
+      }),
+      h(SettingRow, {
+        label: t('config.recallMode'),
+        hint: t('config.recallModeHint'),
+        control: h(Select, {
+          label: t('config.recallMode'),
+          value: draft.recallMode,
+          disabled: saving,
+          options: [
+            { value: 'turn', label: t('config.recallModeTurn') },
+            { value: 'baseline', label: t('config.recallModeBaseline') },
+          ],
+          onChange: (value) => update({ recallMode: value === 'baseline' ? 'baseline' : 'turn' }),
+        }),
       }),
       h(Switch, {
         label: t('config.refreshIndexOnChange'),

@@ -186,10 +186,19 @@ export async function captureHermesTurn(
 
   const sessionId = input.sessionId.trim()
   const turnId = input.turnId.trim()
-  if (sessionId.length === 0 || turnId.length === 0) {
+  if (sessionId.length === 0) {
     return {
       skipped: true,
       reason: 'missing_session_or_turn_id',
+      episodesWritten: 0,
+      worklogWritten: false,
+      pendingEpisodesCount: 0,
+    }
+  }
+  if (turnId.length === 0) {
+    return {
+      skipped: true,
+      reason: 'missing_turn_identity',
       episodesWritten: 0,
       worklogWritten: false,
       pendingEpisodesCount: 0,
@@ -438,29 +447,35 @@ export async function captureHermesTurn(
     }
   }
 
-  const nextWorkspaceRoot =
-    scopeKind === 'workspace'
-      ? (existingSession?.workspaceRoot ?? workspaceRoot)
-      : existingSession?.workspaceRoot
-  await sessionStore.write({
-    conversationId: sessionId,
-    ...(nextWorkspaceRoot === undefined ? {} : { workspaceRoot: nextWorkspaceRoot }),
-    scopeKey: existingSession?.scopeKey ?? workspaceKey,
-    indexSources: existingSession?.indexSources ?? [],
-    ...(existingSession?.staticIndexSources === undefined
-      ? {}
-      : { staticIndexSources: existingSession.staticIndexSources }),
-    captureTurn: nextTurnNumber,
-    ...(assistantFinal === undefined
-      ? existingSession?.previousAssistantText === undefined
+  await sessionStore.update(sessionId, (current) => {
+    const mergedWorkspaceRoot =
+      scopeKind === 'workspace' ? (current?.workspaceRoot ?? workspaceRoot) : current?.workspaceRoot
+    const mergedPreviousAssistant =
+      assistantFinal !== undefined ? assistantFinal : current?.previousAssistantText
+    return {
+      conversationId: sessionId,
+      ...(mergedWorkspaceRoot === undefined ? {} : { workspaceRoot: mergedWorkspaceRoot }),
+      scopeKey: current?.scopeKey ?? workspaceKey,
+      indexSources: current?.indexSources ?? [],
+      ...(current?.staticIndexSources === undefined
         ? {}
-        : { previousAssistantText: existingSession.previousAssistantText }
-      : { previousAssistantText: assistantFinal }),
-    pendingAutoDreamCheck: true,
-    ...(existingSession?.lastAutoDreamPromptAt === undefined
-      ? {}
-      : { lastAutoDreamPromptAt: existingSession.lastAutoDreamPromptAt }),
-    updatedAt: now().toISOString(),
+        : { staticIndexSources: current.staticIndexSources }),
+      ...(current?.supplementalIndexSources === undefined
+        ? {}
+        : { supplementalIndexSources: current.supplementalIndexSources }),
+      ...(current?.pendingDelivery === undefined
+        ? {}
+        : { pendingDelivery: current.pendingDelivery }),
+      captureTurn: Math.max(current?.captureTurn ?? 0, nextTurnNumber),
+      ...(mergedPreviousAssistant === undefined
+        ? {}
+        : { previousAssistantText: mergedPreviousAssistant }),
+      pendingAutoDreamCheck: true,
+      ...(current?.lastAutoDreamPromptAt === undefined
+        ? {}
+        : { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }),
+      updatedAt: now().toISOString(),
+    }
   })
 
   return {

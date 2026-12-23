@@ -443,3 +443,46 @@ describe('dream queue state service', () => {
     }
   })
 })
+
+describe('invalid top-level dream output', () => {
+  it('rejects non-array wikiUpdates or array root, releases episodes, and lets the next claim succeed', async () => {
+    const { store, runner } = await openStore()
+    const episode = await addEpisode(store, 1)
+    const dreamer = new MemoryDreamer({
+      store,
+      runner,
+      config: resolveMemoryConfig({}),
+      llm: scriptedLlm([
+        JSON.stringify({ memories: [], wikiUpdates: 'invalid' }),
+        JSON.stringify({ memories: [], wikiUpdates: { bad: true } }),
+        dreamJson([episode.id]),
+      ]),
+    })
+
+    const failed = await dreamer.enqueue(autoRequest())
+    await dreamer.flush()
+    expect(store.getDream(failed.id)?.status).toBe('failed')
+    expect(store.getEpisode(episode.id)?.status).toBe('failed-retryable')
+
+    const recovered = await dreamer.enqueue(autoRequest())
+    await dreamer.flush()
+    expect(store.getDream(recovered.id)?.status).toBe('completed')
+    expect(store.getEpisode(episode.id)?.status).toBe('processed')
+  })
+
+  it('rejects a JSON array as the top-level dream response', async () => {
+    const { store, runner } = await openStore()
+    const episode = await addEpisode(store, 2)
+    const dreamer = new MemoryDreamer({
+      store,
+      runner,
+      config: resolveMemoryConfig({}),
+      llm: scriptedLlm(['[]', '[]']),
+    })
+
+    const failed = await dreamer.enqueue(autoRequest())
+    await dreamer.flush()
+    expect(store.getDream(failed.id)?.status).toBe('failed')
+    expect(store.getEpisode(episode.id)?.status).toBe('failed-retryable')
+  })
+})

@@ -1000,10 +1000,36 @@ export async function captureAgyTranscript(
   })
 
   if (sessionUpdate !== undefined) {
-    await input.sessionStore.write({
-      ...sessionUpdate,
+    const captureUpdate = sessionUpdate
+    await input.sessionStore.update(captureUpdate.conversationId, (current) => ({
+      conversationId: captureUpdate.conversationId,
+      workspaceRoot: current?.workspaceRoot ?? captureUpdate.workspaceRoot,
+      scopeKey: current?.scopeKey ?? captureUpdate.scopeKey,
+      indexSources: current?.indexSources ?? captureUpdate.indexSources,
+      ...(current?.staticIndexSources !== undefined
+        ? { staticIndexSources: current.staticIndexSources }
+        : {}),
+      ...(current?.supplementalIndexSources !== undefined
+        ? { supplementalIndexSources: current.supplementalIndexSources }
+        : {}),
+      ...(current?.pendingDelivery !== undefined
+        ? { pendingDelivery: current.pendingDelivery }
+        : {}),
+      ...(current?.lastStopAt !== undefined ? { lastStopAt: current.lastStopAt } : {}),
+      captureTurn: Math.max(current?.captureTurn ?? 0, captureUpdate.captureTurn),
+      ...(captureUpdate.previousAssistantText !== undefined
+        ? { previousAssistantText: captureUpdate.previousAssistantText }
+        : current?.previousAssistantText !== undefined
+          ? { previousAssistantText: current.previousAssistantText }
+          : {}),
+      ...(current?.pendingAutoDreamCheck !== undefined
+        ? { pendingAutoDreamCheck: current.pendingAutoDreamCheck }
+        : {}),
+      ...(current?.lastAutoDreamPromptAt !== undefined
+        ? { lastAutoDreamPromptAt: current.lastAutoDreamPromptAt }
+        : {}),
       updatedAt: now().toISOString(),
-    })
+    }))
   }
 
   return {

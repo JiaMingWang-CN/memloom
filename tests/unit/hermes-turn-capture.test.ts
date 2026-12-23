@@ -368,4 +368,121 @@ describe('Hermes turn capture (episodes + conditional worklog)', () => {
 
     await domain.close()
   })
+
+  it('preserves cursor on write failure, keeps same-text distinct turns, rejects missing turnId, and drops duplicates on replay', async () => {
+    const root = await makeTempDir()
+    const hermesHome = path.join(root, 'hermes')
+    const repoPath = path.join(root, 'replay-repo')
+    await fs.mkdir(repoPath, { recursive: true })
+    const paths = resolveHermesDataPaths({ HERMES_HOME: hermesHome })
+
+    const domain = await SplitFileMemoryDomain.open({
+      globalStorePath: paths.globalStorePath,
+      globalLockPath: paths.globalLockPath,
+      profileStorePath: paths.profileStorePath,
+      profileLockPath: paths.profileLockPath,
+    })
+    const config = resolveMemoryConfig({})
+    const engine = new MemoryEngine({ domain, config })
+    const sessionStore = new AgySessionStateStore(paths.sessionsDir)
+    await domain.withWriteLock(() => engine.recover())
+    const deps = {
+      domain,
+      engine,
+      sessionStore,
+      config,
+      hermesHome: paths.hermesHome,
+      hermesRoot: paths.hermesRoot,
+    }
+
+    // Missing stable turnId must skip instead of fabricating success
+    const missingId = await captureHermesTurn(
+      {
+        sessionId: 'sess-replay',
+        turnId: '   ',
+        workspaceRoot: repoPath,
+        userMessage: 'Run pnpm test',
+        assistantResponse: 'Passed.',
+      },
+      deps,
+    )
+    expect(missingId.skipped).toBe(true)
+    expect(missingId.reason).toBe('missing_turn_identity')
+    expect(missingId.episodesWritten).toBe(0)
+
+    const cursorBefore = domain.table('session_cursors').get('sess-replay')
+    const originalAppend = engine.appendEpisode.bind(engine)
+    let failOnce = true
+    engine.appendEpisode = async (epInput) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('simulated episode write failure')
+      }
+      return originalAppend(epInput)
+    }
+
+    await expect(
+      captureHermesTurn(
+        {
+          sessionId: 'sess-replay',
+          turnId: 'turn-a',
+          workspaceRoot: repoPath,
+          userMessage: 'Run pnpm test',
+          assistantResponse: 'Passed.',
+        },
+        deps,
+      ),
+    ).rejects.toThrow('simulated episode write failure')
+
+    const cursorAfterFailure = domain.table('session_cursors').get('sess-replay')
+    expect(cursorAfterFailure).toEqual(cursorBefore)
+
+    const first = await captureHermesTurn(
+      {
+        sessionId: 'sess-replay',
+        turnId: 'turn-a',
+        workspaceRoot: repoPath,
+        userMessage: 'Run pnpm test',
+        assistantResponse: 'Passed.',
+      },
+      deps,
+    )
+    expect(first.skipped).toBe(false)
+
+    // Same text, different stable turnId -> must be captured as a second distinct turn
+    const second = await captureHermesTurn(
+      {
+        sessionId: 'sess-replay',
+        turnId: 'turn-b',
+        workspaceRoot: repoPath,
+        userMessage: 'Run pnpm test',
+        assistantResponse: 'Passed.',
+      },
+      deps,
+    )
+    expect(second.skipped).toBe(false)
+
+    // Replaying turn-a -> must be deduplicated with 0 new writes
+    const replay = await captureHermesTurn(
+      {
+        sessionId: 'sess-replay',
+        turnId: 'turn-a',
+        workspaceRoot: repoPath,
+        userMessage: 'Run pnpm test',
+        assistantResponse: 'Passed.',
+      },
+      deps,
+    )
+    const turnEpisodes = [...domain.table('episodes').entries()]
+      .map(([, ep]) => ep)
+      .filter((ep) => ep.sessionId === 'sess-replay' && ep.kind === 'turn')
+    const distinctTurns = new Set(turnEpisodes.map((ep) => ep.turn)).size
+    const replayedDuplicates = replay.episodesWritten
+    expect(distinctTurns).toBe(2)
+    expect(replayedDuplicates).toBe(0)
+    expect(replay.skipped).toBe(true)
+    expect(replay.reason).toBe('duplicate_turn')
+
+    await domain.close()
+  })
 })

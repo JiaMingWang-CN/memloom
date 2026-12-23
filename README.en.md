@@ -15,7 +15,7 @@ Recall them when needed; stay quiet when not.
 
 [Overview](#overview) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Management](#management) · [Privacy and security](#privacy-and-security) · [Install](#install) · [Configuration](#configuration) · [Architecture](#architecture) · [Release notes](#release-notes) · [FAQ](#faq)
 
-[![Status](https://img.shields.io/badge/status-0.5.0--dev-blue)](#development-progress)
+[![Status](https://img.shields.io/badge/status-0.6.0--dev-blue)](#development-progress)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#install)
 ![License](https://img.shields.io/badge/license-MIT-green)
 [![Local first](https://img.shields.io/badge/data-local--first-brightgreen)](#privacy-and-security)
@@ -23,7 +23,7 @@ Recall them when needed; stay quiet when not.
 </div>
 
 > [!NOTE]
-> **Development release (0.x).** `v0.5.0` includes plugins for DSH, AGY and Hermes, plus the Windows desktop installer.
+> **Development release (0.x).** `v0.6.0` includes plugins for DSH, AGY and Hermes, plus the Windows desktop installer.
 >
 > This document tracks the implemented capabilities in this repository. Before a stable release, interfaces, configuration and behavior may still change. See [`CHANGELOG.md`](CHANGELOG.md) for detailed release changes.
 
@@ -95,7 +95,7 @@ Write cross-project preferences explicitly to `global`. DSH and AGY keep project
 
 The three scopes separate concerns cleanly: `global` shares user profile and long-lived preferences across projects and bots; `bot` (enabled in Hermes multi-profile setups) holds per-bot collaboration rules and no-workspace session captures; `workspace` isolates project experience by normalized path (shared across Hermes bots in the shared store so multiple bots working on the same repo share project knowledge).
 
-Not every turn deserves to become a memory. Small talk, repeated retrieval and turns with no output do not all become worklogs; raw turn summaries do not enter the new-session index by default, and only fill the recent-work fallback from the last 7 days when fewer than 3 daily worklogs exist, by title and date only.
+Not every turn deserves to become a memory. Small talk, repeated retrieval and turns with no output do not all become worklogs; raw turn summaries do not enter the new-session index by default, and only fill the recent-work fallback from the last 7 days when fewer than 3 daily worklogs exist, with a title, date and safe summary when available.
 
 ## How it works
 
@@ -132,16 +132,20 @@ The default strategy is **human-first**:
 
 - automatic capture on;
 - automatic Dreaming off by default, with manual runs available;
-- all Dreaming-generated knowledge and logs start as `pending`;
-- By default, accept or edit and accept a proposal to activate it. With `autoAcceptProposals=true`, DSH attempts automatic acceptance for Dream and Organize. AGY and Hermes apply this setting to Dream only.
+- all Dreaming-generated knowledge and logs start as `pending`; each Dream proposal may carry an optional single-sentence `summary` (also compatible with legacy DSH `wikiUpdates` items) stored in a separate discardable cache keyed by domain, scope, id, revision, body hash, rules version, and epoch—falling back to local extraction when absent, conflicting, or corrupt, without rerunning Dream or adding fields to `MemoryRecord`, `DreamRun`, audit snapshots, or exports (Organize remains unchanged); other sources default to local extraction unless a user explicitly grants local consent in Memloom Desktop (Host Settings → Background Summaries) for a verifiable fixed route and isolated context (models, CLIs, and ordinary config cannot grant consent, and enabling is disabled when the route cannot be verified);
+- By default, accept or edit and accept a proposal to activate it. With `autoAcceptProposals=true`, all three hosts apply automatic acceptance to Dream only; Organize always requires manual review and does not inherit Dream auto-acceptance;
+- After commit, the latest run outcome breakdown (`created`, `updated`, `duplicates`, `unused`, `empty`, `pending`, `activated`) is stored in a separate discardable cache (`<root>/dream-outcomes/`) outside `MemoryRecord`, `DreamRun`, audit snapshots, and exchange packages. Missing stats are treated as unknown rather than turning empty/duplicate completions into failures, and the cache never drives cooldowns. Invalid top-level JSON (array root, non-array `memories`, or non-array `wikiUpdates`) fails the run and releases episodes for retry;
+- Optional background summaries are limited to [verified Hermes loopback endpoints](docs/desktop.md) and individual creates or body edits in Desktop. If a DSH storage domain provides no filesystem directory, derived summaries and delivery observations last for the service lifetime. Local extraction remains available after restart.
+
+- DSH `memory/overview`, AGY/Hermes `memory_status`, and Hermes `/memloom status` / `dream status` include an optional read-only `health` field strictly scoped to the authorized domain, reporting connection, capture, dream, recall, and backup stages, 24-hour backlog alerts, last success time, sent bytes, and default export scope hints (`global_only` for AGY without a workspace, `bot_only` for Hermes default bot) without exposing other workspace paths or counts to the model. Deleting or corrupting the discardable `<root>/health-cache/` degrades safely to `unknown` / `null` without affecting operations;
 - explicit `memory_write` content takes effect directly;
-- in DSH, Dreaming can follow the current session model or use a chosen model and reasoning effort; in AGY, no external LLM API key is required, and `dreamSubagentModel` (default `flash`) selects the subagent model tier while native `autoDream` hooks prompt background subagent consolidation; in Hermes Agent, background `ctx.llm` (`auxiliary.memloom_dream`) runs two-stage Dreaming with configurable mode, provider, model, and 8-level reasoning effort.
+- in DSH, Dreaming can follow the current session model or use a chosen model and reasoning effort; in AGY, no external LLM API key is required, and `dreamSubagentModel` (default `flash`) selects the subagent model tier while native `autoDream` hooks reconcile existing workspace backlog (including episodes captured before enabling or by other sessions, deduplicated per data root and workspace with re-reminders after `autoDreamMinIntervalMs` if still unclaimed) and prompt background subagent consolidation; in Hermes Agent, background `ctx.llm` (`auxiliary.memloom_dream`) runs two-stage Dreaming with configurable mode, provider, model, and 8-level reasoning effort (automatic pre-checks and claims share the `dreamLookbackDays` window, short-circuiting empty or already-running scopes without creating empty runs or consuming cooldown; cooldown excludes Organize, cancelled, queued, and empty runs while preserving failure backoff).
 
 High confidence is not truth. The model does not bypass review because it feels certain.
 
 The following startup, failure handling and consolidation rules apply to DSH. For the two-stage AGY and Hermes workflows, see [Dreaming](docs/dreaming.md).
 
-- **Startup recovery and cold-session reconciliation**: after a process restart, persisted `queued` dreams resume with their original dream id; a dream interrupted while running is marked failed, its claimed episodes return to the retryable queue, and duplicate proposals are not generated. When `autoDream` is enabled, startup also reconciles cold sessions from the last 7 days to capture missed session events; with `autoDream=false` it neither reads cold sessions nor calls a model for this purpose.
+- **Startup recovery and cold-session reconciliation**: after a process restart, persisted `queued` dreams resume with their original dream id; a dream interrupted while running is marked failed, its claimed episodes return to the retryable queue, duplicate proposals are not generated, and a late completion, skip or release from an expired run cannot overwrite or release episodes claimed by a newer run. Automatic runs check eligible episodes against `dreamLookbackDays` (default 7 days) both before enqueueing and before execution — an empty store or only expired episodes persists no queued run, creates no operation and consumes no cooldown, which starts only after an episode is actually claimed; stale or preempted queued automatic runs are cancelled instead of failing or completing empty. When `autoDream` is enabled, startup also reconciles cold sessions from the last 7 days to capture missed session events; with `autoDream=false` it neither reads cold sessions nor calls a model for this purpose.
 - **Failure classification, backoff and pause**: authentication and quota errors pause automatic dreaming immediately; rate-limit, timeout and network errors back off for 60 seconds, then 180 seconds, and pause after three consecutive failures. Pause and backoff are process-local and reset on restart; manual dreams are never blocked, and a successful manual dream clears the pause.
 - **Health checks and evidence grading**: before organizing, pending episodes, duplicate tool failures, pending proposals, duplicate titles and missing daily worklogs are computed locally and supplied to the model as hints. The model uses only facts supported by the episodes: content the user stated counts as evidence and cites the episode id; assistant claims without tool or user support are marked unverified or omitted; one memory covers one topic, and only what the environment cannot give back is recorded (lessons, approaches that worked, verified rules, pitfalls and plans in progress) — not code, file contents, current configuration values, git history or command output.
 
@@ -157,19 +161,19 @@ DSH and AGY select baseline candidates in five groups, subject to a byte budget.
 | Global preferences (`preference`) | At most 5 |
 | Pinned workspace lessons or lessons with importance of at least 0.8 | At most 3 |
 | Relevant lessons, wikis, preferences and profiles not already selected | At most 5 |
-| Recent daily worklog titles and dates; when fewer than 3 exist, worklog titles from the last 7 days fill the gap | At most 3 |
+| Worklog titles, dates and summaries, with recent turns from the last 7 days filling any gaps after daily entries | At most 3 |
 
 The default index budget is **4096 bytes**. Retrieval uses local BM25, scope filtering and importance weighting; no external vector database is required.
 
-Recent work prefers daily rollups; when there are fewer than 3, active `worklog(turn)` records created in the current workspace within the last 7 days fill the gap, at most 3 in total, with titles and dates only and no body summaries. Archived, expired or other-workspace records never enter the index.
+Recent work prefers daily rollups; when there are fewer than 3, active `worklog(turn)` records created in the current workspace within the last 7 days fill the gap, at most 3 in total. Index summaries use safe local extraction (120 Unicode code-point cap for CJK text and 240 otherwise, preserving whole sentences with numbers, versions, prohibitions and statuses such as pending approval, and falling back to title plus `memory_read` guidance when oversized), skipping pure greetings and turn worklogs fully covered by a same-scope daily rollup. Archived, expired or other-workspace records never enter the index.
 
 When details are needed, the agent drills down through search and read: **index first, then search summaries, then the full body and sources.**
 
 ### 4. Memories can also be corrected and forgotten
 
-In the optional in-session refresh mode, adds, edits, archives and expirations are synchronized through deltas or a new baseline; historical messages are never rewritten, and invalidated memories are clearly marked as no longer dependable.
+In the optional in-session refresh mode, adds, edits, archives and expirations are synchronized through deltas or a new baseline; historical messages are never rewritten, and invalidated memories are clearly marked as no longer dependable. Reset messages escape text before measuring UTF-8 bytes (capped at `min(indexMaxBytes, 4096)` bytes), prioritize invalidation notices (falling back to a fixed-length whole-group notice when the list itself overflows), degrade oversized entries to title and ID, and persist only the entries actually rendered in the reset source.
 
-Refresh is merged only before a later real model request and never wakes the agent just because memory changed. After restart, resume or compaction, index state is rebuilt from durable session state rather than a volatile in-memory cache.
+Refresh is merged only before a later real model request and never wakes the agent just because memory changed. DSH queries from the current approved direct user messages, and non-urgent ordinary updates (including budget-triggered ordinary resets) honor the `refreshMinIntervalMs` cooldown while removals and invalidations still pass immediately. After restart, resume or compaction, index state is rebuilt from durable session state rather than a volatile in-memory cache.
 
 ## Management
 
@@ -196,12 +200,14 @@ Inside DSH, provides a **unified header + four focused tabs** (`Memories`, `Revi
 ### 3. Antigravity (AGY) built-in Skills & MCP management tools
 
 - **Conversational workflows**: ships bundled `memory`, `memory-dream`, and `memory-review` Skills to search, run two-stage Dream/Organize consolidation, and review pending proposals interactively;
-- **Confirmation**. `PreToolUse` requests confirmation (`force_ask`) for eight sensitive management tools, for `memory_list` and `memory_export` across workspaces or all scopes, and for exporting to a file. See the [AGY guide](docs/agy.md).
+- **Confirmation**. `PreToolUse` requests confirmation (`force_ask`) for eight sensitive management tools, for `memory_list` and `memory_export` across workspaces or all scopes, and for exporting to a file.
+- **Session merge & delivery confirmation**: AGY session state writers share a per-session cross-process lock and merge fields atomically so concurrent hooks do not overwrite workspace, capture turn, or pending consolidation flags; delivery tickets are confirmed only after the hook output stream flushes, and unconfirmed or failed pipes replay a reset on the next turn. See the [AGY guide](docs/agy.md).
 
 ### 4. Hermes Agent native plugin, `/memloom` slash commands & MCP tools
 
 - **3-layer scopes & two-domain split storage**: shares `global` (`profile` / `preference`) and `workspace` project memories across profiles (`<HERMES_ROOT>/memloom/global.json`, with backups of both stores and retryable migration that saves shared records before removing source copies) while keeping per-bot `bot` memories and their episodes, cursors and new Dream runs strictly isolated (`<PROFILE_HERMES_HOME>/memloom/memory.json`);
-- **Static/dynamic split injection & bot capture**: `render-system-prompt` freezes only `global + bot` to protect KV prompt cache, while `pre_llm_call` handles dynamic workspace injection and unconditionally emits invalidation lists when switching or clearing workspaces; no-workspace sessions capture into `bot` scope and run multi-scope Dreaming;
+- The Hermes static prompt section has a 4,000-character limit (measured in Unicode code points). Memloom keeps the static rules compact (targeting ~500 code points, falling back to built-in compact safety rules if the file is missing, oversized, or incomplete), reserves space for the rules first, then includes complete index entries in priority order. Omitted memories remain searchable.
+- **Static/dynamic split injection, scoped turn recall & bot capture**: `render-system-prompt` freezes only `global + bot` to protect KV prompt cache, while `pre_llm_call` defaults to per-turn recall (`recallMode: "turn"`, switchable via `hermes memloom config set --recall-mode baseline`), keyed strictly by physical `session_id` (never inheriting another physical session's index or workspace binding via a shared `conversation_id`) and optional `turn_id`, independently folding `workspace` and `supplemental` (`global + bot`) dynamic groups, skipping blank/pure-ack messages and same-turn re-entry, and resetting only the `workspace` group when switching or clearing workspaces; Python validates the final output before calling `confirm-delivery` (unconfirmed tickets replay a reset next turn); no-workspace sessions capture into `bot` scope and run multi-scope Dreaming, and `post_llm_call` / `on_session_end` coordinate boundedly by profile, physical `session_id`, and stable `turn_id` without timestamp fallbacks (reporting `missing_turn_identity` when absent);
 - **Security gates & `/memloom` human channel**: reuses the 20 tiered `mcp__memloom__*` tools and 3 shared Skills; sensitive calls are protected by dual `pre_tool_call` hooks with per-call unique `rule_key`, and when `approvals.mode: off` or `--yolo` is active, 4 high-risk operations are hard-blocked (`block`) with guidance to run the human-only `/memloom` slash command for review, delete, purge, import (including direct import of the entire `USER.md` as an active global profile shared across bots via `/memloom import-user-md`), workspace binding, or config updates (see [`docs/hermes.md`](docs/hermes.md)).
 
 ## Privacy and security
@@ -276,13 +282,13 @@ The long-term direction is to add shadow runs, limited autonomy and ordinary una
 
 ## Install
 
-> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.5.0` remains a 0.x development release.
+> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.6.0` remains a 0.x development release.
 
-Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Hermes plugin also requires Python `>=3.11`. Verify downloads against [SHA256SUMS.txt](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/SHA256SUMS.txt).
+Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Hermes plugin also requires Python `>=3.11`. Verify downloads against [SHA256SUMS.txt](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/SHA256SUMS.txt).
 
 ### Option A: Antigravity (AGY) native plugin
 
-- **From Release (recommended)**: download [`memloom-agy-plugin-0.5.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/memloom-agy-plugin-0.5.0.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
+- **From Release (recommended)**: download [`memloom-agy-plugin-0.6.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-agy-plugin-0.6.0.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
 - **From source**:
   ```bash
   git clone https://github.com/JiaMingWang-CN/memloom.git
@@ -295,23 +301,23 @@ Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Her
 
 The current source targets DSH `0.3.0-rc.4` and declares `engines.dsh` as `^0.3.0-rc.4`. Use the standard DSH mode for `memory_*` tools. The DSH `chat` preset allows only `web_search` and `web_fetch`.
 
-- **From the published `v0.5.0` release** (for DSH `0.3.0-rc.4`):
+- **From the published `v0.6.0` release** (for DSH `0.3.0-rc.4`):
   ```bash
-  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/memloom-0.5.0.tgz
+  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-0.6.0.tgz
   ```
-  You can also download `memloom-0.5.0.tgz` and install it from the DSH Plugins page, then restart DSH.
+  You can also download `memloom-0.6.0.tgz` and install it from the DSH Plugins page, then restart DSH.
 - **From source**:
   ```bash
   pnpm install
   pnpm build          # produces dist/host and dist/client.js
   dsh plugin --profile desktop add link:./
-  # or run `pnpm pack` to produce memloom-0.5.0.tgz
+  # or run `pnpm pack` to produce memloom-0.6.0.tgz
   ```
   See [`examples/cordis.patch.yml`](examples/cordis.patch.yml) for a minimal patch config, and `dsh plugin --profile desktop remove memloom` to uninstall.
 
 ### Option C: Memloom Desktop (standalone app)
 
-- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.5.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/memloom-desktop-0.5.0-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
+- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.6.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-desktop-0.6.0-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
 - **Local browser-app mode / build from source**:
   ```bash
   pnpm install
@@ -323,7 +329,7 @@ The current source targets DSH `0.3.0-rc.4` and declares `engines.dsh` as `^0.3.
 
 ### Option D: Hermes Agent native plugin (thin plugin + MCP server)
 
-Download [memloom-hermes-plugin-0.5.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.5.0/memloom-hermes-plugin-0.5.0.zip) and extract it into `<HERMES_HOME>/plugins/memloom`, keeping both `.hermes-plugin/` and `dist/`. Run the last two commands below to enable and configure the plugin.
+Download [memloom-hermes-plugin-0.6.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-hermes-plugin-0.6.0.zip) and extract it into `<HERMES_HOME>/plugins/memloom`, keeping both `.hermes-plugin/` and `dist/`. Run the last two commands below to enable and configure the plugin.
 
 For a source installation, run `pnpm install` in the repository root and follow the build and mounting steps below.
 
@@ -364,6 +370,7 @@ Canonical defaults live in [`src/core/config.ts`](src/core/config.ts); see [`doc
 | `autoAcceptProposals` | `false` | Leave proposals pending by default. |
 | `autoDream` | `false` | No automatic model organization by default; the user triggers it manually. |
 | `refreshIndexOnChange` | `false` | Skip routine updates. Hermes still invalidates the old index when switching or leaving a workspace. |
+| `recallMode` | `turn` | Cross-host recall mode (DSH Settings, Desktop host config, AGY `memory_config`, Hermes `/memloom config`, and CLI `--recall-mode`): `turn` supplements new hits for the current question (skipping acknowledgements without re-injecting visible revisions); `baseline` restores the legacy baseline-only frequency without authorizing background model calls. |
 | `autoCaptureEpisodes` | `true` | Capture key fragments automatically, but ordinary fragments do not become searchable knowledge directly. |
 | `indexMaxBytes` | `4096` | Byte budget for the first memory index. |
 | `redactSecrets` | `true` | Redact secrets before persistence. |
@@ -408,7 +415,7 @@ In `0.x`, memloom does not aim at:
 
 ## Development progress
 
-The current source is in **0.x development** and includes the changes listed under [v0.5.0](CHANGELOG.md#050---2026-12-18). Automated tests cover the following capabilities.
+The current source is in **0.x development** and includes the changes listed under [v0.6.0](CHANGELOG.md#060---2026-12-23). Automated tests cover the following capabilities.
 
 - host-agnostic shared memory core (`src/core/`): domain storage, CRUD, scope isolation, version control, operation log, audit, capacity control, import/export and crash recovery;
 - local BM25 retrieval, new-session index injection (baseline and optional delta refresh), whitelisted Episode capture, conditional `worklog(turn)`, spoken "remember" capture in DSH and AGY, and Dreaming / Organize consolidation;
@@ -428,7 +435,7 @@ The default policy keeps `autoDream=false`, `refreshIndexOnChange=false` and `au
 ## FAQ
 
 **Can I rely on memloom for long-term daily use now?**
-The published `v0.5.0` is a 0.x development release. The current source is covered by automated tests. Interfaces, configuration, and behavior can still change.
+The published `v0.6.0` is a 0.x development release. The current source is covered by automated tests. Interfaces, configuration, and behavior can still change.
 
 **Will it organize my memories automatically?**
 Not by default. `autoDream=false`, so you trigger organization manually (via the `memory-dream` Skill in AGY, `/memory dream` / `Dream now` in DSH, or `/memloom dream run` in Hermes). With `autoAcceptProposals=false`, automatic runs also leave proposals `pending` for review.
@@ -464,6 +471,6 @@ This project uses the [MIT license](LICENSE). Sponsor brand and marks remain the
 
 **Let experience remain, so every new session can move forward.**
 
-memloom · Local-first long-term memory · 0.5.0-dev
+memloom · Local-first long-term memory · 0.6.0-dev
 
 </div>

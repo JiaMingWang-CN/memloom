@@ -9,6 +9,7 @@
  * @module memloom/core/proposal
  */
 import { createHash } from 'node:crypto'
+import type { Outcome } from '../shared/dream-outcomes.ts'
 import type { MemoryRecord, MemoryScope, MemoryType, WorklogKind } from '../shared/types.ts'
 import { botScopeKey } from './workspace.ts'
 
@@ -24,6 +25,8 @@ export interface DreamProposalOutput {
   importance: number
   sourceEpisodeIds: string[]
   supersedes?: string[]
+  /** Optional in-memory derived summary candidate (never persisted on `MemoryRecord`). */
+  summary?: string
 }
 
 /** Trim and collapse internal whitespace in a title. */
@@ -89,4 +92,27 @@ export function applyDuplicatePolicy(
     return 'update-pending'
   }
   return 'skip-active'
+}
+
+/**
+ * Compute the discardable consolidation outcome breakdown from committed counts.
+ */
+export function computeDreamOutcome(input: {
+  created: number
+  updated: number
+  duplicates: number
+  unused: number
+  empty: boolean
+  accepted: number
+}): Outcome {
+  const pending = Math.max(0, input.created + input.updated - input.accepted)
+  return {
+    created: input.created,
+    updated: input.updated,
+    duplicates: input.duplicates,
+    unused: input.unused,
+    empty: input.empty,
+    pending,
+    activated: input.accepted,
+  }
 }

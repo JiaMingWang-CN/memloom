@@ -583,6 +583,154 @@ class TestHermesDreamRunner(unittest.TestCase):
             self.assertEqual(len(prep_calls), 1)
             self.assertEqual(prep_calls[0].get("scope"), "bot")
 
+    def test_run_dream_once_short_circuits_no_candidates_before_dream_id(self) -> None:
+        runner_mod = load_plugin_module("memloom_dream_runner_nocand", PLUGIN_DIR / "dream_runner.py")
+        llm = FakeLlm(lambda **_kw: SimpleNamespace(parsed={"memories": []}))
+        ctx = FakePluginContext(llm=llm)
+        runner = runner_mod.HermesDreamRunner(ctx)
+
+        with tempfile.TemporaryDirectory(prefix="memloom-dream-nocand-") as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            repo_dir = Path(tmp) / "repo"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir(parents=True, exist_ok=True)
+
+            for reason in ("no_candidates", "already_running"):
+                hook_calls: list[tuple[str, dict]] = []
+
+                def fake_invoke(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                    hook_calls.append((subcommand, payload))
+                    if subcommand == "dream-prepare":
+                        return {"ok": True, "reason": reason}
+                    return {"ok": True}
+
+                with mock.patch.object(runner_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                    res = runner.run_dream_once(
+                        hermes_home=str(hermes_home),
+                        workspace_root=str(repo_dir),
+                        trigger="auto",
+                    )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["empty"])
+                self.assertEqual(res["reason"], reason)
+                self.assertEqual([c[0] for c in hook_calls], ["dream-prepare"])
+                self.assertEqual(len(llm.calls), 0)
+
+    def test_run_dream_once_forwards_optional_summary_without_extra_llm_call(self) -> None:
+        runner_mod = load_plugin_module("memloom_dream_runner_summary", PLUGIN_DIR / "dream_runner.py")
+        llm = FakeLlm(
+            lambda **_kw: SimpleNamespace(
+                parsed={
+                    "memories": [
+                        {
+                            "type": "lesson",
+                            "title": "Keep timeout safe",
+                            "body": "Always keep API timeout >= 30s.",
+                            "summary": "Always keep API timeout >= 30s.",
+                            "confidence": 0.9,
+                            "importance": 0.8,
+                            "sourceEpisodeIds": ["ep-1"],
+                        },
+                        {
+                            "type": "lesson",
+                            "title": "Missing summary",
+                            "body": "Run tests before commit.",
+                            "confidence": 0.9,
+                            "importance": 0.7,
+                            "sourceEpisodeIds": ["ep-1"],
+                        },
+                    ]
+                }
+            )
+        )
+        ctx = FakePluginContext(llm=llm)
+        runner = runner_mod.HermesDreamRunner(ctx)
+
+        with tempfile.TemporaryDirectory(prefix="memloom-dream-summary-") as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            repo_dir = Path(tmp) / "repo"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            seen_commits: list[dict] = []
+
+            def fake_invoke(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                if subcommand == "dream-prepare":
+                    return {
+                        "ok": True,
+                        "dreamId": "dream-sum-1",
+                        "episodeIds": ["ep-1"],
+                        "systemPrompt": "sys",
+                        "userPrompt": "usr",
+                        "outputSchema": {"type": "object"},
+                    }
+                if subcommand == "dream-commit":
+                    seen_commits.append(payload)
+                    return {"ok": True, "createdIds": ["m1", "m2"]}
+                return {"ok": True}
+
+            with mock.patch.object(runner_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                res = runner.run_dream_once(
+                    hermes_home=str(hermes_home),
+                    workspace_root=str(repo_dir),
+                    trigger="auto",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(llm.calls), 1)
+            self.assertEqual(len(seen_commits), 1)
+            mems = seen_commits[0]["memories"]
+            self.assertEqual(mems[0].get("summary"), "Always keep API timeout >= 30s.")
+            self.assertNotIn("summary", mems[1])
+
+    def test_background_summary_never_dispatches_without_verified_consent(self) -> None:
+        runner_mod = load_plugin_module("memloom_dream_runner_no_consent", PLUGIN_DIR / "dream_runner.py")
+        llm = FakeLlm(
+            lambda **_kw: SimpleNamespace(
+                parsed={
+                    "memories": [
+                        {
+                            "type": "lesson",
+                            "title": "No extra summary call",
+                            "body": "Keep local extraction when consent is absent.",
+                            "confidence": 0.9,
+                            "importance": 0.8,
+                            "sourceEpisodeIds": ["ep-1"],
+                        }
+                    ]
+                }
+            )
+        )
+        ctx = FakePluginContext(llm=llm)
+        runner = runner_mod.HermesDreamRunner(ctx)
+
+        with tempfile.TemporaryDirectory(prefix="memloom-dream-noconsent-") as tmp:
+            hermes_home = Path(tmp) / "hermes"
+            repo_dir = Path(tmp) / "repo"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir(parents=True, exist_ok=True)
+
+            def fake_invoke(subcommand: str, payload: dict, *, hermes_home: str, **_kw):
+                if subcommand == "dream-prepare":
+                    return {
+                        "ok": True,
+                        "dreamId": "dream-nc-1",
+                        "episodeIds": ["ep-1"],
+                        "systemPrompt": "sys",
+                        "userPrompt": "usr",
+                        "outputSchema": {"type": "object"},
+                    }
+                if subcommand == "dream-commit":
+                    return {"ok": True, "createdIds": ["m1"]}
+                return {"ok": True}
+
+            with mock.patch.object(runner_mod, "invoke_hermes_hook", side_effect=fake_invoke):
+                res = runner.run_dream_once(
+                    hermes_home=str(hermes_home),
+                    workspace_root=str(repo_dir),
+                    trigger="auto",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(llm.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
