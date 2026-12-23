@@ -48,6 +48,7 @@ export type HealthHost = 'dsh' | 'agy' | 'hermes'
 export interface BuildMemoryHealthInput {
   store: MemoryStore
   scope: MemoryScope
+  botKey?: string | null
   config?: HealthConfigSlice
   now?: number | Date
   cache?: HealthCacheEntry | undefined
@@ -135,12 +136,10 @@ export function buildMemoryHealth(input: BuildMemoryHealthInput): Health {
   }
 
   const dreamHealth = checkDreamHealth(store, scope)
-  const scoped = store.scopedCounts(
-    scope.kind === 'workspace' ? scope.key : null,
-    scope.kind === 'bot' ? scope.key : null,
-  )
-  const activeCount = Object.values(dreamHealth.activeByType).reduce((sum, n) => sum + n, 0)
-  const visibleTotal = activeCount + dreamHealth.pendingProposals + scoped.archived
+  const effectiveBotKey = scope.kind === 'bot' ? scope.key : (input.botKey ?? null)
+  const scoped = store.scopedCounts(scope.kind === 'workspace' ? scope.key : null, effectiveBotKey)
+  const activeCount = scoped.active
+  const visibleTotal = scoped.stored
 
   const oldestPendingAt = oldestPendingEpisodeAt(store, scope)
   const overdue = isBacklogOverdue(oldestPendingAt, nowMs)
@@ -247,8 +246,8 @@ export function buildMemoryHealth(input: BuildMemoryHealthInput): Health {
     (latestDream?.status === 'completed' ? (latestDream.finishedAt ?? latestDream.startedAt) : null)
 
   const scopeCounts: Record<string, number> = {
-    active: activeCount,
-    pending: dreamHealth.pendingProposals,
+    active: scoped.active,
+    pending: scoped.pending,
     archived: scoped.archived,
     episodes: dreamHealth.pendingEpisodes,
   }

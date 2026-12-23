@@ -31,13 +31,13 @@ Hermes 支持多 Profile（Bots）并行协作。memloom 在 Hermes 上提供 `g
 
 ### 通过 Memloom Desktop 安装
 
-安装 Memloom Desktop 0.6.0 后，在「宿主配置」选择 Hermes 默认或命名 Profile，再选择「安装」。Desktop 将插件本体安装到 `<HERMES_ROOT>/plugins/memloom`，并在选中的 Profile 中配置 MCP。若 Hermes CLI 无法精确定位 Profile，或只搜索 Profile 自己的插件目录而找不到共享插件，请根据操作提示核对所选 Profile 的钩子和 `/memloom` 命令是否已启用。MCP 配置仍可写入。
+安装 Memloom Desktop 0.6.1 后，在「宿主配置」选择 Hermes 默认或命名 Profile，再选择「安装」。Desktop 将插件本体安装到 `<HERMES_ROOT>/plugins/memloom`，并在选中的 Profile 中配置 MCP。若 Hermes CLI 无法精确定位 Profile，或只搜索 Profile 自己的插件目录而找不到共享插件，请根据操作提示核对所选 Profile 的钩子和 `/memloom` 命令是否已启用。MCP 配置仍可写入。
 
 使用 Desktop 管理旧版 Hermes 库前，先在对应 Hermes Profile 启动双域版本的 memloom 完成备份和迁移。逐个处理仍使用旧库存储的 Profile。Desktop 显示的是自动发现的双域文件，请先与 Hermes 实际使用的路径核对。已发布的 `v0.4.0` 缺少独立 Hermes ZIP，Desktop 的在线批量更新会跳过该目标。详见 [桌面端指南](desktop.md)。
 
 ### 1. 下载或构建 Hermes 插件产物
 
-下载 [memloom-hermes-plugin-0.6.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-hermes-plugin-0.6.0.zip)，将压缩包中的 `.hermes-plugin/` 和 `dist/` 解压到目标 Profile 的 `plugins/memloom/` 下，即可跳过源码构建和目录挂载，继续启用和配置插件。
+下载 [memloom-hermes-plugin-0.6.1.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/memloom-hermes-plugin-0.6.1.zip)，将压缩包中的 `.hermes-plugin/` 和 `dist/` 解压到目标 Profile 的 `plugins/memloom/` 下，即可跳过源码构建和目录挂载，继续启用和配置插件。
 
 手动安装时，先在仓库根目录执行以下命令。当前源码构建需要 Node.js `^24.22.3 || >=26.13.1`，Hermes 原生插件运行需要 Python `>=3.11`。
 

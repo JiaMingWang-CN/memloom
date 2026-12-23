@@ -3,7 +3,7 @@
 `memloom`（原 `dsh-memory`）在 `src/desktop/` 与隔离打包工程 `desktop/` 提供 **Memloom Desktop**，可在同一台电脑上管理 DSH、Antigravity（AGY）、Hermes Agent 与自定义目录的记忆库。
 
 > [!NOTE]
-> `v0.6.0` 支持 DSH、AGY 与 Hermes。Windows `win-x64` 安装程序可从 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.6.0) 下载。
+> `v0.6.1` 支持 DSH、AGY 与 Hermes。Windows `win-x64` 安装程序可从 [GitHub Releases](https://github.com/JiaMingWang-CN/memloom/releases/tag/v0.6.1) 下载。
 
 ---
 
@@ -87,7 +87,7 @@ pnpm --dir desktop run pack:win
 打包完成后将在 `dist/desktop-release/` 下生成向导式 Windows 安装程序（支持自定义安装路径、创建桌面与开始菜单快捷方式，卸载时保留 `%APPDATA%/memloom-desktop/` 用户数据）：
 
 ```text
-dist/desktop-release/memloom-desktop-0.6.0-win-x64-setup.exe
+dist/desktop-release/memloom-desktop-0.6.1-win-x64-setup.exe
 ```
 
 > [!TIP]

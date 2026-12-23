@@ -48,7 +48,7 @@ function makeNoWorkspaceCtx(approvedScopeOverride = false): ResolvedCallContext 
   }
 }
 
-async function setupHarness() {
+async function setupHarness(options?: { bot?: { key: string; name: string } }) {
   const dataDir = await makeTempDir()
   const storePath = path.join(dataDir, 'memory.json')
   const configPath = path.join(dataDir, 'config.json')
@@ -62,11 +62,22 @@ async function setupHarness() {
   const configStore = new AgyConfigStore(configPath)
   const sessionStore = new AgySessionStateStore(sessionsDir)
   const initialConfig = await configStore.load()
-  const engine = new MemoryEngine({ domain, config: initialConfig })
+  const engine = new MemoryEngine({
+    domain,
+    config: initialConfig,
+    ...(options?.bot === undefined ? {} : { bot: options.bot }),
+  })
   engineRef = engine
   await domain.withWriteLock(() => engine.recover())
 
-  const tools = createAgyTools({ domain, engine, configStore, sessionStore, dataDir })
+  const tools = createAgyTools({
+    domain,
+    engine,
+    configStore,
+    sessionStore,
+    dataDir,
+    ...(options?.bot === undefined ? {} : { bot: options.bot, enableBotScope: true }),
+  })
   const byName = new Map<string, AgyToolDefinition>(tools.map((tool) => [tool.name, tool]))
   const getTool = (name: string): AgyToolDefinition => {
     const found = byName.get(name)
@@ -186,6 +197,39 @@ describe('agy tiered MCP memory tools', () => {
       health?: { backup: { code: string } }
     }
     expect(globalStatus.health?.backup.code).toBe('global_only')
+  })
+
+  it('includes current bot scope records in memory_status counts when workspace is active', async () => {
+    const bot = { key: 'dev', name: 'dev' }
+    const { getTool } = await setupHarness({ bot })
+    const wsCtx: ResolvedCallContext = {
+      ...makeWorkspaceCtx('C:\\Workspaces\\BotHealth'),
+      bot,
+    }
+
+    await getTool('memory_write').execute(
+      { type: 'profile', scope: 'global', title: 'Global profile', body: 'Global fact.' },
+      wsCtx,
+    )
+    await getTool('memory_write').execute(
+      { type: 'preference', scope: 'bot', title: 'Bot habit', body: 'Bot specific rule.' },
+      wsCtx,
+    )
+    await getTool('memory_write').execute(
+      { type: 'lesson', scope: 'workspace', title: 'Workspace lesson', body: 'Project rule.' },
+      wsCtx,
+    )
+
+    const listed = (await getTool('memory_list').execute({}, wsCtx)) as { items: unknown[] }
+    const status = (await getTool('memory_status').execute({}, wsCtx)) as {
+      counts: { active: number; stored: number }
+      health?: { scopeCounts: Record<string, number> }
+    }
+
+    expect(listed.items).toHaveLength(3)
+    expect(status.counts.active).toBe(3)
+    expect(status.counts.stored).toBe(3)
+    expect(status.health?.scopeCounts.active).toBe(3)
   })
 
   it('enforces strict global-only degradation when workspace is null (Review Focus #3)', async () => {

@@ -15,7 +15,7 @@ Recall them when needed; stay quiet when not.
 
 [Overview](#overview) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Management](#management) · [Privacy and security](#privacy-and-security) · [Install](#install) · [Configuration](#configuration) · [Architecture](#architecture) · [Release notes](#release-notes) · [FAQ](#faq)
 
-[![Status](https://img.shields.io/badge/status-0.6.0--dev-blue)](#development-progress)
+[![Status](https://img.shields.io/badge/status-0.6.1--dev-blue)](#development-progress)
 [![Distribution](https://img.shields.io/badge/distribution-GitHub%20Releases-black)](#install)
 ![License](https://img.shields.io/badge/license-MIT-green)
 [![Local first](https://img.shields.io/badge/data-local--first-brightgreen)](#privacy-and-security)
@@ -23,7 +23,7 @@ Recall them when needed; stay quiet when not.
 </div>
 
 > [!NOTE]
-> **Development release (0.x).** `v0.6.0` includes plugins for DSH, AGY and Hermes, plus the Windows desktop installer.
+> **Development release (0.x).** `v0.6.1` includes plugins for DSH, AGY and Hermes, plus the Windows desktop installer.
 >
 > This document tracks the implemented capabilities in this repository. Before a stable release, interfaces, configuration and behavior may still change. See [`CHANGELOG.md`](CHANGELOG.md) for detailed release changes.
 
@@ -282,13 +282,13 @@ The long-term direction is to add shadow runs, limited autonomy and ordinary una
 
 ## Install
 
-> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.6.0` remains a 0.x development release.
+> memloom is **distributed exclusively via this GitHub repository and GitHub Releases (not published to npm)**. `0.6.1` remains a 0.x development release.
 
-Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Hermes plugin also requires Python `>=3.11`. Verify downloads against [SHA256SUMS.txt](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/SHA256SUMS.txt).
+Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Hermes plugin also requires Python `>=3.11`. Verify downloads against [SHA256SUMS.txt](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/SHA256SUMS.txt).
 
 ### Option A: Antigravity (AGY) native plugin
 
-- **From Release (recommended)**: download [`memloom-agy-plugin-0.6.0.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-agy-plugin-0.6.0.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
+- **From Release (recommended)**: download [`memloom-agy-plugin-0.6.1.zip`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/memloom-agy-plugin-0.6.1.zip), extract to `~/.gemini/config/plugins/memloom`, then reload AGY and check that the plugin is enabled. Directory installs need no additional `plugins.json` entry (zero runtime `node_modules` dependencies; requires only local Node.js).
 - **From source**:
   ```bash
   git clone https://github.com/JiaMingWang-CN/memloom.git
@@ -301,23 +301,23 @@ Source builds require Node.js `^24.22.3 || >=26.13.1` and `pnpm`. The native Her
 
 The current source targets DSH `0.3.0-rc.4` and declares `engines.dsh` as `^0.3.0-rc.4`. Use the standard DSH mode for `memory_*` tools. The DSH `chat` preset allows only `web_search` and `web_fetch`.
 
-- **From the published `v0.6.0` release** (for DSH `0.3.0-rc.4`):
+- **From the published `v0.6.1` release** (for DSH `0.3.0-rc.4`):
   ```bash
-  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-0.6.0.tgz
+  dsh plugin --profile desktop add https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/memloom-0.6.1.tgz
   ```
-  You can also download `memloom-0.6.0.tgz` and install it from the DSH Plugins page, then restart DSH.
+  You can also download `memloom-0.6.1.tgz` and install it from the DSH Plugins page, then restart DSH.
 - **From source**:
   ```bash
   pnpm install
   pnpm build          # produces dist/host and dist/client.js
   dsh plugin --profile desktop add link:./
-  # or run `pnpm pack` to produce memloom-0.6.0.tgz
+  # or run `pnpm pack` to produce memloom-0.6.1.tgz
   ```
   See [`examples/cordis.patch.yml`](examples/cordis.patch.yml) for a minimal patch config, and `dsh plugin --profile desktop remove memloom` to uninstall.
 
 ### Option C: Memloom Desktop (standalone app)
 
-- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.6.0-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-desktop-0.6.0-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
+- **Windows `win-x64` installer (no separate Node.js installation required)**: download and run [`memloom-desktop-0.6.1-win-x64-setup.exe`](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/memloom-desktop-0.6.1-win-x64-setup.exe) to discover and manage both local AGY and DSH stores side by side.
 - **Local browser-app mode / build from source**:
   ```bash
   pnpm install
@@ -329,7 +329,7 @@ The current source targets DSH `0.3.0-rc.4` and declares `engines.dsh` as `^0.3.
 
 ### Option D: Hermes Agent native plugin (thin plugin + MCP server)
 
-Download [memloom-hermes-plugin-0.6.0.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.0/memloom-hermes-plugin-0.6.0.zip) and extract it into `<HERMES_HOME>/plugins/memloom`, keeping both `.hermes-plugin/` and `dist/`. Run the last two commands below to enable and configure the plugin.
+Download [memloom-hermes-plugin-0.6.1.zip](https://github.com/JiaMingWang-CN/memloom/releases/download/v0.6.1/memloom-hermes-plugin-0.6.1.zip) and extract it into `<HERMES_HOME>/plugins/memloom`, keeping both `.hermes-plugin/` and `dist/`. Run the last two commands below to enable and configure the plugin.
 
 For a source installation, run `pnpm install` in the repository root and follow the build and mounting steps below.
 
@@ -415,7 +415,7 @@ In `0.x`, memloom does not aim at:
 
 ## Development progress
 
-The current source is in **0.x development** and includes the changes listed under [v0.6.0](CHANGELOG.md#060---2026-12-23). Automated tests cover the following capabilities.
+The current source is in **0.x development** and includes the changes listed under [v0.6.1](CHANGELOG.md#061---2026-12-23). Automated tests cover the following capabilities.
 
 - host-agnostic shared memory core (`src/core/`): domain storage, CRUD, scope isolation, version control, operation log, audit, capacity control, import/export and crash recovery;
 - local BM25 retrieval, new-session index injection (baseline and optional delta refresh), whitelisted Episode capture, conditional `worklog(turn)`, spoken "remember" capture in DSH and AGY, and Dreaming / Organize consolidation;
@@ -435,7 +435,7 @@ The default policy keeps `autoDream=false`, `refreshIndexOnChange=false` and `au
 ## FAQ
 
 **Can I rely on memloom for long-term daily use now?**
-The published `v0.6.0` is a 0.x development release. The current source is covered by automated tests. Interfaces, configuration, and behavior can still change.
+The published `v0.6.1` is a 0.x development release. The current source is covered by automated tests. Interfaces, configuration, and behavior can still change.
 
 **Will it organize my memories automatically?**
 Not by default. `autoDream=false`, so you trigger organization manually (via the `memory-dream` Skill in AGY, `/memory dream` / `Dream now` in DSH, or `/memloom dream run` in Hermes). With `autoAcceptProposals=false`, automatic runs also leave proposals `pending` for review.
@@ -471,6 +471,6 @@ This project uses the [MIT license](LICENSE). Sponsor brand and marks remain the
 
 **Let experience remain, so every new session can move forward.**
 
-memloom · Local-first long-term memory · 0.6.0-dev
+memloom · Local-first long-term memory · 0.6.1-dev
 
 </div>

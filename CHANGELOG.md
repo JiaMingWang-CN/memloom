@@ -9,6 +9,12 @@ The project is in 0.x development and has not published a stable release.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-23
+
+### Fixed
+
+- 修复 Hermes 有工作区会话中 `memory_status` 计数（`counts` 与 `health.scopeCounts`）漏计当前 `bot` 作用域记忆的问题：`buildMemoryHealth` 与 `engine.healthForScope` 透传可选 `botKey`，使活跃/待审/归档计数与 `memory_list` 保持一致，同时保持待整理片段（`episodes`）与 Dream 队列诊断仍按主作用域独立计算。
+
 ## [0.6.0] - 2026-12-23
 
 本版为 0.x 开发版本。DSH、AGY 和 Hermes 默认按当前用户问题召回记忆。升级后如需恢复原有召回频率，可将 `recallMode` 设置为 `baseline`。现有记忆库无需重建。额外模型调用默认关闭。
@@ -307,7 +313,8 @@ The project is in 0.x development and has not published a stable release.
 - Index refresh anchors BM25 candidates to the first human request across tool continuations, skips an emptied first decision, and never emits a baseline for a request another listener consumed.
 - Index rendering escapes `memoryId` in baseline, reset and delta output, and daily worklogs expose only their title and date rather than their body summary.
 
-[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/JiaMingWang-CN/memloom/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/JiaMingWang-CN/memloom/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/JiaMingWang-CN/memloom/compare/v0.3.0...v0.4.0

@@ -1025,15 +1025,18 @@ export class MemoryEngine {
   async healthForScope(
     scope: MemoryScope,
     options?: {
+      botKey?: string | null
       cacheRoot?: string
       host?: HealthHost
       now?: number | Date
       latestDreamId?: string | null
     },
   ): Promise<Health> {
+    const botKey = options?.botKey !== undefined ? options.botKey : (this.bot?.key ?? null)
     return await computeHealthForScope({
       store: this.store,
       scope,
+      botKey,
       config: this.resolvedConfig,
       ...(options?.cacheRoot === undefined ? {} : { cacheRoot: options.cacheRoot }),
       ...(options?.host === undefined ? {} : { host: options.host }),

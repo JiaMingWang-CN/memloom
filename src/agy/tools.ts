@@ -1044,6 +1044,7 @@ export function createAgyTools(deps: CreateAgyToolsDeps): readonly AgyToolDefini
               ? { kind: 'bot', key: bot.key, name: bot.name }
               : { kind: 'global' }
         const health = await engine.healthForScope(healthScope, {
+          botKey: bot?.key ?? null,
           cacheRoot: deps.dataDir,
           host: bot !== null ? 'hermes' : 'agy',
         })
