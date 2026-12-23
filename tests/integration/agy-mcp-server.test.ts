@@ -2,6 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { normalizeWorkspaceKey } from '../../src/core/workspace.ts'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgyConfigStore } from '../../src/agy/config-store.ts'
@@ -228,6 +230,8 @@ describe('StdioMcpServer (PassThrough streams)', () => {
     '%s keeps approved Dream summaries and scopes the entire status response',
     async (host) => {
       const dir = makeTempDir()
+      const projects = makeTempDir()
+      const alpha = join(projects, 'alpha')
       const env = { MEMLOOM_STORE_PATH: join(dir, 'memory.json'), HERMES_HOME: dir }
       const domain = await FileMemoryDomain.open({ storePath: env.MEMLOOM_STORE_PATH })
       const engine = new MemoryEngine({ domain })
@@ -236,8 +240,8 @@ describe('StdioMcpServer (PassThrough streams)', () => {
         for (let i = 1; i <= 3; i++)
           await engine.appendEpisode({
             sessionId: 'audit',
-            workspaceKey: 'c:/ws/alpha',
-            workspaceRoot: 'c:/ws/alpha',
+            workspaceKey: normalizeWorkspaceKey(alpha),
+            workspaceRoot: alpha,
             kind: 'turn',
             turn: i,
             sourceSeqs: [i],
@@ -259,7 +263,9 @@ describe('StdioMcpServer (PassThrough streams)', () => {
           client.send({
             jsonrpc: '2.0',
             id: req.id,
-            result: { roots: [{ uri: 'file:///c:/ws/' + project, name: project }] },
+            result: {
+              roots: [{ uri: pathToFileURL(join(projects, project)).href, name: project }],
+            },
           })
       })
       try {
@@ -310,7 +316,7 @@ describe('StdioMcpServer (PassThrough streams)', () => {
                 {
                   hookEventName: 'PreInvocation',
                   conversationId: 'approved',
-                  workspacePaths: ['c:/ws/alpha'],
+                  workspacePaths: [alpha],
                   lastUserInput: 'verification',
                 },
                 env,
@@ -320,7 +326,7 @@ describe('StdioMcpServer (PassThrough streams)', () => {
                 {
                   sessionId: 'approved',
                   isFirstTurn: true,
-                  cwd: 'c:/ws/alpha',
+                  cwd: alpha,
                   userMessage: 'verification',
                 },
                 env,
