@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@deepseek-ai/schemastery':
-        specifier: ~3.20.0
-        version: 3.20.1
+        specifier: ~3.21.0
+        version: 3.21.0
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -148,6 +148,9 @@ packages:
   '@deepseek-ai/cosmokit@1.10.1':
     resolution: {integrity: sha512-Bt+qKeTm3T+07KAgycJ4CovtSOBeb3XVxqDGa6tKj/UR7qaw2qFeXvGEzdfziQ2pBNSEO21myoREMI6Yy4XyxA==}
 
+  '@deepseek-ai/cosmokit@1.11.0':
+    resolution: {integrity: sha512-rknJba2sYuNTcLDb3GPAXctgCLjxvvzFRyRzIZBWBCfIcOstcS6qBtoCUdK6/aCueosGb5OLQylggwvvyIwjSg==}
+
   '@deepseek-ai/dsh-agent@0.3.0-rc.4':
     resolution: {integrity: sha512-Qlhtl2cExNJfN+Zd5HMtHHkknbQzrNDr0G9rwip3ZfLrfw2q4w6RWg5iFp6Dn0+gdY1Y/OGU4VnWxFwGi1/tug==}
     peerDependencies:
@@ -277,6 +280,9 @@ packages:
 
   '@deepseek-ai/schemastery@3.20.1':
     resolution: {integrity: sha512-VO/7ZNkNYFUgyZu/ncJBvBmSI6K9WIdUbPByaFxHHANPS+89XTOYBNffU3MWJv6V9ZT0LfmaQDHzW8G8zrxZOQ==}
+
+  '@deepseek-ai/schemastery@3.21.0':
+    resolution: {integrity: sha512-m0oiKPmVIQG/m4a7Q3sN4vkTkaznsJXpFivkQP6OISwXJeXwmgM8iKXSytjVkcll3Z0jotawav6ipnoKbzaLog==}
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -1579,6 +1585,8 @@ snapshots:
 
   '@deepseek-ai/cosmokit@1.10.1': {}
 
+  '@deepseek-ai/cosmokit@1.11.0': {}
+
   '@deepseek-ai/dsh-agent@0.3.0-rc.4(b837ab07b38302c2a73119d75057c457)':
     dependencies:
       '@deepseek-ai/cordis': 4.2.1
@@ -1715,6 +1723,11 @@ snapshots:
   '@deepseek-ai/schemastery@3.20.1':
     dependencies:
       '@deepseek-ai/cosmokit': 1.10.1
+      '@standard-schema/spec': 1.1.0
+
+  '@deepseek-ai/schemastery@3.21.0':
+    dependencies:
+      '@deepseek-ai/cosmokit': 1.11.0
       '@standard-schema/spec': 1.1.0
 
   '@emnapi/core@2.0.0-beta.2':

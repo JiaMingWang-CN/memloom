@@ -80,7 +80,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.20.0",
+    "@deepseek-ai/schemastery": "~3.21.0",
     "zod": "4.6.6"
   },
   "peerDependencies": {
